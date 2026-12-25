@@ -1,0 +1,52 @@
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Diagnostics;
+using System.Reflection;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("HarborWing")]
+[assembly: AssemblyProduct("HarborWing")]
+[assembly: AssemblyVersion("0.4.0.0")]
+class Launcher {
+    [STAThread]
+    static int Main(string[] args) {
+        bool test = args.Length==1 && args[0]=="--self-test";
+        string folder = Path.Combine(Path.GetTempPath(), "HarborWing-"+Guid.NewGuid().ToString("N"));
+        try {
+            Directory.CreateDirectory(folder);
+            using(var bytes = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
+            using(var zip = new ZipArchive(bytes,ZipArchiveMode.Read)){
+                foreach(var entry in zip.Entries){
+                    string path=Path.GetFullPath(Path.Combine(folder,entry.FullName));
+                    if(!path.StartsWith(folder+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException();
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    entry.ExtractToFile(path);
+                }
+            }
+            var info=new ProcessStartInfo(Path.Combine(folder,"pythonw.exe"),test?"-B smoke.py":"-B HarborWing.pyw");
+            info.WorkingDirectory=folder;
+            info.UseShellExecute=false;
+            info.CreateNoWindow=true;
+            info.EnvironmentVariables["TCL_LIBRARY"]=Path.Combine(folder,@"tcl\tcl8.6");
+            info.EnvironmentVariables["TK_LIBRARY"]=Path.Combine(folder,@"tcl\tk8.6");
+            info.EnvironmentVariables["HARBORWING_CORE"]=Path.Combine(folder,"mihomo.exe");
+            info.EnvironmentVariables.Remove("PYTHONHOME");
+            info.EnvironmentVariables.Remove("PYTHONPATH");
+            if(test) {
+                info.EnvironmentVariables["LOCALAPPDATA"]=folder;
+                info.EnvironmentVariables["PATH"]=Environment.SystemDirectory;
+            }
+            using(Process child=Process.Start(info)){
+                child.WaitForExit();
+                if(child.ExitCode!=0 && !test) MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。","HarborWing");
+                return child.ExitCode;
+            }
+        } catch(Exception e) {
+            if(!test) MessageBox.Show(e.Message,"HarborWing");
+            return 2;
+        } finally {
+            try { Directory.Delete(folder,true); } catch(IOException){} catch(UnauthorizedAccessException){}
+        }
+    }
+}

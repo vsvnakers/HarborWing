@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="HarborWing">
+<link rel="apple-touch-icon" href="harbor.png"><link rel="icon" href="harbor.png"><title>HarborWing · 随身规则台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,sans-serif;--bg:#eef4f7;--ink:#112c45;--card:#fff;--muted:#546b80;--accent:#006b62;--line:#d4e0e6;color-scheme:light}
+body.dark{--bg:#091321;--ink:#ecf4ff;--card:#14243a;--muted:#b2c7db;--accent:#60e3c8;--line:#2c4460;color-scheme:dark}
+main{max-width:720px;margin:auto;padding:max(18px,env(safe-area-inset-top)) 16px 40px}
+header,.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between}img{border-radius:14px;vertical-align:middle;margin-right:8px}h1{font-size:28px;margin:28px 0 4px}h2{font-size:17px;margin:0 0 12px}
+p,small{font-size:14px;color:var(--muted);margin:6px 0 12px}section{padding:18px;background:var(--card);border:1px solid var(--line);border-radius:18px;margin-top:16px}
+input,textarea,select,button{font:inherit;min-height:44px;border-radius:10px;padding:10px;color:inherit;background:var(--card);border:1px solid var(--line);max-width:100%}input,textarea{width:100%;background:var(--bg);margin:6px 0 10px}textarea{font:15px/1.7 ui-monospace,monospace;resize:vertical}
+button{flex:1;cursor:pointer}button.primary{background:#08776b;color:white;border:0}
+a,output{color:var(--accent);font-weight:600;display:block;margin-top:14px;overflow-wrap:anywhere}a{text-decoration:none}
+</style></head>
+<body><main>
+<header><strong><img src="harbor.png" width="44" height="44" alt="">HarborWing</strong><select id="theme" aria-label="外观"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></header>
+<h1>随身规则台</h1><p>在本机模拟匹配，不发送请求，也不修改手机的网络设置。</p>
+<section><h2>01　测试地址</h2>
+<label>域名、网址或 IPv4 地址<input id="host" type="text" autocapitalize="none" spellcheck="false" value="https://cdn.ads.example.org/cart"></label>
+<div class="row"><button class="primary" id="check">预览</button><button data-act="BLOCK">拦截</button><button data-act="DIRECT">直连</button><button data-act="PROXY">代理</button></div>
+<output id="result" aria-live="polite"></output></section>
+<section><h2>02　编辑规则</h2><p>按行匹配，先命中先执行。动作按钮会在首行插入主机规则。以 = 开头表示精确匹配。支持 IPv4 网段。</p>
+<textarea aria-label="规则文本" id="rules" rows="7" autocapitalize="none" spellcheck="false">BLOCK ads.example.org
+DIRECT =example.org
+DIRECT 192.168.0.0/16</textarea>
+<div class="row"><label>默认出口 <select id="fallback"><option>DIRECT</option><option>BLOCK</option><option>PROXY</option></select></label><button id="copy">复制规则</button></div>
+<p id="hint">复制到桌面端的分流规则，保存后重新启动。页面刷新后草稿会重置。</p></section>
+<a href="index.html">进入交互专题　一次请求的旅程 →</a>
+</main><script src="theme.js"></script><script src="mobile.js"></script></body></html>
