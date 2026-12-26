@@ -30,7 +30,7 @@ try {
         'build' {
             Test-HarborWing
             Invoke-CheckedCommand 'python' @('scripts/build_windows.py')
-            Get-FileHash -Algorithm SHA256 -LiteralPath '.\dist\HarborWing-Preview.exe'
+            Get-FileHash -Algorithm SHA256 -LiteralPath '.\dist\HarborWing-Desktop.exe','.\dist\HarborWing-Web.exe'
         }
         'publish' {
             $url = git remote get-url --push origin

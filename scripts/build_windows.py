@@ -25,7 +25,6 @@ def build():
     BUILD.mkdir(exist_ok=True)
     DIST.mkdir(exist_ok=True)
     view_files=view_build()+native_build()
-    exe=DIST/"HarborWing-Preview.exe"
     bundle=BUILD/"windows.zip"
     core=Path(bridge.binary())
     print("Packing",subprocess.check_output([str(core),"-v"]).decode().splitlines()[0],flush=True)
@@ -56,14 +55,15 @@ def build():
         z.write(ROOT/"tests/smoke.py","smoke.py")
         z.write(core,"mihomo.exe")
     csc=Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    subprocess.run([str(csc),"/nologo","/codepage:65001","/platform:x64","/target:winexe",
-        "/optimize+","/win32icon:"+str(ROOT/"native/windows/HarborWing.ico"),"/r:System.Windows.Forms.dll",
-        "/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
-        "/resource:"+str(bundle)+",payload","/out:"+str(exe),str(ROOT/"native/windows/Launcher.cs")],cwd=ROOT,check=True)
-    print(exe,round(exe.stat().st_size/1048576,2),"MiB",flush=True)
-    subprocess.run([str(exe),"--self-test"],cwd=BUILD,timeout=65,check=True)
-    import shutil
-    shutil.copyfile(exe,DIST/"HarborWing-Web.exe")
-    print("Standalone test passed")
+    for mode in ("Desktop","Web"):
+        exe=DIST/f"HarborWing-{mode}.exe"
+        subprocess.run([str(csc),"/nologo","/codepage:65001","/platform:x64","/target:winexe",
+            "/define:"+mode.upper(),"/optimize+","/win32icon:"+str(ROOT/"native/windows/HarborWing.ico"),
+            "/r:System.Windows.Forms.dll","/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
+            "/resource:"+str(bundle)+",payload","/out:"+str(exe),str(ROOT/"native/windows/Launcher.cs")],cwd=ROOT,check=True)
+        print(exe.name,round(exe.stat().st_size/1048576,2),"MiB",flush=True)
+        subprocess.run([str(exe),"--self-test"],cwd=BUILD,timeout=90,check=True,
+                       env=dict(os.environ,HARBORWING_TEST_MODE=mode))
+        print(mode,"standalone test passed")
 
 if __name__=="__main__": build()

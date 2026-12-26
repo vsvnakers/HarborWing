@@ -7,14 +7,19 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.4.0-local-preview")]
-[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyInformationalVersion("0.5.0")]
+[assembly: AssemblyVersion("0.5.0.0")]
 class Launcher {
     [STAThread]
     static int Main(string[] args) {
         bool test = args.Length==1 && args[0]=="--self-test";
-        bool web = (args.Length==1 && args[0]=="--web") ||
-            Path.GetFileNameWithoutExtension(Application.ExecutablePath).EndsWith("-Web",StringComparison.OrdinalIgnoreCase);
+#if WEB
+        bool web = true;
+#else
+        bool web = args.Length==1 && args[0]=="--web";
+#endif
+        if(test && args.Length==1 && Environment.GetEnvironmentVariable("HARBORWING_TEST_MODE")!=null &&
+           Environment.GetEnvironmentVariable("HARBORWING_TEST_MODE")!=(web?"Web":"Desktop")) return 4;
         string folder = Path.Combine(Path.GetTempPath(), "HarborWing-"+Guid.NewGuid().ToString("N"));
         try {
             Directory.CreateDirectory(folder);

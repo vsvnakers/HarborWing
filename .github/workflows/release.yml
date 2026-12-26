@@ -1,10 +1,13 @@
-name: HarborWing Windows preview
+name: HarborWing Windows v0.5.0
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
 permissions:
   contents: read
 concurrency:
-  group: harborwing-preview
+  group: harborwing-windows
   cancel-in-progress: false
 jobs:
   build:
@@ -37,17 +40,65 @@ jobs:
           $env:HARBORWING_CORE=$cores[0].FullName
           $env:PYTHONUTF8='1'
           ./dev.ps1 build
+          python scripts/audit_release.py
+          if ($LASTEXITCODE) { throw 'Release audit failed' }
           New-Item -ItemType Directory artifacts | Out-Null
-          Copy-Item dist/HarborWing-Preview.exe artifacts/HarborWing-Preview.exe
+          Copy-Item dist/HarborWing-Desktop.exe artifacts/HarborWing-Desktop.exe
           Copy-Item dist/HarborWing-Web.exe artifacts/HarborWing-Web.exe
           Invoke-WebRequest "$repo/archive/refs/tags/v1.19.20.zip" -OutFile artifacts/mihomo-v1.19.20-source.zip
           Expand-Archive artifacts/mihomo-v1.19.20-source.zip upstream
           Copy-Item upstream/mihomo-1.19.20/LICENSE artifacts/Mihomo-LICENSE.txt
+          Copy-Item build/view/WebView2-LICENSE.txt artifacts/
           Copy-Item THIRD_PARTY.md artifacts/THIRD_PARTY.md
           Get-ChildItem artifacts -File | Get-FileHash | ForEach-Object { $_.Hash.ToLower() + '  ' + (Split-Path $_.Path -Leaf) } | Set-Content SHA256SUMS.txt -Encoding ascii
           Move-Item SHA256SUMS.txt artifacts/
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-preview
+          name: windows-release
           path: artifacts/
           retention-days: 2
+  publish:
+    if: github.event_name == 'push' && github.event.head_commit.message == 'Release HarborWing v0.5.0'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: artifacts
+      - name: Verify assets and replace the previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum -c SHA256SUMS.txt
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/releases" | jq -c 'map([.id,.tag_name])')" = '[[497528011,"v0.4.0"]]'
+          test "$(gh api "repos/$GH_REPO/tags" --jq '[.[] | select(.name=="v0.5.0")] | length')" = 0
+          cat > ../notes.md <<'NOTES'
+          ## Windows x64 · 任选一个 EXE
+          - **HarborWing-Desktop.exe**　桌面控制台，支持亮暗主题、实时流量、节点和规则管理。新版界面使用系统 WebView2。
+          - **HarborWing-Web.exe**　后台运行，自动打开本机浏览器管理页。关闭标签页后服务继续运行，可从设置退出。
+
+          两个版本均内置 Python 3.12 和 Mihomo v1.19.20，无需单独安装内核。默认跟随系统代理，本地代理首选端口 7890，网页管理首选 18765。启用 TUN 需要管理员权限和可用驱动。
+
+          文件未签名，请核对 SHA256SUMS.txt。随附内核对应源码和许可说明。
+          NOTES
+          gh release create v0.5.0 ./* --target "$GITHUB_SHA" --draft --title 'HarborWing v0.5.0 · Windows x64' --notes-file ../notes.md
+          mkdir ../verified
+          gh api "repos/$GH_REPO/releases" --jq '.[] | select(.draft and .tag_name=="v0.5.0") | .assets[] | [.url,.name] | @tsv' > ../assets.tsv
+          while IFS=$'\t' read -r url name; do
+            test -f "./$name"
+            gh api -H 'Accept: application/octet-stream' "$url" > "../verified/$name"
+          done < ../assets.tsv
+          (cd ../verified && sha256sum -c ../artifacts/SHA256SUMS.txt)
+          cmp SHA256SUMS.txt ../verified/SHA256SUMS.txt
+          gh release edit v0.5.0 --draft=false --latest
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = v0.5.0
+          test "$(gh api "repos/$GH_REPO/releases/497528011" --jq .tag_name)" = v0.4.0
+          gh api --method DELETE "repos/$GH_REPO/releases/497528011"
+          test "$(gh api "repos/$GH_REPO/releases" | jq -c 'map(.tag_name)')" = '["v0.5.0"]'

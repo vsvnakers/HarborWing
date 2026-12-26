@@ -1,6 +1,6 @@
 # HarborWing third-party components
 
-The private Windows bundle includes the local CPython 3.12 runtime, Tcl/Tk, PyYAML,
+The Windows bundle includes the CPython 3.12 runtime, Tcl/Tk, PyYAML,
 the Python runtime DLL dependencies and a separately executed Mihomo core.
 Python and PyYAML license notices are included in the extracted runtime.
 The application sources do not vendor the core.
@@ -12,6 +12,7 @@ The application sources do not vendor the core.
 - PyYAML: https://github.com/yaml/pyyaml
 - Mihomo: https://github.com/MetaCubeX/mihomo
 
-This build is for local testing. Do not publish the bundled executable until the
-exact binary provenance, applicable notices, redistribution terms and corresponding
-source for the bundled build have been verified. Keep subscription data private.
+The Windows release uses the official Mihomo v1.19.20 compatible amd64 binary
+verified by the build workflow. The release includes the matching upstream source
+archive and Mihomo-LICENSE.txt (GPL-3.0). WebView2 SDK notices are included in
+the extracted runtime. The Edge WebView2 runtime is not redistributed.

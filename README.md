@@ -17,18 +17,18 @@
 
 </div>
 
-> 本页介绍开发预览版。[公开下载](https://github.com/vsvnakers/HarborWing/releases/latest) 仍是 v0.4.0，使用经典界面。项目是本地代理客户端，远程服务和订阅由你提供。
+> [下载最新 Windows x64 版本](https://github.com/vsvnakers/HarborWing/releases/latest) · 桌面版和浏览器版任选其一。项目是本地代理客户端，远程服务和订阅由你提供。
 
 ## 快速开始
 
-1. **运行**　双击 Windows x64 预览包 `HarborWing-Preview.exe`。已包含 Python 和 Mihomo。新版界面使用系统 WebView2，无法启动时尝试经典界面。预览包未签名。
+1. **运行**　双击 Windows x64 桌面版 `HarborWing-Desktop.exe`。已包含 Python 和 Mihomo。新版界面使用系统 WebView2，无法启动时尝试经典界面。两个版本均未签名，请核对 SHA256SUMS.txt。
 2. **检查入口**　默认跟随 Windows。本地代理首选端口为 `7890`，已有配置优先。跟随模式下若端口已被占用或与上游冲突，自动改用空闲端口。概览上方显示上游，左下方显示本应用实际监听地址。点击地址复制，把它填入需要转发的应用。已有系统代理可继续使用。
 3. **选择节点**　在「订阅管理」导入 HTTPS 链接、文件或文本。「代理节点」支持搜索、测速和选择最快的可用结果。选择节点会将默认出口改成代理，从跟随模式切到本地代理。
 4. **确认路径**　在「流量与进程」搜索目标域名，核对出口与规则。只有经过本实例的连接才会出现。需要系统接管时，在概览单独启用。
 
 ## 浏览器控制台
 
-双击 **HarborWing-Web.exe**，默认浏览器会打开已授权的管理页，不需要启动桌面窗口。两个 EXE 各自独立可用，任选一个即可。也可以给 HarborWing-Preview.exe 加上 `--web` 参数。源码环境支持 `python HarborWing.pyw --web`。
+双击 **HarborWing-Web.exe**，默认浏览器会打开已授权的管理页，不需要启动桌面窗口。两个 EXE 各自独立可用，任选一个即可。也可以给 HarborWing-Desktop.exe 加上 `--web` 参数。源码环境支持 `python HarborWing.pyw --web`。
 
 - **从桌面接入**　在设置中点击「在浏览器打开」，等待网页显示运行状态。此时可以关闭桌面窗口，代理和网页服务继续运行。两个界面使用同一个内核和配置，编辑时建议一次只在一个界面保存。
 - **管理端口**　默认 `http://127.0.0.1:18765/`，与代理端口、内核 API 独立。冲突时自动换空闲端口，以地址栏为准。启动前可以在 PowerShell 设置 `$env:HARBORWING_WEB_PORT='19280'`。
@@ -89,7 +89,7 @@ $env:HARBORWING_CORE = '.\tools\mihomo.exe'
 .\dev.ps1 build
 ~~~
 
-产物为 `dist/HarborWing-Preview.exe` 和 `dist/HarborWing-Web.exe`，后者通过文件名选择浏览器模式。运行 `--self-test` 可在独立临时目录检查内核、经典窗口和 WebView2。手动 CI 仅生成预览附件。分发前请核对 [第三方组件](THIRD_PARTY.md) 和项目授权。
+产物为 `dist/HarborWing-Desktop.exe` 和 `dist/HarborWing-Web.exe`，启动模式在编译时确定，文件改名不会影响默认入口。运行 `--self-test` 可在独立临时目录检查内核、经典窗口和 WebView2。手动构建仅生成测试附件。分发前请核对 [第三方组件](THIRD_PARTY.md) 和项目授权。
 
 | 平台 | 当前范围 |
 | --- | --- |
