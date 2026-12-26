@@ -1,13 +1,10 @@
-name: HarborWing Windows v0.4.0
+name: HarborWing Windows preview
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/release.yml']
 permissions:
   contents: read
 concurrency:
-  group: harborwing-v0.4.0
+  group: harborwing-preview
   cancel-in-progress: false
 jobs:
   build:
@@ -41,7 +38,8 @@ jobs:
           $env:PYTHONUTF8='1'
           ./dev.ps1 build
           New-Item -ItemType Directory artifacts | Out-Null
-          Copy-Item dist/HarborWing.exe artifacts/HarborWing-v0.4.0-windows-x64.exe
+          Copy-Item dist/HarborWing-Preview.exe artifacts/HarborWing-Preview.exe
+          Copy-Item dist/HarborWing-Web.exe artifacts/HarborWing-Web.exe
           Invoke-WebRequest "$repo/archive/refs/tags/v1.19.20.zip" -OutFile artifacts/mihomo-v1.19.20-source.zip
           Expand-Archive artifacts/mihomo-v1.19.20-source.zip upstream
           Copy-Item upstream/mihomo-1.19.20/LICENSE artifacts/Mihomo-LICENSE.txt
@@ -50,28 +48,6 @@ jobs:
           Move-Item SHA256SUMS.txt artifacts/
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-release
+          name: windows-preview
           path: artifacts/
           retention-days: 2
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-release
-          path: artifacts
-      - name: Publish one verified release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          cd artifacts
-          sha256sum -c SHA256SUMS.txt
-          test "$(gh api "repos/$GH_REPO/releases" --jq 'length')" = 0
-          test "$(gh api "repos/$GH_REPO/tags" --jq 'length')" = 0
-          gh release create v0.4.0 ./* --draft --target "$GITHUB_SHA" --title 'HarborWing v0.4.0 · Windows x64' --notes '下载 HarborWing-v0.4.0-windows-x64.exe 后双击运行。已内置 Python 3.12 和 Mihomo v1.19.20，无需另外安装内核。默认跟随系统，使用 TUN 需要管理员权限。支持节点管理、故障切换、流量与进程分析、托盘和可视化规则。未签名，校验值见 SHA256SUMS.txt。Mihomo 独立进程的源码和许可见附件。'
-          gh release edit v0.4.0 --draft=false --latest

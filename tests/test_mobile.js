@@ -1,3 +1,4 @@
+process.chdir(require('node:path').resolve(__dirname,'../docs'));
 const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict");
 const fields={host:{value:"a.example.org"},rules:{value:"BLOCK example.org"},fallback:{value:"DIRECT"},check:{},copy:{},result:{},theme:{value:"auto"}};
 const classes={};

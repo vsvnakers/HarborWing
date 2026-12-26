@@ -1,2 +1,5 @@
-from app import main
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent/'src'))
+from wing import main
 main()

@@ -18,7 +18,7 @@ function build(){
   const [x,y]=coords[i];
   return svg('g',{class:'node',id:'s'+i,tabindex:0,role:'button','aria-label':n},box(x-68,y-25,136,50,'none')+label(x,y+5,n));
  }).join('');
- steps=[[0,1,'应用选择入口',tun?'应用先解析网站域名，再向目标 IP 发包。符合虚拟路由的 IP 包进入 TUN。下方 DNS 实验展示如何保留域名。':sys?'支持系统代理的浏览器读取当前用户的代理设置，再连接本地端口。图中“系统代理设置”表示配置选择，系统设置自身不转发字节。':'浏览器按手动设置连接 127.0.0.1:8765。这里只建立本机 TCP 连接，尚未访问网站。'],
+ steps=[[0,1,'应用选择入口',tun?'应用先解析网站域名，再向目标 IP 发包。符合虚拟路由的 IP 包进入 TUN。下方 DNS 实验展示如何保留域名。':sys?'支持系统代理的浏览器读取当前用户的代理设置，再连接本地端口。图中“系统代理设置”表示配置选择，系统设置自身不转发字节。':'浏览器按手动设置连接 127.0.0.1:7890。这里只建立本机 TCP 连接，尚未访问网站。'],
  [1,2,'取出目标',tun?'用户态协议栈处理三层包，恢复连接信息。若命中 Fake-IP 映射，就能找回 store.example.org。':'浏览器发送 CONNECT store.example.org:443 HTTP/1.1。本地混合端口识别入口协议，提取主机名与端口。'],
  [2,3,'从上向下匹配','先检查用户规则，再检查默认 MATCH。本例假设已经得到 '+route+'。订阅地址不会参与这次匹配。'],
  [3,2,'选择出口',route==='PROXY'?'PROXY 指向启动时选中的节点。配置里只引用内部编号，显示名称可以重复。':route==='DIRECT'?'DIRECT 由本机拨号。不会再建立到订阅节点的连接。':'BLOCK 在规则阶段终止，无须远程拨号。']];
@@ -121,9 +121,9 @@ for(const id of ['a','b','reuse'])$(id).oninput=chart;chart();
 
 function followMap(useLocal){
  const line=useLocal?'M90 85 L300 35 L520 85 H730':'M90 85 H730';
- const points=[[90,85,'应用'],[300,35,'工作台 :8765'],[520,85,'原代理 :7890'],[730,85,'目标站点']];
+ const points=[[90,85,'应用'],[300,35,'工作台 :7890'],[520,85,'原代理 :9321'],[730,85,'目标站点']];
  $('followMap').innerHTML=svg('path',{d:line,class:'path flow'})+points.map(([x,y,t],i)=>box(x-76,y-23,152,46,'var(--bg)',{stroke:i===1&&useLocal?'var(--sea)':'var(--line)'})+label(x,y+5,t)).join('')+svg('circle',{r:5,fill:'var(--sea)'},svg('animateMotion',{path:line,dur:'4s',repeatCount:'indefinite'}));
- $('followText').textContent=useLocal?'现在工作台能统计该连接。最终出口仍由原代理决定，停止原代理会影响这条链路。':'应用直接使用原代理，工作台统计为零是正常现象。系统设置不会被改成 8765。';
+ $('followText').textContent=useLocal?'现在工作台能统计该连接。最终出口仍由原代理决定，停止原代理会影响这条链路。':'应用直接使用原代理，工作台统计为零是正常现象。系统设置不会被改成 7890。';
 }
 $('oldPath').onclick=()=>followMap(false);
 $('newPath').onclick=()=>followMap(true);

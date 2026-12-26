@@ -65,7 +65,7 @@ def apply(desk,persist=False):
         combo.tk.call(str(path)+".f.l","configure","-background",paper,"-foreground",ink,"-selectbackground","#16657a","-selectforeground","white")
 
 def logo(root,head):
-    file=Path(__file__).with_name("harbor.png")
+    file=Path(__file__).resolve().parents[1]/"docs"/"harbor.png"
     if file.exists():
         image=tk.PhotoImage(file=str(file))
         root.logo=image.subsample(max(1,round(image.width()/44)))

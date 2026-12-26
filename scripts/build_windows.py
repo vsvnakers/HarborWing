@@ -7,22 +7,25 @@ import sys
 import zipfile
 from importlib import metadata
 import yaml
+from build_native import build as native_build
+from build_view import build as view_build
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"src"))
 import bridge
-
-ROOT=Path(__file__).resolve().parent
 PY=Path(sys.base_prefix)
 BUILD=ROOT/"build"
 DIST=ROOT/"dist"
-FILES="""HarborWing.pyw HarborWing.ico app.py appearance.py bridge.py engine.py filters.py
-health.py inherit.py monitor.py nodes.py rule_ui.py tray.py smoke.py harbor.png
-index.html lab.js mobile.html mobile.js theme.js GUIDE.md README.md THIRD_PARTY.md""".split()
-
+FILES=["HarborWing.pyw","native/windows/HarborWing.ico","README.md","THIRD_PARTY.md"]
+FILES+=["src/"+f+".py" for f in "wing panel app service ranking processes bridge appearance engine filters monitor nodes rule_ui health inherit tray".split()]
+FILES+=["docs/"+f for f in "GUIDE.md ARCHITECTURE.md harbor.png mobile.html mobile.js index.html theme.js lab.js".split()]
+FILES+=["desktop/"+f for f in "home.html shell.css shell.js browser.js icons.js".split()]
 def build():
     if sys.platform!="win32" or sys.version_info[:2]!=(3,12) or sys.maxsize<2**32:
         raise SystemExit("Requires Windows x64 CPython 3.12")
     BUILD.mkdir(exist_ok=True)
     DIST.mkdir(exist_ok=True)
-    exe=DIST/"HarborWing.exe"
+    view_files=view_build()+native_build()
+    exe=DIST/"HarborWing-Preview.exe"
     bundle=BUILD/"windows.zip"
     core=Path(bridge.binary())
     print("Packing",subprocess.check_output([str(core),"-v"]).decode().splitlines()[0],flush=True)
@@ -35,7 +38,7 @@ def build():
             lib.write(f,rel.as_posix())
     with zipfile.ZipFile(bundle,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=5) as z:
         z.writestr("python312.zip",library.getvalue())
-        z.writestr("python312._pth","python312.zip\nDLLs\n.\n")
+        z.writestr("python312._pth","python312.zip\nDLLs\nsrc\n.\n")
         for name in ("pythonw.exe","python3.dll","python312.dll","vcruntime140.dll","vcruntime140_1.dll","LICENSE.txt"):
             z.write(PY/name,name)
         for file in sorted((PY/"DLLs").iterdir()):
@@ -47,15 +50,20 @@ def build():
         dist=metadata.distribution("PyYAML")
         license_file=next(f for f in dist.files if f.name=="LICENSE")
         z.write(dist.locate_file(license_file),"PyYAML-LICENSE.txt")
-        for name in FILES: z.write(ROOT/name,name)
+        for name in FILES:
+            z.write(ROOT/name,name)
+        for f in view_files: z.write(f,f.name)
+        z.write(ROOT/"tests/smoke.py","smoke.py")
         z.write(core,"mihomo.exe")
     csc=Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(csc),"/nologo","/codepage:65001","/platform:x64","/target:winexe",
-        "/optimize+","/win32icon:HarborWing.ico","/r:System.Windows.Forms.dll",
+        "/optimize+","/win32icon:"+str(ROOT/"native/windows/HarborWing.ico"),"/r:System.Windows.Forms.dll",
         "/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
-        "/resource:build/windows.zip,payload","/out:dist/HarborWing.exe","Launcher.cs"],cwd=ROOT,check=True)
+        "/resource:"+str(bundle)+",payload","/out:"+str(exe),str(ROOT/"native/windows/Launcher.cs")],cwd=ROOT,check=True)
     print(exe,round(exe.stat().st_size/1048576,2),"MiB",flush=True)
     subprocess.run([str(exe),"--self-test"],cwd=BUILD,timeout=65,check=True)
+    import shutil
+    shutil.copyfile(exe,DIST/"HarborWing-Web.exe")
     print("Standalone test passed")
 
 if __name__=="__main__": build()

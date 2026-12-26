@@ -33,6 +33,32 @@ def main():
             await desk.stop()
             root.destroy()
     asyncio.run(check())
+    async def web_check():
+        import panel, json
+        from urllib import request
+        web=panel.Panel()
+        try:
+            await web.listen(0)
+            web.service.state()
+            def query():
+                client=request.build_opener(request.ProxyHandler({}))
+                with client.open(web.origin+"/",timeout=3) as response:
+                    assert b"browser.js" in response.read()
+                req=request.Request(web.origin+"/api",data=b'{"cmd":"poll"}',
+                    headers={"Content-Type":"application/json","Origin":web.origin,
+                             "Authorization":"Bearer "+web.token})
+                with client.open(req,timeout=3) as response:
+                    assert json.load(response)["events"][0]["event"]=="state"
+            await asyncio.to_thread(query)
+        finally:
+            await web.close()
+            await web.service.shutdown()
+    asyncio.run(web_check())
+    import wing, ranking
+    if (root_dir/"wing_traffic.dll").exists():
+        assert ranking.native
+        assert ranking.top_rows([{"upload": i} for i in range(510)])[0]["upload"] == 509
+    assert asyncio.run(asyncio.wait_for(wing.launch(True), 30))
 
 if __name__=="__main__":
     try: main()

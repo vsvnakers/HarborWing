@@ -87,15 +87,22 @@ def restore():
 
 def binary():
     explicit=os.getenv("HARBORWING_CORE")
-    if explicit and Path(explicit).is_absolute() and Path(explicit).is_file(): return explicit
+    if explicit:
+        exe=Path(explicit).expanduser().resolve()
+        if exe.is_file(): return str(exe)
+        raise RuntimeError("请检查 HARBORWING_CORE 指向的文件")
     if not WINDOWS:
         path=shutil.which("mihomo")
         if path: return path
         raise RuntimeError("请安装 mihomo 或设置 HARBORWING_CORE")
-    for base in (Path(os.environ["ProgramFiles"]),Path("D:/Program Files")):
+    programs=Path(os.environ["ProgramFiles"])
+    root=Path(__file__).resolve().parents[1]
+    bundled=root/"tools"/"mihomo.exe"
+    if bundled.is_file(): return str(bundled)
+    for base in dict.fromkeys((programs, Path(root.anchor)/programs.name)):
         for exe in (base/"Mihomo"/"mihomo.exe",*base.glob("*Verge/verge-mihomo.exe")):
             if exe.is_file(): return str(exe)
-    raise RuntimeError("未找到内核，请设置 HARBORWING_CORE 为 mihomo.exe 的完整路径")
+    raise RuntimeError("未找到内核，请设置 HARBORWING_CORE 为 mihomo.exe 的路径")
 
 def freeport():
     with socket.socket() as sock:

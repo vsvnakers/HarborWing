@@ -32,18 +32,18 @@ class Inputs(unittest.TestCase):
         initial={"ProxyServer":["localhost:1000",1],"ProxyEnable":[0,4]}
         db=initial.copy()
         with tempfile.TemporaryDirectory() as tmp, patch.object(b,"HOME",Path(tmp)),patch.object(b,"BACKUP",Path(tmp)/"backup"),patch.object(b.winreg,"OpenKey",MagicMock()),patch.object(b,"read",lambda k,n:db.get(n)),patch.object(b,"write",lambda k,n,v:db.update({n:v})),patch.object(b,"refresh"):
-            b.system_on(8765)
+            b.system_on(7890)
             self.assertEqual(db["ProxyEnable"][0],1)
             b.restore()
             self.assertEqual(db,initial)
-            b.system_on(8765)
+            b.system_on(7890)
             db["ProxyServer"]=["other",1]
             with self.assertRaises(RuntimeError): b.restore()
             self.assertEqual(db["ProxyServer"][0],"other")
 
     def test_tun_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg=b.config(nodes.parse("127.0.0.1:8070")[0],0,8765,"PROXY","BLOCK ads.example.org",True)
+            cfg=b.config(nodes.parse("127.0.0.1:8070")[0],0,7890,"PROXY","BLOCK ads.example.org",True)
             p=Path(tmp)/"cfg.json"
             p.write_text(json.dumps(cfg))
             result=subprocess.run([b.binary(),"-d",tmp,"-f",str(p),"-t"],capture_output=True,timeout=10)
@@ -85,19 +85,19 @@ class Integration(unittest.IsolatedAsyncioTestCase):
 class WindowsFollow(unittest.TestCase):
     def test_manual(self):
         from inherit import follow
-        cfg,_=follow(8765,("127.0.0.1:8765","<local>;*.corp.test;10.*",False,False))
-        self.assertNotEqual(cfg["mixed-port"],8765)
+        cfg,_=follow(7890,("127.0.0.1:7890","<local>;*.corp.test;10.*",False,False))
+        self.assertNotEqual(cfg["mixed-port"],7890)
         self.assertIn("DOMAIN-SUFFIX,corp.test,DIRECT",cfg["rules"])
         self.assertIn("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",cfg["rules"])
         self.assertEqual(cfg["rules"][-1],"MATCH,N0")
 
     def test_specific(self):
         from inherit import follow
-        cfg,_=follow(8765,("http=localhost:8010;https=localhost:8011","",False,False))
+        cfg,_=follow(7890,("http=localhost:8010;https=localhost:8011","",False,False))
         self.assertEqual(cfg["rules"],["DST-PORT,80,N0","DST-PORT,443,N1","MATCH,DIRECT"])
-        self.assertEqual(follow(8765,("","",False,False))[0]["rules"],["MATCH,DIRECT"])
+        self.assertEqual(follow(7890,("","",False,False))[0]["rules"],["MATCH,DIRECT"])
         for settings in [("","",True,False),("","",False,True)]:
-            with self.assertRaises(RuntimeError): follow(8765,settings)
+            with self.assertRaises(RuntimeError): follow(7890,settings)
 
     def test_occupied(self):
         from inherit import follow

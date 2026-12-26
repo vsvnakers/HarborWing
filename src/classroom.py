@@ -29,7 +29,7 @@ class Desk:
         self.stats.pack(anchor="w", pady=(0,14))
         row = ttk.Frame(body)
         row.pack(fill="x")
-        self.port = tk.StringVar(value="8765")
+        self.port = tk.StringVar(value="7890")
         self.default = tk.StringVar(value="DIRECT")
         self.node = tk.StringVar()
         for name, var, width in [("本机端口",self.port,7),("默认策略",self.default,10),("HTTP 上游",self.node,23)]:
@@ -61,7 +61,7 @@ class Desk:
         self.logs = tk.Text(logs,height=8,state="disabled",bg="#102b42",fg="#a9eee4",padx=10,pady=10)
         self.logs.pack(fill="both",expand=True)
         ttk.Label(help_tab,wraplength=570,justify="left",text="""01   应用入口
-启动后，在应用的 HTTPS 代理设置里填入 http://127.0.0.1:8765。端口随配置调整。应用先用 CONNECT 指定目标域名和 443 端口。
+启动后，在应用的 HTTPS 代理设置里填入 http://127.0.0.1:7890。端口随配置调整。应用先用 CONNECT 指定目标域名和 443 端口。
 
 02   路由选择
 DIRECT 由本机解析并连接公网目标。PROXY 把域名交给你配置的 HTTP 上游，例如 127.0.0.1:8080。BLOCK 会拒绝连接。上游失败不会转直连。

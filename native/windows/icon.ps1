@@ -1,7 +1,7 @@
 # Convert the existing project artwork into a multi-size Windows icon.
 Add-Type -AssemblyName System.Drawing
-$source=[Drawing.Image]::FromFile("$PWD\harbor.png")
-$writer=[IO.BinaryWriter]::new([IO.File]::Create("$PWD\HarborWing.ico"))
+$source=[Drawing.Image]::FromFile("$PSScriptRoot\..\..\docs\harbor.png")
+$writer=[IO.BinaryWriter]::new([IO.File]::Create("$PSScriptRoot\HarborWing.ico"))
 $sizes=16,24,32,48,64,128,256
 $writer.Write([uint16]0)
 $writer.Write([uint16]1)

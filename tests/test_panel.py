@@ -1,0 +1,115 @@
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import bridge
+import panel
+import service
+
+
+class BrowserUI(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name)
+        self.enterContext(patch.multiple(bridge, HOME=path, STATE=path/"profile.bin",
+                                         BACKUP=path/"recovery.json"))
+        self.enterContext(patch.object(service, "PREF", path/"appearance.txt"))
+        self.web = panel.Panel()
+        self.addAsyncCleanup(self.web.service.shutdown)
+        self.addAsyncCleanup(self.web.close)
+        await self.web.listen(0)
+        self.web.service.state()
+
+    async def request(self, msg=None, path="/api", **headers):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.web.port)
+        data = json.dumps(msg).encode()
+        fields = {"Host":self.web.address,"Origin":self.web.origin,
+                  "Authorization":"Bearer "+self.web.token,
+                  "Content-Type":"application/json","Content-Length":str(len(data)),**headers}
+        request = ("POST" if msg else "GET")+f" {path} HTTP/1.1\r\n"
+        request += "".join(f"{k}: {v}\r\n" for k,v in fields.items())
+        writer.write((request+"\r\n").encode()+data)
+        head, body = (await reader.read()).split(b"\r\n\r\n",1)
+        writer.close()
+        await writer.wait_closed()
+        return int(head.split()[1]),body
+
+    async def test_access(self):
+        for headers in ({"Host":"example.org"}, {"Origin":"https://example.org"},
+                        {"Authorization":"Bearer wrong"}, {"Content-Type":"text/plain"}):
+            self.assertEqual(await self.request(dict(cmd="quit"), **headers), (403,b""))
+        self.assertFalse(self.web.closed.is_set())
+        self.assertEqual(await self.request(path="/../profile.bin"), (404,b""))
+        self.assertEqual(await self.request(dict(cmd="unknown")), (400,b""))
+        status, html = await self.request(path="/")
+        self.assertEqual(status,200)
+        self.assertIn(b"browser.js",html)
+        self.assertNotIn(self.web.token.encode(),html)
+        self.assertEqual(self.web.server.sockets[0].getsockname()[0],"127.0.0.1")
+
+    async def test_config_and_quit(self):
+        status, data = await self.request(dict(cmd="poll"))
+        self.assertEqual(status,200)
+        serial = json.loads(data)["serial"]
+        self.assertTrue(self.web.connected.is_set())
+        await self.request(dict(cmd="rules",lines="DIRECT my.example.org",default="BLOCK"))
+        self.assertEqual(bridge.load()["default"],"BLOCK")
+        await self.request(dict(cmd="preview",lines="DIRECT my.example.org",default="BLOCK",
+                                host="my.example.org"))
+        _, data = await self.request(dict(cmd="poll",since=serial))
+        self.assertIn(b'"event": "preview"',data)
+        await self.request(dict(cmd="quit"))
+        await asyncio.wait_for(self.web.closed.wait(),1)
+
+    async def test_desktop_handoff(self):
+        import wing
+        import sys
+        from unittest.mock import AsyncMock, Mock
+        proc = Mock()
+        proc.stdout = asyncio.StreamReader()
+        proc.stdin.is_closing.return_value = False
+        proc.returncode = None
+        proc.wait = AsyncMock(return_value=0)
+        proc.stdout.feed_data(b'{"cmd":"ready"}\n{"cmd":"web"}\n')
+        async def loop(s):
+            s.state()
+            await asyncio.Event().wait()
+        async def idle(*args):
+            await asyncio.Event().wait()
+        async def opened(p):
+            self.web = p
+            connected.set()
+        await self.web.close()
+        connected=asyncio.Event()
+        with patch.object(wing,"view",return_value=Path(sys.executable)), \
+             patch.object(wing,"reopen",idle), patch.object(panel.Panel,"open",opened), \
+             patch.object(service.Service,"loop",loop), \
+             patch.object(asyncio,"create_subprocess_exec",AsyncMock(return_value=proc)):
+            task=asyncio.create_task(wing.launch())
+            try:
+                await asyncio.wait_for(connected.wait(),3)
+                await self.request(dict(cmd="poll"))
+                proc.returncode=0
+                proc.stdout.feed_eof()
+                await asyncio.sleep(.1)
+                self.assertFalse(task.done())
+                await self.request(dict(cmd="rules",lines="BLOCK example.net",default="DIRECT"))
+                self.assertEqual(bridge.load()["lines"],"BLOCK example.net")
+                await self.request(dict(cmd="quit"))
+                self.assertTrue(await asyncio.wait_for(task,3))
+            finally:
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+
+    async def test_collision(self):
+        second = panel.Panel()
+        self.addAsyncCleanup(second.close)
+        await second.listen(self.web.port)
+        self.assertNotEqual(second.port,self.web.port)
+        await self.request(dict(cmd="settings",target=service.DEFAULT,auto=False,
+                                automatic=False,port=self.web.port))
+        self.assertNotEqual(self.web.service.data["port"],self.web.port)

@@ -32,7 +32,7 @@ class Tray:
         if not self.window: raise c.WinError()
         self.old=self.setproc(self.window,-4,self.callback)
         load=api(u,"LoadImageW",ptr,ptr,w.LPCWSTR,w.UINT,c.c_int,c.c_int,w.UINT)
-        self.icon=load(None,str(Path(__file__).with_name("HarborWing.ico")),1,32,32,16)
+        self.icon=load(None,str(Path(__file__).resolve().parents[1]/"native/windows/HarborWing.ico"),1,32,32,16)
         self.data=Data(c.sizeof(Data),self.window,1,7,0x8001,self.icon,"HarborWing · 双击打开，右键菜单")
         self.ready=bool(self.old and self.icon and self.notify(0,c.byref(self.data)))
 

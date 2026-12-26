@@ -25,6 +25,6 @@ class AddressTests(unittest.TestCase):
         self.assertEqual(filters.matching(nodes,"one.test","http"),[])
     def test_linux(self):
         with patch.object(bridge,"WINDOWS",False),patch.dict(os.environ,{"https_proxy":"http://127.0.0.1:7890","no_proxy":".test,localhost"},clear=True):
-            cfg,_=inherit.follow(8765,inherit.read_system())
+            cfg,_=inherit.follow(7890,inherit.read_system())
             self.assertIn("DST-PORT,443,N0",cfg["rules"])
             self.assertIn("DOMAIN-SUFFIX,test,DIRECT",cfg["rules"])

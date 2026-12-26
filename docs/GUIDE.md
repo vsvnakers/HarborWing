@@ -1,12 +1,12 @@
 # 从一次网页访问读懂代理内核
 
-> 此文记录 0.1 教学版（classroom.py 和 engine.py），第 06–08 节是当时的设计计划。当前工作台由 app.py 调用 Mihomo，功能与启动步骤见 [README](README.md)，动态图见 [交互专题](index.html)。
+> 此文记录 0.1 教学版（classroom.py 和 engine.py），第 06–08 节是当时的设计计划。新版工作台通过 [服务层](../src/service.py) 调用 Mihomo，经典界面保留在 [app.py](../src/app.py)，功能与启动步骤见 [README](../README.md)，动态图见 [交互专题](index.html)。
 
 按 01–04 阅读可以对照源码走通一条连接。05–08 解释如何扩展为多节点服务。后续设计均未默认启用。
 
 ## 01　谁在替谁连接
 
-假设应用要访问 https://store.example.org/cart。应用知道网页路径 /cart。配置显式 HTTP 代理后，它先向本机 127.0.0.1:8765 建立 TCP 连接，请求建立通向 store.example.org:443 的隧道。浏览器实际发出的头部可能更多。
+假设应用要访问 https://store.example.org/cart。应用知道网页路径 /cart。配置显式 HTTP 代理后，它先向本机 127.0.0.1:7890 建立 TCP 连接，请求建立通向 store.example.org:443 的隧道。浏览器实际发出的头部可能更多。
 
 ~~~http
 CONNECT store.example.org:443 HTTP/1.1

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://assets.harborwing.invalid; base-uri 'none'; form-action 'none'">
+<title>HarborWing</title><link rel="stylesheet" href="shell.css">
+</head><body>
+<aside>
+<div class="brand"><img src="https://assets.harborwing.invalid/harbor.png" alt="">HarborWing</div>
+<nav id="nav"></nav>
+<div class="foot"><button data-do="guide" id="guide"></button><button data-page="settings" id="settingsLink"></button><div id="trayInfo"></div></div>
+</aside>
+<main>
+<header><h1 id="title">概览</h1><span id="status">正在读取</span><div class="right" id="tools"></div></header>
+<div id="scroll"><article id="offline" hidden role="alert">后台连接中断，正在重连。请确认服务仍在运行，未确认的修改请重新检查。</article>
+<section id="home">
+<div class="split">
+<article class="hero">
+<svg class="waves" viewBox="0 0 600 220" preserveAspectRatio="none" aria-hidden="true" id="waves"></svg>
+<div class="eyeline"><span class="lamp"></span><span id="online">连接中</span><span id="clock"></span></div>
+<h2 id="active">跟随系统</h2><div id="route"></div>
+<div class="heroBottom"><button data-do="copy" id="local"></button><button data-do="mode" id="modeBtn"></button></div>
+<button class="power" data-do="toggle" id="power" title="启动或停止代理"></button>
+</article>
+<article class="quick"><h3>快速设置</h3><div id="switches"></div></article>
+</div>
+<div class="split">
+<article class="traffic"><div class="row"><h3>实时流量</h3><div class="small right">最近 60 秒</div></div>
+<div class="rates" id="rates"></div>
+<div id="plot" class="plot"></div><div id="hover" hidden></div>
+</article>
+<article class="summary"><div class="row"><h3>连接概况</h3><button class="bare right" data-page="connections">详情 ↗</button></div><div id="totals"></div></article>
+</div>
+<article class="recent"><div class="row"><h3>最近活动</h3><button data-page="logs" class="bare right">全部日志 ↗</button></div><div id="last"></div></article>
+</section>
+<section hidden id="nodes">
+<div class="row wrap"><input id="query" placeholder="搜索节点、地址或协议    Ctrl + F" type="search"><select id="sort"><option>默认顺序</option><option>延迟优先</option><option>按名称</option></select>
+<button data-do="speed" class="right">全部测速</button><button data-do="fast">选最快</button><button class="primary" data-page="subs">＋ 添加节点</button></div>
+<p id="nodeCount"></p><div id="nodeGrid" class="grid"></div>
+</section>
+<section hidden id="subs">
+<article><h3>导入订阅</h3><p>支持 HTTPS 订阅地址、节点链接、YAML、JSON 和 Base64。仅导入节点，不执行外部规则。</p>
+<div class="row wrap"><input type="password" id="url" autocomplete="off" placeholder="https://  订阅地址"><button data-do="fetch" class="primary">下载并合并</button></div>
+<label class="check"><input id="remember" type="checkbox">加密保存此链接，每 6 小时自动更新</label>
+<textarea id="text" rows="5" placeholder="粘贴节点配置或每行一个地址，也可以从本地选择文件"></textarea>
+<div class="row"><input type="file" id="file" hidden><button data-do="file">选择文件</button><span id="filename" class="small"></span><button data-do="import" class="right primary">导入文本</button></div>
+</article><article><h3>已保存的订阅</h3><p>自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
+<section hidden id="connections">
+<div class="row wrap"><input type="search" id="filter" placeholder="进程、目标、规则或出口"><label class="check"><input type="checkbox" id="group">按进程汇总</label><button id="pause" data-do="pause">暂停更新</button></div>
+<p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></section>
+<section hidden id="rules">
+<article><div class="row wrap"><h3>地址分流</h3><span class="right small">默认出口</span><select id="default"><option value="DIRECT">直连</option><option value="PROXY">代理</option><option value="BLOCK">拦截</option></select><button data-do="saveRules" class="primary">保存并应用</button></div>
+<p>从上到下首次匹配。支持域名后缀、=精确域名、IPv4 / IPv6 和网段。跟随系统时仅保存草稿，不接管上游策略。</p>
+<div class="row wrap"><select id="action"><option value="BLOCK">拦截</option><option value="DIRECT">直连</option><option value="PROXY">代理</option></select><input id="pattern" placeholder="域名、网址或 IP/CIDR"><button data-do="addRule">添加</button><button data-do="preview">测试匹配</button></div>
+<p id="matched"></p><div id="ruleList"></div><details><summary>批量编辑规则文本</summary><textarea rows="6" id="raw"></textarea></details></article></section>
+<section hidden id="logs"><article><div class="row"><h3>运行记录</h3><button class="right" data-do="clear">清空</button></div><p>仅保留本次运行的最近 300 条事件。</p><div id="logList"></div></article></section>
+<section hidden id="settings"><article><h3>网络与自动化</h3><p>设置保存在当前 Windows 账户下。运行中修改网络参数可能重连。</p>
+<div class="field"><label for="port">本地端口</label><input id="port" type="number" min="1" max="65535"></div>
+<div class="field"><label for="target">HTTPS 测速地址</label><input id="target" type="url"></div>
+<label class="check"><input type="checkbox" id="auto">每 5 分钟自动测速，最多同时测试 5 个节点</label>
+<label class="check"><input type="checkbox" id="automatic">连续两次探测失败后自动切换备用节点</label>
+<p>智能切换仅对独立代理模式下的 PROXY 流量生效，至少需要两个节点。系统上游变化会自动检测。</p><div class="row"><button data-do="saveSettings" class="primary">保存设置</button></div></article>
+<article><h3>外观与系统</h3><div class="field"><label for="theme">颜色模式</label><select id="theme"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div><p id="systemInfo"></p>
+<button id="recovery" data-do="restore" hidden>恢复上次代理设置</button></article>
+<article><h3>浏览器控制台</h3>
+<p id="webInfo">用默认浏览器管理当前内核。首次连接后可关闭桌面窗口，后台继续运行。仅限本机访问。</p>
+<button class="primary" id="webAction" data-do="web">在浏览器打开</button></article></section>
+</div></main>
+<dialog id="modal"><div class="row"><h3 id="modalTitle"></h3><button data-do="dismiss" class="right bare">✕</button></div><div id="modalBody"></div></dialog>
+<div role="status" id="toast" hidden></div>
+<script src="icons.js"></script><script src="shell.js"></script></body></html>

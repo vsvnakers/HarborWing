@@ -6,4 +6,5 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+if not exist "build\view\WingView.exe" python scripts\build_view.py
 start "" pythonw.exe "%~dp0HarborWing.pyw"

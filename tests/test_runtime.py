@@ -15,7 +15,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(h.points),1)
 
     def test_groups(self):
-        c=dict(metadata=dict(processPath=r"C:\Apps\demo.exe",host="demo.test",network="tcp"),
+        c=dict(metadata=dict(processPath=r"Apps\demo.exe",host="demo.test",network="tcp"),
                chains=["N2","HarborWing"],upload=5,download=7)
         row=monitor.rows([c,c,{}],True,"demo.test")[0]
         self.assertEqual((row[0],row[-2],row[-1]),("demo.exe",10,14))

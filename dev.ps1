@@ -1,33 +1,36 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([ValidateSet('test','build','run','doctor','publish')][string]$Task='test')
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8='1'
+$env:PYTHONPATH=Join-Path $PSScriptRoot 'src'
 function Invoke-CheckedCommand {
     param([string]$Program, [string[]]$Arguments)
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) {throw "$Program exited with code $LASTEXITCODE"}
 }
 function Test-HarborWing {
-    Invoke-CheckedCommand 'python' @('-m','unittest','-v')
-    Invoke-CheckedCommand 'python' @('check_ui.py')
-    Invoke-CheckedCommand 'node' @('test_lab.js')
-    Invoke-CheckedCommand 'node' @('test_mobile.js')
+    Invoke-CheckedCommand 'python' @('-m','unittest','discover','-s','tests','-v')
+    Invoke-CheckedCommand 'python' @('tests/check_ui.py')
+    Invoke-CheckedCommand 'node' @('tests/test_lab.js')
+    Invoke-CheckedCommand 'node' @('tests/test_mobile.js')
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     switch ($Task) {
         'doctor' {
-            foreach ($name in 'python','node','git','ssh','cl','cmake','ninja') {
+            foreach ($name in 'python','node','git','ssh','cl','cmake','ninja','cargo','rustc') {
                 Get-Command $name -ErrorAction SilentlyContinue | Select-Object Name, Source
             }
             Invoke-CheckedCommand 'python' @('-c','import sys, tkinter, yaml, bridge; print(sys.version); print("Tk",tkinter.TkVersion,"PyYAML",yaml.__version__);print(bridge.binary())')
         }
         'test' {Test-HarborWing}
-        'run' {Invoke-CheckedCommand 'python' @('app.py')}
+        'run' {
+            Invoke-CheckedCommand 'python' @('scripts/build_view.py')
+            Invoke-CheckedCommand 'python' @('HarborWing.pyw')}
         'build' {
             Test-HarborWing
-            Invoke-CheckedCommand 'python' @('build_windows.py')
-            Get-FileHash -Algorithm SHA256 -LiteralPath '.\dist\HarborWing.exe'
+            Invoke-CheckedCommand 'python' @('scripts/build_windows.py')
+            Get-FileHash -Algorithm SHA256 -LiteralPath '.\dist\HarborWing-Preview.exe'
         }
         'publish' {
             $url = git remote get-url --push origin

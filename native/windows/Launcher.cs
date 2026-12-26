@@ -7,11 +7,14 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
+[assembly: AssemblyInformationalVersion("0.4.0-local-preview")]
 [assembly: AssemblyVersion("0.4.0.0")]
 class Launcher {
     [STAThread]
     static int Main(string[] args) {
         bool test = args.Length==1 && args[0]=="--self-test";
+        bool web = (args.Length==1 && args[0]=="--web") ||
+            Path.GetFileNameWithoutExtension(Application.ExecutablePath).EndsWith("-Web",StringComparison.OrdinalIgnoreCase);
         string folder = Path.Combine(Path.GetTempPath(), "HarborWing-"+Guid.NewGuid().ToString("N"));
         try {
             Directory.CreateDirectory(folder);
@@ -24,7 +27,7 @@ class Launcher {
                     entry.ExtractToFile(path);
                 }
             }
-            var info=new ProcessStartInfo(Path.Combine(folder,"pythonw.exe"),test?"-B smoke.py":"-B HarborWing.pyw");
+            var info=new ProcessStartInfo(Path.Combine(folder,"pythonw.exe"),test?"-B smoke.py":web?"-B HarborWing.pyw --web":"-B HarborWing.pyw");
             info.WorkingDirectory=folder;
             info.UseShellExecute=false;
             info.CreateNoWindow=true;
@@ -46,7 +49,11 @@ class Launcher {
             if(!test) MessageBox.Show(e.Message,"HarborWing");
             return 2;
         } finally {
-            try { Directory.Delete(folder,true); } catch(IOException){} catch(UnauthorizedAccessException){}
+            for(int attempt=0; attempt<8 && Directory.Exists(folder); attempt++){
+                try { Directory.Delete(folder,true); break; }
+                catch(IOException){} catch(UnauthorizedAccessException){}
+                System.Threading.Thread.Sleep(250);
+            }
         }
     }
 }

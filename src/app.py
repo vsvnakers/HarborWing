@@ -39,7 +39,7 @@ class Desk:
         self.nodes=data.get("nodes",[])
         if not self.nodes and data.get("server"): self.nodes=parse(data["server"])[0]
         self.selected=data.get("selected",0)
-        self.port=tk.StringVar(value=data.get("port",8765))
+        self.port=tk.StringVar(value=data.get("port",7890))
         self.mode=tk.StringVar(value="跟随系统")
         self.default=tk.StringVar(value=data.get("default","DIRECT"))
         self.auto=tk.BooleanVar(value=data.get("auto",False))
@@ -162,7 +162,7 @@ TUN    管理员模式下创建虚拟网卡，接管 IPv4 路由与常规 DNS。
 
 PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连接。
 选择节点时默认出口将变成 PROXY，已有域名规则仍优先。测速会向每个节点发送测试请求。""").pack(anchor="w",pady=16)
-        ttk.Button(guide,text="打开 HTML 交互专题  ↗",command=lambda:webbrowser.open(Path(__file__).with_name("index.html").resolve().as_uri())).pack(anchor="w")
+        ttk.Button(guide,text="打开 HTML 交互专题  ↗",command=lambda:webbrowser.open((Path(__file__).resolve().parents[1]/"docs/index.html").as_uri())).pack(anchor="w")
         self.query.trace_add("write",lambda *_:self.draw())
         self.protocol.trace_add("write",lambda *_:self.draw())
         appearance.apply(self)
@@ -302,7 +302,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
         return dict(automatic=self.automatic.get(),nodes=self.nodes,selected=self.selected,lines=self.rules.get("1.0","end-1c"),port=self.port.get(),default=self.default.get(),target=self.target.get(),auto=self.auto.get())
 
     def save(self):
-        try: b.save(self.profile())
+        try: b.save({**b.load(), **self.profile()})
         except Exception:
             self.log("配置未保存，请检查用户目录权限及可用空间")
             return False
