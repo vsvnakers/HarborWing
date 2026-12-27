@@ -1,102 +1,134 @@
 <div align="center">
 
-<img src="docs/harbor.png" width="88" alt="港翼">
+<img src="docs/harbor.png" width="88" alt="港翼 HarborWing">
 
 # HarborWing · 港翼
 
-**把代理入口、节点和每一条连接放在同一个工作台。**
+**把自研 Rust 内核、节点优选、应用代理托管与每一条连接放进同一个工作台。**
 
-[Windows 快速开始](#快速开始)　·　[功能与权限](#功能与权限)　·　[交互实验](docs/index.html)　·　[开发指南](#本地开发)　·　[架构](docs/ARCHITECTURE.md)
+[下载体验](#下载与版本)　·　[核心特性](#核心特性)　·　[快速开始](#快速开始)　·　[双内核能力](#自研-rust-内核与双内核架构)　·　[本地开发](#本地开发)　·　[架构与文档](#文档与交互实验)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/night.png">
-  <img src="docs/dashboard.png" alt="工作台显示继承的上游、实际监听端口、快捷设置和一分钟流量曲线">
+  <img src="docs/dashboard.png" alt="HarborWing 工作台：HarborWing Core 运行状态、节点切换、实时流量曲线与连接概况">
 </picture>
 
-[浅色界面](docs/dashboard.png)　·　[深色界面](docs/night.png)　·　截图使用独立的演示数据
+[浅色界面](docs/dashboard.png)　·　[深色界面](docs/night.png)　·　截图使用独立合成演示数据
 
 </div>
 
-> [下载最新 Windows x64 版本](https://github.com/vsvnakers/HarborWing/releases/latest) · 桌面版和浏览器版任选其一。项目是本地代理客户端，远程服务和订阅由你提供。
+---
+
+## 下载与版本
+
+> [稳定版下载（Latest）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[体验版与全部发布记录（v0.6.0-beta.1）](https://github.com/vsvnakers/HarborWing/releases)
+>
+> 项目是本地代理客户端，远程节点与订阅由你自行提供。所有 Windows x64 安装包均内置 Python 与代理内核，下载单个 EXE 即可直接运行，无需另装运行环境。
+
+| 入口形态 | 双内核版（Mihomo + HarborWing Core） | 纯自研 Rust 单内核版（无 Mihomo） |
+| --- | --- | --- |
+| **桌面窗口（WebView2）** | `HarborWing-Desktop.exe` | `HarborWing-Core-Desktop.exe` |
+| **浏览器控制台（后台常驻）** | `HarborWing-Web.exe` | `HarborWing-Core-Web.exe` |
+
+- 稳定版（`main` 分支）与体验版（`develop` 分支）使用独立配置目录（体验版位于独立的 `Preview` 目录），互不覆盖。
+- 普通代理与跟随模式**无需管理员权限**；TUN 虚拟网卡需要管理员权限与 Wintun 驱动。
+- 可执行文件目前未进行代码签名，下载后请对照 Release 中的 `SHA256SUMS.txt` 校验完整性。
+
+---
+
+## 核心特性
+
+- **双内核与自研 HarborWing Core（Rust）**：体验版内置约 **4.3 MiB** 的纯 Rust 代理内核，支持在「设置 → 代理内核」中随时与 Mihomo 切换，也提供完全不依赖 Mihomo 的独立单内核版。
+- **主流现代协议全覆盖**：Rust 内核原生实现 HTTP/SOCKS5、Shadowsocks（AEAD / 2022）、VMess AEAD、VLESS（含 Reality uTLS / Vision）、Trojan、Hysteria2（含 Salamander 混淆、端口跳跃、Brutal 拥塞控制与 QUIC GSO/GRO 优化），支持 TCP/UDP 转发、Fake-IP 与 DoH HTTP/2 连接池。
+- **多代理友好共存**：默认「跟随系统」模式只读继承本机代理及通配绕过规则，端口被占用时自动避让；开启/关闭系统代理具备所有权保护与冲突保留，不覆盖其他代理软件的配置。
+- **可视化分流与完整 Geo 数据库**：支持专属服务频道（如 Gemini / ChatGPT / Claude / 开发者服务）、按地区（`REGION:JP`）或指定节点（`N0`）路由、进程名分流（`proc:`）、远程规则集 24 小时自动刷新，以及可选完整 `geoip.dat` / `geosite.dat`（支持 SHA-256 校验安装）。
+- **稳连与容错机制**：延迟与稳定性综合选优、主节点异常自动故障切换、单请求坏 IP 冷却回退，首页一键「换个 IP」与 5 项网络体检诊断。
+- **应用代理托管中心**：免管理员权限托管常用软件快捷方式（保留原图标、动态读取当前端口、停服自动直连防断网），同时支持用户级环境变量与 Git / npm / IDE 代理配置一键同步与还原。
+- **高度可定制工作台**：圆形运行状态标识、6 套主题色预设、5 种内置艺术背景与本地壁纸上传（含磨砂透明度调节），支持浅色/深色自动切换，桌面窗口与浏览器控制台双入口任选。
+
+---
 
 ## 快速开始
 
-1. **运行**　双击 Windows x64 桌面版 `HarborWing-Desktop.exe`。已包含 Python 和 Mihomo。新版界面使用系统 WebView2，无法启动时尝试经典界面。两个版本均未签名，请核对 SHA256SUMS.txt。
-2. **检查入口**　默认跟随 Windows。本地代理首选端口为 `7890`，已有配置优先。跟随模式下若端口已被占用或与上游冲突，自动改用空闲端口。概览上方显示上游，左下方显示本应用实际监听地址。点击地址复制，把它填入需要转发的应用。已有系统代理可继续使用。
-3. **选择节点**　在「订阅管理」导入 HTTPS 链接、文件或文本。「代理节点」支持搜索、测速和选择最快的可用结果。选择节点会将默认出口改成代理，从跟随模式切到本地代理。
-4. **确认路径**　在「流量与进程」搜索目标域名，核对出口与规则。只有经过本实例的连接才会出现。需要系统接管时，在概览单独启用。
+1. **启动工作台**　双击 `HarborWing-Desktop.exe`（或 `HarborWing-Web.exe` 直接在默认浏览器打开控制台）。新版界面基于系统 WebView2，异常时自动回退经典界面。
+2. **确认监听入口**　首次启动默认「跟随系统」，优先监听 `127.0.0.1:7890`；若本机已有其他代理占用该端口，将自动切换至空闲端口并在概览卡片明确提示。点击地址即可复制，也支持一键「导入原机代理」。
+3. **导入订阅与测速**　在「订阅管理」粘贴 HTTPS 链接、导入文件或节点文本；在「代理节点」一键测速或开启自动优选，选中节点后即可切到本地代理并按规则分流。
+4. **核对连接与托管应用**　在「流量与进程」实时查看每条连接的命中规则、出口节点与速率；需要让特定工具或 IDE 自动走代理时，在「应用托管」一键配置；需要接管全系统时，在概览单独开启系统代理或 TUN。
 
-## 浏览器控制台
+---
 
-双击 **HarborWing-Web.exe**，默认浏览器会打开已授权的管理页，不需要启动桌面窗口。两个 EXE 各自独立可用，任选一个即可。也可以给 HarborWing-Desktop.exe 加上 `--web` 参数。源码环境支持 `python HarborWing.pyw --web`。
+## 自研 Rust 内核与双内核架构
 
-- **从桌面接入**　在设置中点击「在浏览器打开」，等待网页显示运行状态。此时可以关闭桌面窗口，代理和网页服务继续运行。两个界面使用同一个内核和配置，编辑时建议一次只在一个界面保存。
-- **管理端口**　默认 `http://127.0.0.1:18765/`，与代理端口、内核 API 独立。冲突时自动换空闲端口，以地址栏为准。启动前可以在 PowerShell 设置 `$env:HARBORWING_WEB_PORT='19280'`。
-- **再次打开**　刷新同一标签页会保留授权。新标签页直接输入地址没有凭证，Windows 下再次双击网页启动器即可。请勿转发启动链接。关闭所有标签页后，服务仍会运行。
-- **完全退出**　在网页设置里点击「退出后台服务」并确认。此操作也会关闭仍在运行的桌面窗口。概览电源键仅控制代理转发。网页模式运行期间不需要 WebView2 桌面运行时。
-
-## 功能与权限
-
-| 入口 | 处理方式 | Windows 权限 |
+| 能力维度 | HarborWing Core（Rust 自研） | Mihomo |
 | --- | --- | --- |
-| 跟随系统 | 约每 4 秒读取上游与例外，变更时重启转发，遇到冲突自动选空闲端口 | 普通用户，只读 |
-| 本地代理 | 监听 127.0.0.1，接受 HTTP 和 SOCKS 请求，使用本地规则 | 普通用户 |
-| 系统代理 | 更新当前用户的代理地址和开关，停止时尝试恢复 | 普通用户，受组策略限制 |
-| TUN | 建立虚拟网卡，处理 IPv4 路由和常规 DNS | 管理员，需要可用驱动 |
+| **本地入口** | HTTP/1.1、HTTPS CONNECT、SOCKS5（TCP + UDP ASSOCIATE） | 混合代理端口 |
+| **节点协议** | SS / SS-2022、VMess AEAD、VLESS（Reality uTLS / Vision）、Trojan、Hysteria2（Salamander / 端口跳跃 / Brutal）、HTTP/SOCKS5 | 含更多冷门扩展协议 |
+| **传输与复用** | TCP、TLS / uTLS、WebSocket、HTTPUpgrade、gRPC（HTTP/2 池）、QUIC（GSO/GRO） | 完整支持 |
+| **DNS 与 Fake-IP** | 本地 DNS 监听、缓存、Fake-IP 域名还原、DoH（HTTP/2 单飞连接复用） | 完整支持 |
+| **分流与 Geo** | 域名 / 关键词 / CIDR / 端口 / 进程名（`proc:`）、远程规则集、外部文本与完整 `geoip.dat` / `geosite.dat` | 完整支持 |
+| **监控与容错** | 实时字节与连接统计、原生 Windows 进程归属、单请求回退与坏 IP 冷却 | 内核统计与进程识别 |
+| **Windows TUN** | 双栈 IPv4/IPv6 协议栈、异常路由清理与切网自愈（需管理员权限与 Wintun） | 支持 |
 
-统一代理直接继承地址和端口。分开的 HTTP、HTTPS 上游按目标端口 80、443 近似匹配。支持常见域名、网段和本地名称例外。PAC 或仅自动发现时保留系统原有选路，停止固定转发。系统代理和 TUN 需要主动确认。改变入口或重载配置可能中断现有连接。
+- Rust 内核遇上游失败时严格不静默回退直连；配置预检会在节点页清晰标出不兼容字段。
+- 详细内核设计与第六阶段 Hysteria2 / VMess / DoH / 弱网实测报告见 [内核设计文档](https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md) 与 [第六阶段验证报告](https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE6_RESULTS.md)。
 
-### 自动化
+---
 
-| 功能 | 何时执行 | 行为 |
+## 入口模式与权限说明
+
+| 入口模式 | 工作方式 | Windows 权限要求 |
 | --- | --- | --- |
-| 订阅更新 | 勾选保存后，每 15 分钟检查是否满 6 小时 | 合并新增节点，更新同源同名同地址同协议的凭据，保留本地节点。系统代理模式暂停 |
-| 延迟测试 | 手动，或勾选后约每 5 分钟 | 通过节点请求 HTTPS 目标，最多并发 5 个，单次超时 5 秒。结果单位 ms |
-| 智能切换 | 自定义模式使用 PROXY 且至少两个节点 | 每 30 秒探测，连续两次失败后分批找替代节点。切换后冷却 90 秒，仅影响新连接 |
-| 流量监测 | 运行时约每秒 | 60 秒速率曲线，按流量列出前 500 条活跃连接。进程汇总基于显示范围 |
+| **跟随系统** | 每约 4 秒读取当前系统代理与例外名单，冲突自动避让端口 | 普通用户（只读） |
+| **本地代理** | 仅监听 `127.0.0.1` 混合端口，按本地规则与节点池转发 | 普通用户 |
+| **系统代理** | 写入当前用户 WinINET 代理，停止时校验归属并恢复原值 | 普通用户（受组策略限制） |
+| **TUN 模式** | 创建虚拟网卡接管系统流量与 DNS | 管理员权限 + Wintun 驱动 |
 
-测速默认访问 `https://www.gstatic.com/generate_204`，可在设置更换。测速产生网络请求，反映访问延迟。托盘注册失败时最小化到任务栏。未接入网页时，点击窗口关闭按钮会退出并清理内核。
+### 分流规则语法示例
 
-### 分流规则
-
-支持列表编辑、排序、停用、批量粘贴与本地匹配预览。首条命中生效。跟随模式保留自己的上游规则，本地规则在其余三种入口应用。
+规则自上而下首条命中生效，支持在界面中拖拽排序、启停、导入静态/远程规则集与本地命中预览：
 
 ~~~text
 DIRECT =login.example.org
-PROXY example.org
-BLOCK ads.example.net
+REGION:JP api.openai.com
+N0 github.com
+BLOCK geosite:ads
+DIRECT geoip:cn
 DIRECT 192.168.0.0/16
+PROXY proc:Code.exe
 ~~~
 
-第一条仅匹配登录域名，第二条覆盖根域和其他子域。IP 网段匹配已有 IP，规则预览不会主动查询 DNS。
+### 浏览器控制台与隐私保护
 
-### 导入和隐私
+- **浏览器模式**：双击 `HarborWing-Web.exe`（或运行 `python HarborWing.pyw --web`）在默认浏览器打开本机授权页（默认 `http://127.0.0.1:18765/`，可通过 `$env:HARBORWING_WEB_PORT` 自定义）。关闭标签页后服务仍在后台运行，可在「设置 → 退出后台服务」彻底退出。
+- **本地加密与隐私**：Windows 下使用当前用户 DPAPI 加密保存节点与敏感配置（`%LOCALAPPDATA%\HarborWing\profile.bin`，体验版独立存放），内核仅在启动瞬间读取配置并随即清理，无遥测上传。
+- **异常恢复**：如遇异常中断，重新打开后可在设置页恢复系统代理；若检测到其他代理修改了注册表，将自动保留对方设置并把冲突记录写入 `wininet-conflict.json`。
 
-- 支持常见 HTTP、SOCKS5、SS、VMess、VLESS、Trojan、Hysteria2 参数，支持 YAML、JSON、Base64 和逐行链接。每次最多 1 MiB，节点池最多 500 个。不支持插件、YAML 锚点、IPv6 节点字面量及部分扩展字段。只导入节点，忽略远端脚本和规则。
-- 只导入可信订阅。默认不保存订阅地址。Windows 用当前用户 DPAPI 加密 `%LOCALAPPDATA%\HarborWing\profile.bin`。内核启动时短暂生成明文配置，加载完成后删除。避免分享配置、截图中的节点地址、旧版 settings.json 或临时目录。
-- 如异常退出，重启后在设置恢复系统代理。检测到其他程序改写时保留现场，检查 `wininet-conflict.json` 及 Windows 网络设置。不要手动结束转发进程。
+---
 
 ## 本地开发
 
-Windows 打包使用 64 位 Python 3.12、Tk、PyYAML、Node.js、.NET Framework 编译器和可信的 Mihomo。可将可信的内核放到项目的 `tools/` 目录，或通过环境变量指定路径。首次构建窗口会下载并校验固定版本的 WebView2 SDK。Rust 组件可选，安装 Cargo 时需配套 MSVC 工具链。
+Windows 完整构建需要 Python 3.12（x64）、Tk、PyYAML、Node.js、.NET Framework 编译器及 Rust / Cargo（MSVC 工具链）；双内核模式另需指定可信的 Mihomo 可执行文件路径。
 
 ~~~powershell
 python -m pip install -r requirements.txt
 $env:HARBORWING_CORE = '.\tools\mihomo.exe'
+python scripts/build_native.py
 .\dev.ps1 doctor
 .\dev.ps1 run
 .\dev.ps1 test
-.\dev.ps1 build
+.\dev.ps1 build        # 双内核版 -> dist/
+.\dev.ps1 build-rust   # 纯自研 Rust 单内核版 -> dist/rust-only/
 ~~~
 
-产物为 `dist/HarborWing-Desktop.exe` 和 `dist/HarborWing-Web.exe`，启动模式在编译时确定，文件改名不会影响默认入口。运行 `--self-test` 可在独立临时目录检查内核、经典窗口和 WebView2。手动构建仅生成测试附件。分发前请核对 [第三方组件](THIRD_PARTY.md) 和项目授权。
-
-| 平台 | 当前范围 |
+| 平台 | 支持范围 |
 | --- | --- |
-| Windows x64 | 新版桌面工作台，经典界面回退 |
-| Linux | 安装 Python 3.11+、Tk、PyYAML 和 mihomo 后运行 `python3 HarborWing.pyw`。经典界面支持环境变量代理和本地转发，配置为权限 0600 的明文文件 |
-| iOS / 移动浏览器 | [移动端工具](docs/mobile.html) 可预览规则和学习请求流程，不能接管设备流量。运行 `python scripts/package_web.py` 打包静态资源 |
+| **Windows x64** | 完整桌面工作台（WebView2）、浏览器控制台、双内核与纯 Rust 单内核独立打包 |
+| **Linux** | 安装 Python 3.11+、Tk、PyYAML 及对应内核后运行 `python3 HarborWing.pyw`（支持 `--web`） |
+| **移动端浏览器** | [移动端预览工具](docs/mobile.html) 支持规则匹配测试与请求流程演示（不接管设备流量） |
 
-## 从一次请求开始读代码
+---
 
-先在本地打开 [交互实验室](docs/index.html)，切换 DNS、分流与代理路径。再读 [请求逐步讲解](docs/GUIDE.md) 和 [模块与运行机制](docs/ARCHITECTURE.md)，对照教学内核与桌面实现。
+## 文档与交互实验
+
+- [交互实验与项目介绍页](docs/index.html)　·　[请求逐步讲解](docs/GUIDE.md)　·　[模块与架构说明](docs/ARCHITECTURE.md)
+- [自研内核设计与协议支持](https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md)　·　[第六阶段实测与验证](https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE6_RESULTS.md)　·　[Windows 发行流程](https://github.com/vsvnakers/HarborWing/blob/develop/docs/RELEASING.md)　·　[第三方组件与许可](THIRD_PARTY.md)
