@@ -34,6 +34,18 @@ class Phase6UnitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(original.read_bytes(), b"previous")
             self.assertEqual(geodata.dat_tags("geosite"), {"cn"})
 
+    def test_tcp_allocator_inside_udp_exclusion(self):
+        tcp, udp = MagicMock(), MagicMock()
+        tcp.__enter__.return_value = tcp
+        udp.__enter__.return_value = udp
+        tcp.getsockname.side_effect = [("127.0.0.1", 51000), ("127.0.0.1", 13579)]
+        udp.bind.side_effect = [OSError(10013, "excluded"), None]
+        with patch.object(b.socket, "socket", side_effect=[tcp, udp, tcp, udp]), \
+             patch.object(b.secrets, "randbelow", return_value=3579):
+            self.assertEqual(b.freeport(), 13579)
+        tcp.bind.assert_called_with(("127.0.0.1", 13579))
+        udp.bind.assert_called_with(("127.0.0.1", 13579))
+
     def test_udp_conflict_and_redirect(self):
         import socket
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:

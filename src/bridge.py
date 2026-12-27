@@ -161,13 +161,18 @@ def binary():
 
 def freeport():
     # DNS and mixed listeners may need the same number in both protocols.
-    for _ in range(32):
+    # Windows can allocate a long sequence of TCP ports inside a UDP
+    # exclusion range. Scatter retries instead of following that sequence.
+    for attempt in range(64):
+        candidate = 0 if attempt == 0 else 10000 + secrets.randbelow(55536)
         with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
-            tcp.bind(("127.0.0.1",0))
-            addr=tcp.getsockname()
             try:
+                tcp.bind(("127.0.0.1",candidate))
+                addr=tcp.getsockname()
                 udp.bind(addr)
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (13, 48, 98, 10013, 10048):
+                    raise
                 continue
             return addr[1]
     raise OSError("无法分配本机 TCP / UDP 端口")
