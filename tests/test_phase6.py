@@ -73,6 +73,7 @@ class Phase6UnitTests(unittest.IsolatedAsyncioTestCase):
             await svc.action(dict(cmd="importSystem"))
             self.assertEqual(len(svc.data["nodes"]), 1)
 
+    @patch.object(inherit, "read_system", lambda: ("", "", False, False))
     async def test_geodata_and_remote_ruleset_lifecycle(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -124,6 +125,7 @@ class Phase6UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(filters.preview("DIRECT geosite:direct", "www.example.cn", "BLOCK")[1], "DIRECT")
         self.assertEqual(filters.preview("BLOCK geosite:gfw", "www.baidu.com", "DIRECT")[1], "DIRECT")
 
+    @patch.object(inherit, "read_system", lambda: ("", "", False, False))
     async def test_rule_source_24h_auto_refresh_schedule_and_execution(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
