@@ -1,5 +1,6 @@
 __pycache__/
 native/traffic/target/
+native/core/target/
 *.log
 *.local.*
 .env*
@@ -33,3 +34,5 @@ config.yaml
 config.yml
 .vscode/
 .idea/
+docs/LEARNING_GUIDE.md
+docs/LEARNING_VISUAL.html

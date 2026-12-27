@@ -1,0 +1,770 @@
+//! Indexed, priority-exact rule engine.
+//! Preserves exact first-match semantics while matching exact domains, suffixes,
+//! and ports in O(1)/O(labels) and parsing IP addresses at most once per lookup.
+use crate::{
+    bad,
+    geo::{self, GeoIpTag, GeoSiteTag},
+    Endpoint,
+};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io,
+    net::IpAddr,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        Arc, RwLock,
+    },
+    time::{Duration, Instant},
+};
+
+const FAILOVER_COOLDOWN_SECS: u64 = 300;
+const FAILOVER_MAX_ENTRIES: usize = 2048;
+
+/// Per-host bad-node short-term cooldown memory so requests that failed on one proxy IP
+/// immediately route around it for 5 minutes without stalling other hosts.
+#[derive(Default)]
+pub struct FailoverMemory {
+    cooling: RwLock<HashMap<(String, usize), Instant>>,
+    pub attempts: AtomicU64,
+    pub recovered: AtomicU64,
+}
+
+impl FailoverMemory {
+    #[cfg(test)]
+    pub fn is_cooling(&self, host: &str, idx: usize) -> bool {
+        let now = Instant::now();
+        let map = self.cooling.read().unwrap();
+        map.get(&(host.to_owned(), idx))
+            .is_some_and(|&exp| exp > now)
+    }
+
+    pub fn mark_bad(&self, host: &str, idx: usize) {
+        let now = Instant::now();
+        let mut map = self.cooling.write().unwrap();
+        if map.len() >= FAILOVER_MAX_ENTRIES {
+            map.retain(|_, exp| *exp > now);
+            if map.len() >= FAILOVER_MAX_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, exp)| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(
+            (host.to_owned(), idx),
+            now + Duration::from_secs(FAILOVER_COOLDOWN_SECS),
+        );
+    }
+
+    pub fn mark_good(&self, host: &str, idx: usize) {
+        let present = {
+            let map = self.cooling.read().unwrap();
+            map.contains_key(&(host.to_owned(), idx))
+        };
+        if present {
+            self.cooling
+                .write()
+                .unwrap()
+                .remove(&(host.to_owned(), idx));
+        }
+    }
+
+    pub fn candidates(&self, host: &str, primary: usize, total: usize, peers: &[usize]) -> Vec<usize> {
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut ordered = Vec::with_capacity(total.min(8));
+        ordered.push(primary);
+        for &p in peers {
+            if p < total && !ordered.contains(&p) {
+                ordered.push(p);
+                if ordered.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if ordered.len() < 8 {
+            for idx in 0..total {
+                if !ordered.contains(&idx) {
+                    ordered.push(idx);
+                    if ordered.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        let map = self.cooling.read().unwrap();
+        let mut fresh = Vec::with_capacity(ordered.len());
+        let mut stale = Vec::new();
+        for idx in ordered {
+            let cooling = map
+                .get(&(host.to_owned(), idx))
+                .is_some_and(|&exp| exp > now);
+            if cooling {
+                stale.push(idx);
+            } else {
+                fresh.push(idx);
+            }
+        }
+        drop(map);
+        fresh.extend(stale);
+        fresh.truncate(4);
+        fresh
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TunConfig {
+    pub enable: bool,
+    pub device: String,
+    pub mtu: usize,
+    pub auto_route: bool,
+    pub dns_hijack: bool,
+}
+
+impl Default for TunConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            device: "HarborWing".into(),
+            mtu: 1500,
+            auto_route: true,
+            dns_hijack: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq)]
+pub enum Exit {
+    Direct,
+    Reject,
+    Node(usize),
+    Group,
+}
+
+enum SpecialMatch {
+    All,
+    Local,
+    Keyword(String),
+    NetworkProto(bool), // true = udp, false = tcp
+    ProcessName(String),
+    GeoIp(GeoIpTag),
+    GeoSite(GeoSiteTag),
+}
+
+struct SpecialRule {
+    prio: usize,
+    matcher: SpecialMatch,
+    exit: Exit,
+    kind: &'static str,
+}
+
+pub struct Config {
+    pub port: u16,
+    pub dns: crate::dns::Resolver,
+    pub tun: TunConfig,
+    pub outbound_if: Arc<AtomicU32>,
+    pub hy2: crate::hysteria2::Hy2Pool,
+    pub grpc: crate::grpc::GrpcPool,
+    pub fallback: bool,
+    pub failover: FailoverMemory,
+    node_peers: Vec<Vec<usize>>,
+    pub nodes: Vec<Value>,
+    exact: HashMap<String, (usize, Exit, &'static str)>,
+    suffix: HashMap<String, (usize, Exit, &'static str)>,
+    ports: HashMap<u16, (usize, Exit, &'static str)>,
+    v4_nets: Vec<(Ipv4Net, usize, Exit, &'static str)>,
+    v6_nets: Vec<(Ipv6Net, usize, Exit, &'static str)>,
+    special: Vec<SpecialRule>,
+    has_proc_rules: bool,
+    active: AtomicUsize,
+}
+
+fn index(s: &str, count: usize) -> io::Result<usize> {
+    s.strip_prefix('N')
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v < count)
+        .ok_or_else(bad)
+}
+
+impl Config {
+    pub fn read(data: &Value) -> io::Result<Self> {
+        if data["allow-lan"] == true {
+            return Err(bad());
+        }
+        let mut tun = TunConfig::default();
+        if let Some(tv) = data.get("tun") {
+            if tv["enable"] == true {
+                tun.enable = true;
+                if let Some(dev) = tv["device"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                {
+                    tun.device = dev.to_string();
+                }
+                if let Some(m) = tv["mtu"].as_u64() {
+                    tun.mtu = (m as usize).clamp(1280, 9000);
+                }
+                tun.auto_route = tv["auto-route"].as_bool().unwrap_or(true);
+                tun.dns_hijack = match tv.get("dns-hijack") {
+                    Some(Value::Array(arr)) => !arr.is_empty(),
+                    Some(Value::Bool(b)) => *b,
+                    _ => true,
+                };
+            }
+        }
+        let port = match data.get("mixed-port") {
+            None => 0,
+            Some(v) => v
+                .as_u64()
+                .filter(|p| (1..=65535).contains(p))
+                .ok_or_else(bad)? as u16,
+        };
+        let nodes = data["proxies"].as_array().ok_or_else(bad)?.clone();
+        for (i, n) in nodes.iter().enumerate() {
+            if n["name"] != format!("N{i}")
+                || !matches!(
+                    n["type"].as_str(),
+                    Some("http" | "socks5" | "ss" | "vmess" | "vless" | "trojan" | "hysteria2")
+                )
+                || (n["type"] == "trojan"
+                    && n["tls"] == false
+                    && !matches!(n["server"].as_str(), Some("127.0.0.1" | "::1")))
+                || n["skip-cert-verify"] == true
+                || n["server"].as_str().is_none()
+                || !matches!(n["port"].as_u64(), Some(1..=65535))
+            {
+                return Err(bad());
+            }
+            if let Some(net) = n["network"].as_str() {
+                if !matches!(net, "tcp" | "ws" | "grpc" | "httpupgrade") {
+                    return Err(bad());
+                }
+            }
+            if let Some(fp) = n["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+                crate::upstream::parse_sha256_fingerprint(fp)?;
+            }
+            if n["type"] == "hysteria2" {
+                if n["password"].as_str().filter(|s| !s.is_empty()).is_none() {
+                    return Err(bad());
+                }
+                if let Some(obfs) = n["obfs"].as_str().filter(|s| !s.is_empty()) {
+                    if obfs != "salamander"
+                        || n["obfs-password"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .is_none()
+                    {
+                        return Err(bad());
+                    }
+                }
+                if !n["ports"].is_null() {
+                    crate::hysteria2::parse_port_ranges(&n["ports"])?;
+                }
+            }
+            if n.get("reality-opts").is_some() {
+                if n["type"] != "vless" {
+                    return Err(bad());
+                }
+                let server = n["server"].as_str().ok_or_else(bad)?;
+                if crate::reality::RealityOptions::from_node(n, server, None)?.is_none() {
+                    return Err(bad());
+                }
+            }
+            if let Some(flow) = n["flow"].as_str().filter(|s| !s.is_empty()) {
+                if n["type"] != "vless"
+                    || flow != "xtls-rprx-vision"
+                    || n.get("reality-opts").is_none()
+                    || n["network"].as_str().unwrap_or("tcp") != "tcp"
+                {
+                    return Err(bad());
+                }
+            }
+        }
+        let group = data["proxy-groups"][0]["proxies"][0].as_str();
+        let active = AtomicUsize::new(match group {
+            Some(s) => index(s, nodes.len())?,
+            None => 0,
+        });
+
+        let mut exact = HashMap::new();
+        let mut suffix = HashMap::new();
+        let mut ports = HashMap::new();
+        let mut v4_nets = Vec::new();
+        let mut v6_nets = Vec::new();
+        let mut special = Vec::new();
+        let mut has_proc_rules = false;
+
+        let raw_rules = data["rules"].as_array().ok_or_else(bad)?;
+        let mut last_is_match = false;
+        for (prio, rule) in raw_rules.iter().enumerate() {
+            let mut fields: Vec<_> = rule.as_str().ok_or_else(bad)?.split(',').collect();
+            if fields.last() == Some(&"no-resolve") {
+                fields.pop();
+            }
+            let exit = match fields.pop().ok_or_else(bad)? {
+                "DIRECT" => Exit::Direct,
+                "REJECT" => Exit::Reject,
+                "HarborWing" if group.is_some() => Exit::Group,
+                name => Exit::Node(index(name, nodes.len())?),
+            };
+            last_is_match = false;
+            match fields.as_slice() {
+                ["MATCH"] => {
+                    last_is_match = true;
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::All,
+                        exit,
+                        kind: "MATCH",
+                    });
+                }
+                ["DOMAIN-REGEX", "^[^.]+$"] => {
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::Local,
+                        exit,
+                        kind: "DOMAIN-REGEX",
+                    });
+                }
+                ["DOMAIN", v] => {
+                    exact
+                        .entry(v.to_ascii_lowercase())
+                        .or_insert((prio, exit, "DOMAIN"));
+                }
+                ["DOMAIN-SUFFIX", v] => {
+                    suffix
+                        .entry(v.to_ascii_lowercase())
+                        .or_insert((prio, exit, "DOMAIN-SUFFIX"));
+                }
+                ["DOMAIN-KEYWORD", v] if !v.is_empty() => {
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::Keyword(v.to_ascii_lowercase()),
+                        exit,
+                        kind: "DOMAIN-KEYWORD",
+                    });
+                }
+                ["DST-PORT", v] => {
+                    let p: u16 = v.parse().map_err(|_| bad())?;
+                    ports.entry(p).or_insert((prio, exit, "DST-PORT"));
+                }
+                ["NETWORK", v] => {
+                    let is_udp = match v.to_ascii_lowercase().as_str() {
+                        "tcp" => false,
+                        "udp" => true,
+                        _ => return Err(bad()),
+                    };
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::NetworkProto(is_udp),
+                        exit,
+                        kind: "NETWORK",
+                    });
+                }
+                ["IP-CIDR", v] => match v.parse::<IpNet>().map_err(|_| bad())? {
+                    IpNet::V4(net) => v4_nets.push((net, prio, exit, "IP-CIDR")),
+                    IpNet::V6(net) => v6_nets.push((net, prio, exit, "IP-CIDR6")),
+                },
+                ["IP-CIDR6", v] => match v.parse::<IpNet>().map_err(|_| bad())? {
+                    IpNet::V6(net) => v6_nets.push((net, prio, exit, "IP-CIDR6")),
+                    IpNet::V4(net) => v4_nets.push((net, prio, exit, "IP-CIDR")),
+                },
+                ["PROCESS-NAME", v] if !v.trim().is_empty() => {
+                    has_proc_rules = true;
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::ProcessName(v.trim().to_ascii_lowercase()),
+                        exit,
+                        kind: "PROCESS-NAME",
+                    });
+                }
+                ["GEOIP", v] => {
+                    let tag = GeoIpTag::parse(v).ok_or_else(bad)?;
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::GeoIp(tag),
+                        exit,
+                        kind: "GEOIP",
+                    });
+                }
+                ["GEOSITE", v] => {
+                    let tag = GeoSiteTag::parse(v).ok_or_else(bad)?;
+                    special.push(SpecialRule {
+                        prio,
+                        matcher: SpecialMatch::GeoSite(tag),
+                        exit,
+                        kind: "GEOSITE",
+                    });
+                }
+                _ => return Err(bad()),
+            }
+        }
+        if !last_is_match {
+            return Err(bad());
+        }
+        let fallback = data["fallback"].as_bool().unwrap_or(false);
+        let mut node_peers = vec![Vec::new(); nodes.len()];
+        if let Some(arr) = data["node-regions"].as_array() {
+            let tags: Vec<Option<&str>> = (0..nodes.len())
+                .map(|i| {
+                    arr.get(i)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+            for i in 0..nodes.len() {
+                if let Some(tag) = tags[i] {
+                    for (j, other) in tags.iter().enumerate() {
+                        if i != j && *other == Some(tag) {
+                            node_peers[i].push(j);
+                        }
+                    }
+                }
+            }
+        }
+        let dns = crate::dns::Resolver::new(&data["dns"])?;
+        let outbound_if = dns.outbound_if.clone();
+        Ok(Self {
+            port,
+            nodes,
+            dns,
+            tun,
+            outbound_if,
+            hy2: crate::hysteria2::Hy2Pool::default(),
+            grpc: crate::grpc::GrpcPool::default(),
+            fallback,
+            failover: FailoverMemory::default(),
+            node_peers,
+            exact,
+            suffix,
+            ports,
+            v4_nets,
+            v6_nets,
+            special,
+            has_proc_rules,
+            active,
+        })
+    }
+
+    pub fn peers_of(&self, i: usize) -> &[usize] {
+        self.node_peers.get(i).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn has_process_rules(&self) -> bool {
+        self.has_proc_rules
+    }
+
+    pub fn select(&self, i: usize) -> bool {
+        if i >= self.nodes.len() {
+            return false;
+        }
+        self.active.store(i, Ordering::Relaxed);
+        true
+    }
+
+    pub fn route(&self, d: &Endpoint) -> (Exit, &'static str) {
+        self.route_full(d, false, None)
+    }
+
+    #[cfg(test)]
+    pub fn route_proto(&self, d: &Endpoint, is_udp: bool) -> (Exit, &'static str) {
+        self.route_full(d, is_udp, None)
+    }
+
+    pub fn route_full(
+        &self,
+        d: &Endpoint,
+        is_udp: bool,
+        process: Option<&str>,
+    ) -> (Exit, &'static str) {
+        let mut best: (usize, Exit, &'static str) = (usize::MAX, Exit::Reject, "REJECT");
+
+        if let Some(&hit) = self.exact.get(&d.host) {
+            if hit.0 < best.0 {
+                best = hit;
+            }
+        }
+
+        if !self.suffix.is_empty() {
+            let mut rem = d.host.as_str();
+            loop {
+                if let Some(&hit) = self.suffix.get(rem) {
+                    if hit.0 < best.0 {
+                        best = hit;
+                    }
+                }
+                match rem.find('.') {
+                    Some(dot) => rem = &rem[dot + 1..],
+                    None => break,
+                }
+            }
+        }
+
+        if let Some(&hit) = self.ports.get(&d.port) {
+            if hit.0 < best.0 {
+                best = hit;
+            }
+        }
+
+        let mut parsed_ip: Option<Option<IpAddr>> = None;
+        let get_ip = |cache: &mut Option<Option<IpAddr>>| -> Option<IpAddr> {
+            *cache.get_or_insert_with(|| {
+                if d.host.bytes().any(|b| b.is_ascii_digit() || b == b':') {
+                    d.host.parse::<IpAddr>().ok()
+                } else {
+                    None
+                }
+            })
+        };
+
+        if !self.v4_nets.is_empty() || !self.v6_nets.is_empty() {
+            if let Some(ip) = get_ip(&mut parsed_ip) {
+                match ip {
+                    IpAddr::V4(v4) => {
+                        for &(net, prio, exit, kind) in &self.v4_nets {
+                            if prio >= best.0 {
+                                break;
+                            }
+                            if net.contains(&v4) {
+                                best = (prio, exit, kind);
+                                break;
+                            }
+                        }
+                    }
+                    IpAddr::V6(v6) => {
+                        for &(net, prio, exit, kind) in &self.v6_nets {
+                            if prio >= best.0 {
+                                break;
+                            }
+                            if net.contains(&v6) {
+                                best = (prio, exit, kind);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for r in &self.special {
+            if r.prio >= best.0 {
+                break;
+            }
+            let matched = match &r.matcher {
+                SpecialMatch::All => true,
+                SpecialMatch::Local => !d.host.contains('.') && !d.host.contains(':'),
+                SpecialMatch::Keyword(kw) => d.host.contains(kw.as_str()),
+                SpecialMatch::NetworkProto(u) => *u == is_udp,
+                SpecialMatch::ProcessName(target) => process
+                    .map(|p| p.eq_ignore_ascii_case(target))
+                    .unwrap_or(false),
+                SpecialMatch::GeoIp(tag) => get_ip(&mut parsed_ip)
+                    .map(|ip| geo::match_geoip(*tag, ip))
+                    .unwrap_or(false),
+                SpecialMatch::GeoSite(tag) => geo::match_geosite(*tag, &d.host),
+            };
+            if matched {
+                best = (r.prio, r.exit, r.kind);
+                break;
+            }
+        }
+
+        let exit = if best.1 == Exit::Group {
+            Exit::Node(self.active.load(Ordering::Relaxed))
+        } else {
+            best.1
+        };
+        (exit, best.2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ordered() {
+        let c = Config::read(&json!({
+            "proxies": [],
+            "rules": [
+                "DOMAIN,login.example.org,DIRECT",
+                "DOMAIN-SUFFIX,example.org,REJECT",
+                "DOMAIN-KEYWORD,tracker,REJECT",
+                "IP-CIDR,10.0.0.0/8,REJECT,no-resolve",
+                "IP-CIDR6,2001:db8::/32,REJECT,no-resolve",
+                "NETWORK,udp,REJECT",
+                "MATCH,DIRECT"
+            ]
+        }))
+        .unwrap();
+        for (h, e) in [
+            ("login.example.org", Exit::Direct),
+            ("example.org", Exit::Reject),
+            ("a.example.org", Exit::Reject),
+            ("noexample.org", Exit::Direct),
+            ("my-tracker-api.net", Exit::Reject),
+            ("10.0.0.1", Exit::Reject),
+            ("2001:db8::1", Exit::Reject),
+        ] {
+            assert_eq!(c.route(&Endpoint::new(h, 443).unwrap()).0, e);
+        }
+        assert_eq!(
+            c.route_proto(&Endpoint::new("noexample.org", 443).unwrap(), true)
+                .0,
+            Exit::Reject
+        );
+    }
+
+    #[test]
+    fn large_rule_priority_exactness() {
+        let mut rules: Vec<String> = (0..5000)
+            .map(|i| format!("DOMAIN-SUFFIX,site{i}.example.net,REJECT"))
+            .collect();
+        rules.insert(10, "DOMAIN,allow.site4999.example.net,DIRECT".into());
+        rules.insert(2500, "DST-PORT,8443,DIRECT".into());
+        rules.push("MATCH,DIRECT".into());
+        let c = Config::read(&json!({"proxies": [], "rules": rules})).unwrap();
+        assert_eq!(
+            c.route(&Endpoint::new("allow.site4999.example.net", 443).unwrap())
+                .0,
+            Exit::Direct
+        );
+        // Rule index 1500 (site1499.example.net REJECT) precedes index 2500 (DST-PORT 8443 DIRECT)
+        assert_eq!(
+            c.route(&Endpoint::new("a.site1499.example.net", 8443).unwrap())
+                .0,
+            Exit::Reject
+        );
+        // Rule index 2500 (DST-PORT 8443 DIRECT) precedes index 4999 (site4998.example.net REJECT)
+        assert_eq!(
+            c.route(&Endpoint::new("a.site4998.example.net", 8443).unwrap())
+                .0,
+            Exit::Direct
+        );
+    }
+
+    #[test]
+    fn fail_closed() {
+        for rules in [
+            json!(["UNKNOWN,DIRECT", "MATCH,DIRECT"]),
+            json!(["GEOIP,UNKNOWN_CC,DIRECT", "MATCH,DIRECT"]),
+            json!(["GEOSITE,unknown-tag,DIRECT", "MATCH,DIRECT"]),
+            json!(["MATCH,N0"]),
+            json!([]),
+        ] {
+            assert!(Config::read(&json!({"proxies": [], "rules": rules})).is_err());
+        }
+    }
+
+    #[test]
+    fn process_geoip_and_geosite_rules() {
+        let c = Config::read(&json!({
+            "proxies": [],
+            "rules": [
+                "PROCESS-NAME,curl.exe,REJECT",
+                "GEOSITE,ads,REJECT",
+                "GEOSITE,cn,DIRECT",
+                "GEOIP,PRIVATE,DIRECT,no-resolve",
+                "GEOIP,CN,DIRECT,no-resolve",
+                "GEOSITE,geolocation-!cn,REJECT",
+                "MATCH,DIRECT"
+            ]
+        }))
+        .unwrap();
+        assert!(c.has_process_rules());
+        assert_eq!(
+            c.route_full(&Endpoint::new("www.baidu.com", 443).unwrap(), false, Some("curl.exe")),
+            (Exit::Reject, "PROCESS-NAME")
+        );
+        assert_eq!(
+            c.route_full(&Endpoint::new("www.baidu.com", 443).unwrap(), false, Some("chrome.exe")),
+            (Exit::Direct, "GEOSITE")
+        );
+        assert_eq!(
+            c.route_full(&Endpoint::new("github.com", 443).unwrap(), false, Some("chrome.exe")),
+            (Exit::Reject, "GEOSITE")
+        );
+        assert_eq!(
+            c.route_full(&Endpoint::new("ad.doubleclick.net", 443).unwrap(), false, None),
+            (Exit::Reject, "GEOSITE")
+        );
+        assert_eq!(
+            c.route_full(&Endpoint::new("114.114.114.114", 53).unwrap(), true, None),
+            (Exit::Direct, "GEOIP")
+        );
+        assert_eq!(
+            c.route_full(&Endpoint::new("192.168.1.10", 80).unwrap(), false, None),
+            (Exit::Direct, "GEOIP")
+        );
+    }
+
+    #[test]
+    fn extended_geosite_tags_route() {
+        let c = Config::read(&json!({
+            "proxies": [],
+            "rules": [
+                "GEOSITE,gfw,REJECT",
+                "GEOSITE,proxy,REJECT",
+                "GEOSITE,direct,DIRECT",
+                "MATCH,DIRECT"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            c.route(&Endpoint::new("www.youtube.com", 443).unwrap()).0,
+            Exit::Reject
+        );
+        assert_eq!(
+            c.route(&Endpoint::new("api.github.com", 443).unwrap()).0,
+            Exit::Reject
+        );
+        assert_eq!(
+            c.route(&Endpoint::new("www.baidu.com", 443).unwrap()).0,
+            Exit::Direct
+        );
+    }
+
+    #[test]
+    fn failover_memory_prioritizes_region_peers_and_avoids_bad_host_ip() {
+        let c = Config::read(&json!({
+            "fallback": true,
+            "node-regions": ["US", "JP", "US", "SG"],
+            "proxies": [
+                {"name": "N0", "type": "http", "server": "127.0.0.1", "port": 10001},
+                {"name": "N1", "type": "http", "server": "127.0.0.1", "port": 10002},
+                {"name": "N2", "type": "http", "server": "127.0.0.1", "port": 10003},
+                {"name": "N3", "type": "http", "server": "127.0.0.1", "port": 10004}
+            ],
+            "rules": ["MATCH,N0"]
+        }))
+        .unwrap();
+        assert!(c.fallback);
+        // Same-region peer N2 comes right after primary N0
+        assert_eq!(
+            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0)),
+            vec![0, 2, 1, 3]
+        );
+        // Mark N0 bad for site-a.test: site-a skips N0 immediately, site-b still tries N0 first
+        c.failover.mark_bad("site-a.test", 0);
+        assert!(c.failover.is_cooling("site-a.test", 0));
+        assert_eq!(
+            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0)),
+            vec![2, 1, 3, 0]
+        );
+        assert_eq!(
+            c.failover.candidates("site-b.test", 0, 4, c.peers_of(0)),
+            vec![0, 2, 1, 3]
+        );
+        // Recovery clears cooldown
+        c.failover.mark_good("site-a.test", 0);
+        assert!(!c.failover.is_cooling("site-a.test", 0));
+    }
+}

@@ -19,6 +19,12 @@ const glyphs={
  chip:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
  speed:'M4 18a10 10 0 1 1 16 0M12 14l5-6m-6 7a1 1 0 1 0 2 0 1 1 0 1 0-2 0',
  pulse:'M3 18v3m6-9v9m6-14v14m6-18v18',
- check:'M4 12l5 5L20 6',next:'M9 5l7 7-7 7',dot:'M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0'
+ check:'M4 12l5 5L20 6',next:'M9 5l7 7-7 7',dot:'M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
+ spark:'M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z',
+ chat:'M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20l1.4-4.7A8.5 8.5 0 1 1 21 11.5z',
+ brain:'M12 3a4 4 0 0 0-4 4v1a3 3 0 0 0-2 5.2A3.5 3.5 0 0 0 9 19h6a3.5 3.5 0 0 0 3-5.8A3 3 0 0 0 16 8V7a4 4 0 0 0-4-4zm0 5v8',
+ layers:'M12 3 3 8l9 5 9-5-9-5zM3 13l9 5 9-5M3 17l9 5 9-5',
+ apps:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM17 14v6M14 17h6',
+ palette:'M12 2a10 10 0 1 0 0 20h1.5a2.5 2.5 0 0 0 0-5H13a2 2 0 0 1 0-4h4a5 5 0 0 0 0-10zM7.5 10.5h.01M10.5 7.5h.01M14.5 7.5h.01'
 };
 function icon(n,w=19){return '<svg aria-hidden="true" viewBox="0 0 24 24" width="'+w+'" height="'+w+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="'+glyphs[n]+'"/></svg>'}

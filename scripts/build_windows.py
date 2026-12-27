@@ -13,21 +13,29 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"src"))
 import bridge
 PY=Path(sys.base_prefix)
-BUILD=ROOT/"build"
-DIST=ROOT/"dist"
+RUST_ONLY="--rust-only" in sys.argv
+FLAVOR="rust-only" if RUST_ONLY else ""
+BUILD=ROOT/"build"/FLAVOR
+DIST=ROOT/"dist"/FLAVOR
 FILES=["HarborWing.pyw","native/windows/HarborWing.ico","README.md","THIRD_PARTY.md"]
-FILES+=["src/"+f+".py" for f in "wing panel app service ranking processes bridge appearance engine filters monitor nodes rule_ui health inherit tray".split()]
-FILES+=["docs/"+f for f in "GUIDE.md ARCHITECTURE.md harbor.png mobile.html mobile.js index.html theme.js lab.js".split()]
+FILES+=["src/"+f+".py" for f in "wing panel app service cores diagnose apphost geodata ranking processes bridge appearance engine filters monitor nodes rule_ui health inherit tray".split()]
+FILES+=["docs/"+f for f in "GUIDE.md CORE.md PHASE2_RESULTS.md ARCHITECTURE.md harbor.png dashboard.png night.png mobile.html mobile.js index.html lab.html theme.js lab.js".split()]
 FILES+=["desktop/"+f for f in "home.html shell.css shell.js browser.js icons.js".split()]
 def build():
     if sys.platform!="win32" or sys.version_info[:2]!=(3,12) or sys.maxsize<2**32:
         raise SystemExit("Requires Windows x64 CPython 3.12")
-    BUILD.mkdir(exist_ok=True)
-    DIST.mkdir(exist_ok=True)
+    BUILD.mkdir(exist_ok=True,parents=True)
+    DIST.mkdir(exist_ok=True,parents=True)
     view_files=view_build()+native_build()
+    if "--test-suite" in sys.argv:
+        env=dict(os.environ,PYTHONPATH=str(ROOT/"src"))
+        for cmd in ([sys.executable,"-m","unittest","discover","-s","tests","-v"],
+                    [sys.executable,"tests/check_ui.py"],["node","tests/test_lab.js"],["node","tests/test_mobile.js"]):
+            subprocess.run(cmd,cwd=ROOT,env=env,check=True)
     bundle=BUILD/"windows.zip"
-    core=Path(bridge.binary())
-    print("Packing",subprocess.check_output([str(core),"-v"]).decode().splitlines()[0],flush=True)
+    if not RUST_ONLY:
+        core=Path(bridge.binary())
+        print("Packing",subprocess.check_output([str(core),"-v"]).decode().splitlines()[0],flush=True)
     library=io.BytesIO()
     with zipfile.ZipFile(library,"w") as lib:
         for f in sorted((PY/"Lib").rglob("*.py")):
@@ -53,7 +61,9 @@ def build():
             z.write(ROOT/name,name)
         for f in view_files: z.write(f,f.name)
         z.write(ROOT/"tests/smoke.py","smoke.py")
-        z.write(core,"mihomo.exe")
+        if "--preview" in sys.argv: z.writestr("preview.flag","1")
+        if RUST_ONLY: z.writestr("rust-only.flag","1")
+        else: z.write(core,"mihomo.exe")
     csc=Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     for mode in ("Desktop","Web"):
         exe=DIST/f"HarborWing-{mode}.exe"

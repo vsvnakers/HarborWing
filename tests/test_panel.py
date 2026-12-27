@@ -113,3 +113,24 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         await self.request(dict(cmd="settings",target=service.DEFAULT,auto=False,
                                 automatic=False,port=self.web.port))
         self.assertNotEqual(self.web.service.data["port"],self.web.port)
+
+    async def test_dedicated_ai_channels(self):
+        # Add two mock nodes and bind Gemini to N1, ChatGPT to N0, plus a custom channel
+        self.web.service.data["nodes"] = [
+            dict(type="http", name="HK-Main", server="127.0.0.1", port=bridge.freeport()),
+            dict(type="http", name="US-AI", server="127.0.0.1", port=bridge.freeport()),
+        ]
+        status, _ = await self.request(dict(cmd="channel", action="update", id="gemini", exit="N1", enabled=True))
+        self.assertEqual(status, 200)
+        status, _ = await self.request(dict(cmd="channel", action="add", name="YouTube", domains="youtube.com, googlevideo.com", exit="N0"))
+        self.assertEqual(status, 200)
+        saved = bridge.load()
+        cfg = bridge.config(saved["nodes"], 0, bridge.freeport(), "PROXY", saved["lines"], channels=saved["channels"])
+        self.assertIn("DOMAIN-SUFFIX,gemini.google.com,N1", cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,aistudio.google.com,N1", cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,youtube.com,N0", cfg["rules"])
+        # Removing node 0 should shift Gemini exit from N1 -> N0
+        await self.request(dict(cmd="remove", i=0))
+        saved2 = bridge.load()
+        gem = next(c for c in saved2["channels"] if c["id"] == "gemini")
+        self.assertEqual(gem["exit"], "N0")

@@ -1,7 +1,7 @@
 process.chdir(require('node:path').resolve(__dirname,'../docs'));
 /* Offline model tests. The DOM stub checks transitions, not browser rendering. */
 const fs=require('node:fs'),assert=require('node:assert/strict'),vm=require('node:vm');
-const html=fs.readFileSync('index.html','utf8');
+const html=fs.readFileSync('lab.html','utf8');
 const elements={};
 function stub(id){
  const obj={id,attributes:{},value:'',selectedIndex:0,checked:false,

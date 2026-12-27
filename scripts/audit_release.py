@@ -1,5 +1,6 @@
 """Check the release payload, embedded runtime, and both actual PE launchers."""
 import io
+import sys
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -44,13 +45,22 @@ def audit(data):
 
 
 if __name__=="__main__":
-    payload = (ROOT/"build/windows.zip").read_bytes()
-    required = {"src/panel.py","desktop/browser.js","mihomo.exe","WingView.exe","python312.zip"}
-    if not required.issubset(audit(payload)):
+    rust_only = "--rust-only" in sys.argv
+    flavor = "rust-only" if rust_only else ""
+    payload = (ROOT/"build"/flavor/"windows.zip").read_bytes()
+    required = {"src/panel.py","src/cores.py","harborwing-core.exe","desktop/browser.js","rust-only.flag" if rust_only else "mihomo.exe","WingView.exe","python312.zip"}
+    names = audit(payload)
+    if ("--preview" in sys.argv) != ("preview.flag" in names):
+        raise ValueError("Wrong release channel")
+    if rust_only and any("mihomo" in name.lower() for name in names):
+        raise ValueError("Unexpected external core")
+    if not rust_only and "rust-only.flag" in names:
+        raise ValueError("Unexpected single-core marker")
+    if not required.issubset(names):
         raise ValueError("Incomplete payload")
     binaries = []
     for mode in ("Desktop","Web"):
-        path = ROOT/"dist"/f"HarborWing-{mode}.exe"
+        path = ROOT/"dist"/flavor/f"HarborWing-{mode}.exe"
         exe = path.read_bytes()
         if exe.count(payload)!=1:
             raise ValueError("Payload differs from audited build")

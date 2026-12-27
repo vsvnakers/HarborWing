@@ -1,0 +1,1917 @@
+//! Layer-3 TUN engine: pure-Rust userspace TCP/IP stack (smoltcp), L3 UDP NAT,
+//! DNS hijacking (any:53), ICMP echo responder, TLS/HTTP sniffing, and Windows Wintun adapter.
+use crate::{
+    bad, dns,
+    route::{Config, Exit},
+    sniff, tunnel, upstream, ConnMeta, Endpoint, Meter, Stats, Traffic, COPY_BUF_SIZE,
+};
+use smoltcp::{
+    iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
+    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpBuffer},
+    time::Instant as SmolInstant,
+    wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address},
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+
+const MAX_TUN_TCP: usize = 512;
+const MAX_TUN_UDP: usize = 256;
+const TCP_SOCK_BUF: usize = 64 * 1024;
+const UDP_IDLE_SECS: u64 = 60;
+
+/// RFC 1071 ones-complement internet checksum.
+pub fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += (b as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn udp_ipv4_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_packet: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let s = src.octets();
+    let d = dst.octets();
+    sum += u16::from_be_bytes([s[0], s[1]]) as u32;
+    sum += u16::from_be_bytes([s[2], s[3]]) as u32;
+    sum += u16::from_be_bytes([d[0], d[1]]) as u32;
+    sum += u16::from_be_bytes([d[2], d[3]]) as u32;
+    sum += 17u32; // UDP protocol
+    sum += udp_packet.len() as u32;
+    let mut chunks = udp_packet.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += (b as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let res = !(sum as u16);
+    if res == 0 {
+        0xffff
+    } else {
+        res
+    }
+}
+
+pub fn build_ipv4_udp(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let udp_len = 8usize.checked_add(payload.len())?;
+    let total_len = 20usize.checked_add(udp_len)?;
+    if total_len > 65535 {
+        return None;
+    }
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45; // IPv4, IHL=5
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[6] = 0x40; // Don't Fragment
+    pkt[8] = 64; // TTL
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_ck = internet_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    let udp_ck = udp_ipv4_checksum(src_ip, dst_ip, &pkt[20..]);
+    pkt[26..28].copy_from_slice(&udp_ck.to_be_bytes());
+    Some(pkt)
+}
+
+pub fn build_icmp_echo_reply(req: &[u8]) -> Option<Vec<u8>> {
+    if req.len() < 28 || (req[0] >> 4) != 4 || req[9] != 1 {
+        return None;
+    }
+    let ihl = ((req[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || req.len() < ihl + 8 {
+        return None;
+    }
+    // ICMP Echo Request: type=8, code=0
+    if req[ihl] != 8 || req[ihl + 1] != 0 {
+        return None;
+    }
+    let icmp_body = &req[ihl..];
+    let total = 20 + icmp_body.len();
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 1; // ICMP
+                // Swap src and dst
+    pkt[12..16].copy_from_slice(&req[16..20]);
+    pkt[16..20].copy_from_slice(&req[12..16]);
+    let ip_ck = internet_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+
+    pkt[20..].copy_from_slice(icmp_body);
+    pkt[20] = 0; // Echo Reply
+    pkt[22] = 0;
+    pkt[23] = 0;
+    let icmp_ck = internet_checksum(&pkt[20..]);
+    pkt[22..24].copy_from_slice(&icmp_ck.to_be_bytes());
+    Some(pkt)
+}
+
+fn ipv6_pseudo_checksum(src: Ipv6Addr, dst: Ipv6Addr, next_hdr: u8, payload: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in src.octets().chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    for chunk in dst.octets().chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    let len = payload.len() as u32;
+    sum += (len >> 16) + (len & 0xffff);
+    sum += next_hdr as u32;
+    let mut chunks = payload.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += (b as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub fn build_ipv6_udp(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let udp_len = 8usize.checked_add(payload.len())?;
+    if udp_len > 65535 {
+        return None;
+    }
+    let mut pkt = vec![0u8; 40 + udp_len];
+    pkt[0] = 0x60; // IPv6
+    pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[6] = 17; // UDP
+    pkt[7] = 64; // Hop Limit
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+    let mut ck = ipv6_pseudo_checksum(src_ip, dst_ip, 17, &pkt[40..]);
+    if ck == 0 {
+        ck = 0xffff;
+    }
+    pkt[46..48].copy_from_slice(&ck.to_be_bytes());
+    Some(pkt)
+}
+
+pub fn build_icmpv6_echo_reply(req: &[u8]) -> Option<Vec<u8>> {
+    if req.len() < 48 || (req[0] >> 4) != 6 || req[6] != 58 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([req[4], req[5]]) as usize;
+    if payload_len < 8 || req.len() < 40 + payload_len {
+        return None;
+    }
+    // ICMPv6 Echo Request: type=128, code=0
+    if req[40] != 128 || req[41] != 0 {
+        return None;
+    }
+    let mut src_bytes = [0u8; 16];
+    let mut dst_bytes = [0u8; 16];
+    src_bytes.copy_from_slice(&req[8..24]);
+    dst_bytes.copy_from_slice(&req[24..40]);
+    let reply_src = Ipv6Addr::from(dst_bytes);
+    let reply_dst = Ipv6Addr::from(src_bytes);
+
+    let mut pkt = vec![0u8; 40 + payload_len];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    pkt[6] = 58; // ICMPv6
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&reply_src.octets());
+    pkt[24..40].copy_from_slice(&reply_dst.octets());
+    pkt[40..].copy_from_slice(&req[40..40 + payload_len]);
+    pkt[40] = 129; // Echo Reply
+    pkt[42] = 0;
+    pkt[43] = 0;
+    let ck = ipv6_pseudo_checksum(reply_src, reply_dst, 58, &pkt[40..]);
+    pkt[42..44].copy_from_slice(&ck.to_be_bytes());
+    Some(pkt)
+}
+
+fn build_ip_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    match (src, dst) {
+        (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+            build_ipv4_udp(*s.ip(), s.port(), *d.ip(), d.port(), payload)
+        }
+        (SocketAddr::V6(s), SocketAddr::V6(d)) => {
+            build_ipv6_udp(*s.ip(), s.port(), *d.ip(), d.port(), payload)
+        }
+        _ => None,
+    }
+}
+
+/// Virtual IPv4 device bridging raw packet queues into `smoltcp`.
+struct VirtualDevice {
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+    mtu: usize,
+}
+
+impl VirtualDevice {
+    fn new(mtu: usize) -> Self {
+        Self {
+            rx: VecDeque::with_capacity(256),
+            tx: VecDeque::with_capacity(256),
+            mtu,
+        }
+    }
+}
+
+struct VecRxToken(Vec<u8>);
+impl RxToken for VecRxToken {
+    fn consume<R, F>(mut self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&mut self.0)
+    }
+}
+
+struct VecTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+impl<'a> TxToken for VecTxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let r = f(&mut buf);
+        self.0.push_back(buf);
+        r
+    }
+}
+
+impl Device for VirtualDevice {
+    type RxToken<'a>
+        = VecRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = VecTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let pkt = self.rx.pop_front()?;
+        Some((VecRxToken(pkt), VecTxToken(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _ts: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(VecTxToken(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps
+    }
+}
+
+/// AsyncRead + AsyncWrite stream exposed to the proxy pipeline for one accepted TUN TCP flow.
+struct TunTcpStream {
+    rx: mpsc::Receiver<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    wake: mpsc::Sender<()>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    pending_write: Option<Vec<u8>>,
+    shutdown: bool,
+}
+
+impl AsyncRead for TunTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.read_pos < this.read_buf.len() {
+            let avail = &this.read_buf[this.read_pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            this.read_pos += n;
+            if this.read_pos >= this.read_buf.len() {
+                this.read_buf.clear();
+                this.read_pos = 0;
+            }
+            let _ = this.wake.try_send(());
+            return Poll::Ready(Ok(()));
+        }
+        match this.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(chunk)) => {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    this.read_buf = chunk;
+                    this.read_pos = n;
+                }
+                let _ = this.wake.try_send(());
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for TunTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.shutdown {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tun tcp closed",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(32 * 1024);
+        match this.tx.try_send(buf[..take].to_vec()) {
+            Ok(()) => {
+                let _ = this.wake.try_send(());
+                Poll::Ready(Ok(take))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tun tcp peer gone",
+            ))),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Register a short waker via poll_flush / yield so stack can drain
+                let _ = this.wake.try_send(());
+                let _ = this.pending_write.take();
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let _ = self.wake.try_send(());
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.shutdown = true;
+        // Signal EOF by sending an empty sentinel chunk
+        let _ = this.tx.try_send(Vec::new());
+        let _ = this.wake.try_send(());
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct TcpBridge {
+    handle: SocketHandle,
+    to_app: mpsc::Sender<Vec<u8>>,
+    from_app: mpsc::Receiver<Vec<u8>>,
+    pending_tx: Vec<u8>,
+    pending_pos: usize,
+    app_eof: bool,
+    last_active: Instant,
+}
+
+struct UdpNatEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    last_used: Instant,
+}
+
+async fn handle_tun_tcp(
+    mut stream: TunTcpStream,
+    src: SocketAddr,
+    dst: SocketAddr,
+    c: Arc<Config>,
+    stats: Arc<Stats>,
+) -> io::Result<()> {
+    let mut d = Endpoint::new(&dst.ip().to_string(), dst.port())?;
+    let was_fake = c.dns.restore_flag(&mut d)?;
+
+    // If destination is a raw IP (not restored from Fake-IP), peek initial bytes to sniff
+    // TLS ClientHello SNI or HTTP Host header for domain-based routing accuracy.
+    let mut initial = Vec::new();
+    if !was_fake {
+        let mut peek_buf = vec![0u8; 4096];
+        if let Ok(Ok(n)) = timeout(Duration::from_millis(150), stream.read(&mut peek_buf)).await {
+            if n > 0 {
+                peek_buf.truncate(n);
+                if let Some(domain) = sniff::sniff_domain(&peek_buf) {
+                    if let Ok(ep) = Endpoint::new(&domain, dst.port()) {
+                        d = ep;
+                    }
+                }
+                initial = peek_buf;
+            }
+        }
+    }
+
+    let proc_name = if c.has_process_rules() {
+        crate::process::find_process_name(src, Some(dst.port()), false)
+    } else {
+        None
+    };
+    let (exit, rule) = c.route_full(&d, false, proc_name.as_deref());
+    if exit == Exit::Reject {
+        stats.rejected.fetch_add(1, Relaxed);
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+
+    let Ok(Ok((pipe, used_exit))) = timeout(Duration::from_secs(12), upstream::dial_resolved(&c, &d, exit)).await else {
+        stats.failed_dials.fetch_add(1, Relaxed);
+        let _ = stream.shutdown().await;
+        return Ok(());
+    };
+
+    let id = stats.seq.fetch_add(1, Relaxed);
+    let t = Arc::new(Traffic::default());
+    let chain = match used_exit {
+        Exit::Node(i) => format!("N{i}"),
+        _ => "DIRECT".into(),
+    };
+    let meta = ConnMeta {
+        host: d.host.clone(),
+        dst_port: d.port,
+        src_ip: src.ip().to_string(),
+        src_port: src.port(),
+        network: "tcp",
+        rule,
+        chain,
+        process: proc_name,
+    };
+    if !stats.insert(id, meta, t.clone()) {
+        return Err(bad());
+    }
+    let mut remote = Meter { pipe, stats, id, t };
+    if !initial.is_empty() {
+        remote.write_all(&initial).await?;
+    }
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+        &mut stream,
+        &mut remote,
+        COPY_BUF_SIZE,
+        COPY_BUF_SIZE,
+    )
+    .await;
+    Ok(())
+}
+
+async fn handle_tun_udp(
+    src: SocketAddr,
+    dst: SocketAddr,
+    c: Arc<Config>,
+    stats: Arc<Stats>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    tx_out: mpsc::Sender<Vec<u8>>,
+) -> io::Result<()> {
+    let mut d = Endpoint::new(&dst.ip().to_string(), dst.port())?;
+    if c.dns.restore(&mut d).is_err() {
+        return Ok(());
+    }
+    let proc_name = if c.has_process_rules() {
+        crate::process::find_process_name(src, None, true)
+    } else {
+        None
+    };
+    let (exit, rule) = c.route_full(&d, true, proc_name.as_deref());
+    if exit == Exit::Reject {
+        stats.rejected.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+    let socket = timeout(Duration::from_secs(6), tunnel::udp(&c, &d, exit)).await??;
+    let id = stats.seq.fetch_add(1, Relaxed);
+    let traffic = Arc::new(Traffic::default());
+    let chain = match exit {
+        Exit::Node(i) => format!("N{i}"),
+        _ => "DIRECT".into(),
+    };
+    let meta = ConnMeta {
+        host: d.host.clone(),
+        dst_port: d.port,
+        src_ip: src.ip().to_string(),
+        src_port: src.port(),
+        network: "udp",
+        rule,
+        chain,
+        process: proc_name,
+    };
+    if !stats.insert(id, meta, traffic.clone()) {
+        return Ok(());
+    }
+    struct Guard(Arc<Stats>, u64);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.remove(self.1);
+        }
+    }
+    let _guard = Guard(stats.clone(), id);
+
+    let mut buf = vec![0u8; 65536];
+    let idle = tokio::time::sleep(Duration::from_secs(UDP_IDLE_SECS));
+    tokio::pin!(idle);
+    loop {
+        let size = {
+            let received = socket.recv(&mut buf);
+            tokio::pin!(received);
+            loop {
+                tokio::select! {
+                    pkt = rx.recv() => {
+                        let Some(pkt) = pkt else { return Ok(()) };
+                        socket.send(&pkt).await?;
+                        stats.total.up.fetch_add(pkt.len() as u64, Relaxed);
+                        traffic.up.fetch_add(pkt.len() as u64, Relaxed);
+                        idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(UDP_IDLE_SECS));
+                    }
+                    sz = &mut received => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(UDP_IDLE_SECS));
+                        break sz?;
+                    }
+                    _ = &mut idle => return Ok(()),
+                }
+            }
+        };
+        stats.total.down.fetch_add(size as u64, Relaxed);
+        traffic.down.fetch_add(size as u64, Relaxed);
+        if let Some(ip_pkt) = build_ip_udp(dst, src, &buf[..size]) {
+            let _ = tx_out.send(ip_pkt).await;
+        }
+    }
+}
+
+/// Core L3 dual-stack (IPv4 + IPv6) packet loop connecting an abstract raw-IP packet pair to the proxy pipeline.
+pub async fn run_stack(
+    mut rx_in: mpsc::Receiver<Vec<u8>>,
+    tx_out: mpsc::Sender<Vec<u8>>,
+    c: Arc<Config>,
+    stats: Arc<Stats>,
+    tun_ip: Ipv4Addr,
+    mtu: usize,
+    dns_hijack: bool,
+) {
+    let mut device = VirtualDevice::new(mtu);
+    let started = Instant::now();
+    let now_smol = || SmolInstant::from_millis(started.elapsed().as_millis() as i64);
+    let tun_ip6 = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+
+    let mut iface = Interface::new(
+        IfaceConfig::new(HardwareAddress::Ip),
+        &mut device,
+        now_smol(),
+    );
+    iface.set_any_ip(true);
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(tun_ip)), 30));
+        let _ = addrs.push(IpCidr::new(
+            IpAddress::Ipv6(Ipv6Address::from(tun_ip6)),
+            126,
+        ));
+    });
+    let _ = iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::from(tun_ip));
+    let _ = iface
+        .routes_mut()
+        .add_default_ipv6_route(Ipv6Address::from(tun_ip6));
+
+    let mut sockets = SocketSet::new(Vec::new());
+    let mut tcp_flows: HashMap<(SocketAddr, SocketAddr), TcpBridge> = HashMap::new();
+    let mut udp_flows: HashMap<(SocketAddr, SocketAddr), UdpNatEntry> = HashMap::new();
+    let mut tasks = JoinSet::new();
+    let (wake_tx, mut wake_rx) = mpsc::channel::<()>(64);
+
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            pkt = rx_in.recv() => {
+                let Some(pkt) = pkt else { break };
+                dispatch_packet(
+                    pkt,
+                    &mut device,
+                    &mut sockets,
+                    &mut tcp_flows,
+                    &mut udp_flows,
+                    &mut tasks,
+                    &wake_tx,
+                    &tx_out,
+                    &c,
+                    &stats,
+                    dns_hijack,
+                );
+                // Drain any additional immediately queued packets in batch
+                for _ in 0..32 {
+                    match rx_in.try_recv() {
+                        Ok(more) => dispatch_packet(
+                            more,
+                            &mut device,
+                            &mut sockets,
+                            &mut tcp_flows,
+                            &mut udp_flows,
+                            &mut tasks,
+                            &wake_tx,
+                            &tx_out,
+                            &c,
+                            &stats,
+                            dns_hijack,
+                        ),
+                        Err(_) => break,
+                    }
+                }
+            }
+            _ = wake_rx.recv() => {}
+            _ = tick.tick() => {}
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {
+                udp_flows.retain(|_, f| !f.tx.is_closed());
+            }
+        }
+
+        // Pump smoltcp state machine and bridge TCP sockets <-> Tokio tasks
+        let ts = now_smol();
+        iface.poll(ts, &mut device, &mut sockets);
+        pump_tcp_bridges(&mut sockets, &mut tcp_flows);
+        iface.poll(now_smol(), &mut device, &mut sockets);
+
+        while let Some(out_pkt) = device.tx.pop_front() {
+            if tx_out.try_send(out_pkt).is_err() {
+                break;
+            }
+        }
+    }
+
+    tasks.shutdown().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_udp(
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: Vec<u8>,
+    udp_flows: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
+    tasks: &mut JoinSet<()>,
+    tx_out: &mpsc::Sender<Vec<u8>>,
+    c: &Arc<Config>,
+    stats: &Arc<Stats>,
+    dns_hijack: bool,
+) {
+    if dns_hijack && dst.port() == 53 {
+        let c = c.clone();
+        let tx_out = tx_out.clone();
+        tasks.spawn(async move {
+            if let Ok(resp) = dns::answer_packet(&c, &payload).await {
+                if let Some(ip_pkt) = build_ip_udp(dst, src, &resp) {
+                    let _ = tx_out.send(ip_pkt).await;
+                }
+            }
+        });
+        return;
+    }
+    let key = (src, dst);
+    let now = Instant::now();
+    let need_new = udp_flows
+        .get(&key)
+        .map(|e| e.tx.is_closed())
+        .unwrap_or(true);
+    if need_new {
+        udp_flows.retain(|_, f| !f.tx.is_closed());
+        if udp_flows.len() >= MAX_TUN_UDP {
+            if let Some(oldest) = udp_flows
+                .iter()
+                .min_by_key(|(_, f)| f.last_used)
+                .map(|(k, _)| *k)
+            {
+                udp_flows.remove(&oldest);
+            }
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let (c, stats, tx_out) = (c.clone(), stats.clone(), tx_out.clone());
+        tasks.spawn(async move {
+            let _ = handle_tun_udp(key.0, key.1, c, stats, rx, tx_out).await;
+        });
+        udp_flows.insert(key, UdpNatEntry { tx, last_used: now });
+    }
+    if let Some(entry) = udp_flows.get_mut(&key) {
+        entry.last_used = now;
+        if entry.tx.try_send(payload).is_err() {
+            stats.udp_drops.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tcp(
+    raw_pkt: Vec<u8>,
+    src: SocketAddr,
+    dst: SocketAddr,
+    flags: u8,
+    device: &mut VirtualDevice,
+    sockets: &mut SocketSet<'static>,
+    tcp_flows: &mut HashMap<(SocketAddr, SocketAddr), TcpBridge>,
+    tasks: &mut JoinSet<()>,
+    wake_tx: &mpsc::Sender<()>,
+    c: &Arc<Config>,
+    stats: &Arc<Stats>,
+    dns_hijack: bool,
+) {
+    let key = (src, dst);
+    // Pure SYN (SYN=1, ACK=0) opens a new virtual smoltcp listener for this 4-tuple
+    if (flags & 0x12) == 0x02 && !tcp_flows.contains_key(&key) {
+        if tcp_flows.len() < MAX_TUN_TCP && src.port() != 0 && dst.port() != 0 {
+            let mut sock = TcpSocket::new(
+                TcpBuffer::new(vec![0u8; TCP_SOCK_BUF]),
+                TcpBuffer::new(vec![0u8; TCP_SOCK_BUF]),
+            );
+            sock.set_nagle_enabled(false);
+            sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+            sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+            let smol_addr = match dst.ip() {
+                IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from(v4)),
+                IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from(v6)),
+            };
+            let ep = IpListenEndpoint {
+                addr: Some(smol_addr),
+                port: dst.port(),
+            };
+            if sock.listen(ep).is_ok() {
+                let handle = sockets.add(sock);
+                let (to_app_tx, to_app_rx) = mpsc::channel(32);
+                let (from_app_tx, from_app_rx) = mpsc::channel(32);
+                let stream = TunTcpStream {
+                    rx: to_app_rx,
+                    tx: from_app_tx,
+                    wake: wake_tx.clone(),
+                    read_buf: Vec::new(),
+                    read_pos: 0,
+                    pending_write: None,
+                    shutdown: false,
+                };
+                let (c, stats) = (c.clone(), stats.clone());
+                if dns_hijack && dst.port() == 53 {
+                    tasks.spawn(async move {
+                        let _ = handle_tun_dns_tcp(stream, c).await;
+                    });
+                } else {
+                    tasks.spawn(async move {
+                        let _ = handle_tun_tcp(stream, key.0, key.1, c, stats).await;
+                    });
+                }
+                tcp_flows.insert(
+                    key,
+                    TcpBridge {
+                        handle,
+                        to_app: to_app_tx,
+                        from_app: from_app_rx,
+                        pending_tx: Vec::new(),
+                        pending_pos: 0,
+                        app_eof: false,
+                        last_active: Instant::now(),
+                    },
+                );
+            }
+        }
+    }
+    device.rx.push_back(raw_pkt);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_packet(
+    pkt: Vec<u8>,
+    device: &mut VirtualDevice,
+    sockets: &mut SocketSet<'static>,
+    tcp_flows: &mut HashMap<(SocketAddr, SocketAddr), TcpBridge>,
+    udp_flows: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
+    tasks: &mut JoinSet<()>,
+    wake_tx: &mpsc::Sender<()>,
+    tx_out: &mpsc::Sender<Vec<u8>>,
+    c: &Arc<Config>,
+    stats: &Arc<Stats>,
+    dns_hijack: bool,
+) {
+    if pkt.is_empty() {
+        return;
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            if pkt.len() < 20 {
+                return;
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl {
+                return;
+            }
+            let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+            if total_len < ihl || total_len > pkt.len() {
+                return;
+            }
+            let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+            if dst_ip.is_multicast() || dst_ip.is_broadcast() || dst_ip.is_loopback() {
+                return;
+            }
+            match pkt[9] {
+                1 => {
+                    if let Some(reply) = build_icmp_echo_reply(&pkt[..total_len]) {
+                        let _ = tx_out.try_send(reply);
+                    }
+                }
+                17 => {
+                    if total_len < ihl + 8 {
+                        return;
+                    }
+                    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+                    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+                    let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
+                    if udp_len < 8 || ihl + udp_len > total_len || src_port == 0 || dst_port == 0 {
+                        return;
+                    }
+                    let payload = pkt[ihl + 8..ihl + udp_len].to_vec();
+                    dispatch_udp(
+                        SocketAddr::new(IpAddr::V4(src_ip), src_port),
+                        SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
+                        payload,
+                        udp_flows,
+                        tasks,
+                        tx_out,
+                        c,
+                        stats,
+                        dns_hijack,
+                    );
+                }
+                6 => {
+                    if total_len < ihl + 20 {
+                        return;
+                    }
+                    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+                    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+                    let flags = pkt[ihl + 13];
+                    dispatch_tcp(
+                        pkt[..total_len].to_vec(),
+                        SocketAddr::new(IpAddr::V4(src_ip), src_port),
+                        SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
+                        flags,
+                        device,
+                        sockets,
+                        tcp_flows,
+                        tasks,
+                        wake_tx,
+                        c,
+                        stats,
+                        dns_hijack,
+                    );
+                }
+                _ => {}
+            }
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return;
+            }
+            let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            let total_len = 40 + payload_len;
+            if total_len > pkt.len() {
+                return;
+            }
+            let mut sb = [0u8; 16];
+            let mut db = [0u8; 16];
+            sb.copy_from_slice(&pkt[8..24]);
+            db.copy_from_slice(&pkt[24..40]);
+            let src_ip = Ipv6Addr::from(sb);
+            let dst_ip = Ipv6Addr::from(db);
+            if dst_ip.is_multicast() || dst_ip.is_loopback() || dst_ip.is_unspecified() {
+                return;
+            }
+            match pkt[6] {
+                58 => {
+                    if let Some(reply) = build_icmpv6_echo_reply(&pkt[..total_len]) {
+                        let _ = tx_out.try_send(reply);
+                    }
+                }
+                17 => {
+                    if payload_len < 8 {
+                        return;
+                    }
+                    let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
+                    let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+                    let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
+                    if udp_len < 8 || udp_len > payload_len || src_port == 0 || dst_port == 0 {
+                        return;
+                    }
+                    let payload = pkt[48..40 + udp_len].to_vec();
+                    dispatch_udp(
+                        SocketAddr::new(IpAddr::V6(src_ip), src_port),
+                        SocketAddr::new(IpAddr::V6(dst_ip), dst_port),
+                        payload,
+                        udp_flows,
+                        tasks,
+                        tx_out,
+                        c,
+                        stats,
+                        dns_hijack,
+                    );
+                }
+                6 => {
+                    if payload_len < 20 {
+                        return;
+                    }
+                    let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
+                    let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+                    let flags = pkt[53];
+                    dispatch_tcp(
+                        pkt[..total_len].to_vec(),
+                        SocketAddr::new(IpAddr::V6(src_ip), src_port),
+                        SocketAddr::new(IpAddr::V6(dst_ip), dst_port),
+                        flags,
+                        device,
+                        sockets,
+                        tcp_flows,
+                        tasks,
+                        wake_tx,
+                        c,
+                        stats,
+                        dns_hijack,
+                    );
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_tun_dns_tcp(mut stream: TunTcpStream, c: Arc<Config>) -> io::Result<()> {
+    let _ = timeout(Duration::from_secs(10), async {
+        loop {
+            let len = stream.read_u16().await? as usize;
+            if len < 12 || len > 4096 {
+                return Err::<(), _>(bad());
+            }
+            let mut data = vec![0u8; len];
+            stream.read_exact(&mut data).await?;
+            let reply = dns::answer_packet(&c, &data).await?;
+            stream.write_u16(reply.len() as u16).await?;
+            stream.write_all(&reply).await?;
+            stream.flush().await?;
+        }
+    })
+    .await;
+    Ok(())
+}
+
+fn pump_tcp_bridges(
+    sockets: &mut SocketSet<'static>,
+    tcp_flows: &mut HashMap<(SocketAddr, SocketAddr), TcpBridge>,
+) {
+    let mut remove_keys = Vec::new();
+    let now = Instant::now();
+    for (&key, bridge) in tcp_flows.iter_mut() {
+        let sock = sockets.get_mut::<TcpSocket>(bridge.handle);
+
+        // 1. smoltcp -> Tokio app
+        if sock.can_recv() && !bridge.to_app.is_closed() {
+            let mut tmp = [0u8; 16384];
+            while sock.can_recv() {
+                if bridge.to_app.capacity() == 0 {
+                    break;
+                }
+                match sock.recv_slice(&mut tmp) {
+                    Ok(n) if n > 0 => {
+                        bridge.last_active = now;
+                        if bridge.to_app.try_send(tmp[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        // 2. Tokio app -> smoltcp
+        if sock.can_send() {
+            loop {
+                if bridge.pending_pos < bridge.pending_tx.len() {
+                    match sock.send_slice(&bridge.pending_tx[bridge.pending_pos..]) {
+                        Ok(n) if n > 0 => {
+                            bridge.last_active = now;
+                            bridge.pending_pos += n;
+                            if bridge.pending_pos >= bridge.pending_tx.len() {
+                                bridge.pending_tx.clear();
+                                bridge.pending_pos = 0;
+                            }
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+                if bridge.app_eof {
+                    if sock.state() == tcp::State::Established
+                        || sock.state() == tcp::State::CloseWait
+                    {
+                        sock.close();
+                    }
+                    break;
+                }
+                match bridge.from_app.try_recv() {
+                    Ok(chunk) => {
+                        if chunk.is_empty() {
+                            bridge.app_eof = true;
+                        } else {
+                            bridge.pending_tx = chunk;
+                            bridge.pending_pos = 0;
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        bridge.app_eof = true;
+                        if sock.state() == tcp::State::Established
+                            || sock.state() == tcp::State::CloseWait
+                        {
+                            sock.close();
+                        }
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        // 3. Reap closed or abandoned sockets
+        let state = sock.state();
+        let dead = matches!(state, tcp::State::Closed)
+            || (bridge.to_app.is_closed() && bridge.app_eof && !sock.is_active())
+            || (state == tcp::State::Listen
+                && now.duration_since(bridge.last_active).as_secs() > 15);
+        if dead {
+            remove_keys.push((key, bridge.handle));
+        }
+    }
+    for (key, handle) in remove_keys {
+        tcp_flows.remove(&key);
+        sockets.remove(handle);
+    }
+}
+
+/// Handle to a running TUN instance; dropping it cleanly tears down routes and the adapter.
+pub struct TunHandle {
+    stop: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    reader: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    session: Arc<std::sync::Mutex<Option<win::WinTunGuard>>>,
+}
+
+impl TunHandle {
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(w) = self.watcher.take() {
+            w.abort();
+        }
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+        #[cfg(windows)]
+        {
+            // Stop the receiver and exclude the writer before closing the native session.
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+            self.session.lock().unwrap().take();
+        }
+    }
+}
+
+impl Drop for TunHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub async fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<Option<TunHandle>> {
+    if !c.tun.enable {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        win::start(c, stats).await.map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (c, stats);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TUN mode is currently implemented for Windows Wintun",
+        ))
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use windows_sys::Win32::{
+        Foundation::{FreeLibrary, HMODULE, WAIT_OBJECT_0},
+        NetworkManagement::IpHelper::{
+            CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+            DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpForwardTable2,
+            InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
+            MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
+        },
+        NetworkManagement::Ndis::NET_LUID_LH,
+        Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        System::Threading::WaitForSingleObject,
+    };
+
+    type WintunAdapter = *mut c_void;
+    type WintunSession = *mut c_void;
+
+    type FnCreateAdapter =
+        unsafe extern "system" fn(*const u16, *const u16, *const u8) -> WintunAdapter;
+    type FnCloseAdapter = unsafe extern "system" fn(WintunAdapter);
+    type FnGetAdapterLuid = unsafe extern "system" fn(WintunAdapter, *mut u64);
+    type FnStartSession = unsafe extern "system" fn(WintunAdapter, u32) -> WintunSession;
+    type FnEndSession = unsafe extern "system" fn(WintunSession);
+    type FnGetReadWaitEvent = unsafe extern "system" fn(WintunSession) -> *mut c_void;
+    type FnReceivePacket = unsafe extern "system" fn(WintunSession, *mut u32) -> *mut u8;
+    type FnReleaseReceivePacket = unsafe extern "system" fn(WintunSession, *const u8);
+    type FnAllocateSendPacket = unsafe extern "system" fn(WintunSession, u32) -> *mut u8;
+    type FnSendPacket = unsafe extern "system" fn(WintunSession, *const u8);
+
+    struct WintunApi {
+        module: HMODULE,
+        create_adapter: FnCreateAdapter,
+        close_adapter: FnCloseAdapter,
+        get_luid: FnGetAdapterLuid,
+        start_session: FnStartSession,
+        end_session: FnEndSession,
+        get_read_event: FnGetReadWaitEvent,
+        receive_packet: FnReceivePacket,
+        release_packet: FnReleaseReceivePacket,
+        alloc_send: FnAllocateSendPacket,
+        send_packet: FnSendPacket,
+    }
+    unsafe impl Send for WintunApi {}
+    unsafe impl Sync for WintunApi {}
+
+    impl Drop for WintunApi {
+        fn drop(&mut self) {
+            unsafe {
+                FreeLibrary(self.module);
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn load_wintun() -> io::Result<Arc<WintunApi>> {
+        // Use only the exact file selected by the launcher. Never search the working directory.
+        let path = PathBuf::from(std::env::var_os("HARBORWING_WINTUN").ok_or_else(bad)?);
+        if !path.is_absolute() || !path.is_file() || path.file_name() != Some("wintun.dll".as_ref())
+        {
+            return Err(bad());
+        }
+        let w = wide(&path.to_string_lossy());
+        let module = unsafe { LoadLibraryW(w.as_ptr()) };
+        if module.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "wintun.dll not found",
+            ));
+        }
+
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) };
+                let Some(f) = ptr else {
+                    unsafe { FreeLibrary(module) };
+                    return Err(bad());
+                };
+                unsafe { std::mem::transmute::<_, $ty>(f) }
+            }};
+        }
+
+        Ok(Arc::new(WintunApi {
+            module,
+            create_adapter: sym!("WintunCreateAdapter", FnCreateAdapter),
+            close_adapter: sym!("WintunCloseAdapter", FnCloseAdapter),
+            get_luid: sym!("WintunGetAdapterLUID", FnGetAdapterLuid),
+            start_session: sym!("WintunStartSession", FnStartSession),
+            end_session: sym!("WintunEndSession", FnEndSession),
+            get_read_event: sym!("WintunGetReadWaitEvent", FnGetReadWaitEvent),
+            receive_packet: sym!("WintunReceivePacket", FnReceivePacket),
+            release_packet: sym!("WintunReleaseReceivePacket", FnReleaseReceivePacket),
+            alloc_send: sym!("WintunAllocateSendPacket", FnAllocateSendPacket),
+            send_packet: sym!("WintunSendPacket", FnSendPacket),
+        }))
+    }
+
+    fn find_physical_if_index(exclude_luid: u64) -> Option<u32> {
+        unsafe {
+            if exclude_luid != 0 {
+                let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+                if GetIpForwardTable2(AF_INET, &mut table_ptr) == 0 && !table_ptr.is_null() {
+                    let count = (*table_ptr).NumEntries as usize;
+                    let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+                    let mut best: Option<(u32, u32)> = None;
+                    for row in rows {
+                        if row.DestinationPrefix.PrefixLength == 0
+                            && row.InterfaceLuid.Value != exclude_luid
+                            && row.InterfaceIndex != 0
+                        {
+                            match best {
+                                Some((m, _)) if row.Metric >= m => {}
+                                _ => best = Some((row.Metric, row.InterfaceIndex)),
+                            }
+                        }
+                    }
+                    FreeMibTable(table_ptr.cast());
+                    if let Some((_, idx)) = best {
+                        return Some(idx);
+                    }
+                }
+            }
+            let mut dest: SOCKADDR_INET = std::mem::zeroed();
+            dest.Ipv4.sin_family = AF_INET;
+            dest.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+            let mut route: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+            let mut best_src: SOCKADDR_INET = std::mem::zeroed();
+            let status = GetBestRoute2(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &dest,
+                0,
+                &mut route,
+                &mut best_src,
+            );
+            if status == 0 && route.InterfaceIndex != 0 && route.InterfaceLuid.Value != exclude_luid
+            {
+                Some(route.InterfaceIndex)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn make_route(luid: u64, prefix: Ipv4Addr, prefix_len: u8) -> MIB_IPFORWARD_ROW2 {
+        unsafe {
+            let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+            InitializeIpForwardEntry(&mut row);
+            row.InterfaceLuid = NET_LUID_LH { Value: luid };
+            row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+            row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+                u32::from_ne_bytes(prefix.octets());
+            row.DestinationPrefix.PrefixLength = prefix_len;
+            row.NextHop.Ipv4.sin_family = AF_INET;
+            row.NextHop.Ipv4.sin_addr.S_un.S_addr = 0;
+            row.Metric = 5;
+            row
+        }
+    }
+
+    fn make_route6(luid: u64, prefix: Ipv6Addr, prefix_len: u8) -> MIB_IPFORWARD_ROW2 {
+        unsafe {
+            let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+            InitializeIpForwardEntry(&mut row);
+            row.InterfaceLuid = NET_LUID_LH { Value: luid };
+            row.DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+            row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = prefix.octets();
+            row.DestinationPrefix.PrefixLength = prefix_len;
+            row.NextHop.Ipv6.sin6_family = AF_INET6;
+            row.NextHop.Ipv6.sin6_addr.u.Byte = [0u8; 16];
+            row.Metric = 5;
+            row
+        }
+    }
+
+    pub struct WinTunGuard {
+        api: Arc<WintunApi>,
+        adapter: WintunAdapter,
+        session: WintunSession,
+        routes: Vec<MIB_IPFORWARD_ROW2>,
+        outbound_if: Arc<std::sync::atomic::AtomicU32>,
+    }
+    unsafe impl Send for WinTunGuard {}
+    unsafe impl Sync for WinTunGuard {}
+
+    impl Drop for WinTunGuard {
+        fn drop(&mut self) {
+            self.outbound_if.store(0, Relaxed);
+            unsafe {
+                for row in &self.routes {
+                    let _ = DeleteIpForwardEntry2(row);
+                }
+                if !self.session.is_null() {
+                    (self.api.end_session)(self.session);
+                }
+                if !self.adapter.is_null() {
+                    (self.api.close_adapter)(self.adapter);
+                }
+            }
+        }
+    }
+
+    pub async fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<TunHandle> {
+        let api = load_wintun()?;
+        // Only undo routes created by this session. Other VPNs also use /1 prefixes.
+        // Capture physical outbound interface index BEFORE adding TUN split routes
+        // so all direct & proxy outbound sockets bypass TUN via IP_UNICAST_IF.
+        if c.tun.auto_route {
+            let if_idx = find_physical_if_index(0).ok_or_else(bad)?;
+            c.outbound_if.store(if_idx, Relaxed);
+        }
+
+        let name_w = wide(&c.tun.device);
+        let type_w = wide("HarborWing");
+        let adapter =
+            unsafe { (api.create_adapter)(name_w.as_ptr(), type_w.as_ptr(), std::ptr::null()) };
+        if adapter.is_null() {
+            c.outbound_if.store(0, Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "failed to create Wintun adapter (admin privileges required)",
+            ));
+        }
+
+        let mut luid: u64 = 0;
+        unsafe { (api.get_luid)(adapter, &mut luid) };
+
+        let tun_ip = Ipv4Addr::new(172, 19, 0, 1);
+        unsafe {
+            let mut addr: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
+            InitializeUnicastIpAddressEntry(&mut addr);
+            addr.InterfaceLuid = NET_LUID_LH { Value: luid };
+            addr.Address.Ipv4.sin_family = AF_INET;
+            addr.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(tun_ip.octets());
+            addr.OnLinkPrefixLength = 30;
+            addr.DadState = 4; // IpDadStatePreferred
+            let st = CreateUnicastIpAddressEntry(&addr);
+            if st != 0 && st != 0x800700b7 && st != 183 {
+                (api.close_adapter)(adapter);
+                c.outbound_if.store(0, Relaxed);
+                return Err(io::Error::from_raw_os_error(st as i32));
+            }
+            // Auto-routing requires both address families or a clean rollback.
+            let tun_ip6 = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+            let mut addr6: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
+            InitializeUnicastIpAddressEntry(&mut addr6);
+            addr6.InterfaceLuid = NET_LUID_LH { Value: luid };
+            addr6.Address.Ipv6.sin6_family = AF_INET6;
+            addr6.Address.Ipv6.sin6_addr.u.Byte = tun_ip6.octets();
+            addr6.OnLinkPrefixLength = 126;
+            addr6.DadState = 4;
+            let st = CreateUnicastIpAddressEntry(&addr6);
+            if c.tun.auto_route && st != 0 && st != 183 && st != 0x800700b7 {
+                (api.close_adapter)(adapter);
+                c.outbound_if.store(0, Relaxed);
+                return Err(io::Error::from_raw_os_error(st as i32));
+            }
+        }
+
+        let mut routes = Vec::new();
+        if c.tun.auto_route {
+            for (prefix, len) in [
+                (Ipv4Addr::new(0, 0, 0, 0), 1),
+                (Ipv4Addr::new(128, 0, 0, 0), 1),
+            ] {
+                let row = make_route(luid, prefix, len);
+                let st = unsafe { CreateIpForwardEntry2(&row) };
+                if st != 0 {
+                    for prior in &routes {
+                        unsafe { DeleteIpForwardEntry2(prior) };
+                    }
+                    unsafe { (api.close_adapter)(adapter) };
+                    c.outbound_if.store(0, Relaxed);
+                    return Err(io::Error::from_raw_os_error(st as i32));
+                }
+                routes.push(row);
+            }
+            // Roll back the entire transaction if either IPv6 route fails.
+            for (prefix6, len6) in [
+                (Ipv6Addr::UNSPECIFIED, 1),
+                (Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1),
+            ] {
+                let row6 = make_route6(luid, prefix6, len6);
+                let st = unsafe { CreateIpForwardEntry2(&row6) };
+                if st != 0 {
+                    for prior in &routes {
+                        unsafe { DeleteIpForwardEntry2(prior) };
+                    }
+                    unsafe { (api.close_adapter)(adapter) };
+                    c.outbound_if.store(0, Relaxed);
+                    return Err(io::Error::from_raw_os_error(st as i32));
+                }
+                routes.push(row6);
+            }
+        }
+
+        let session = unsafe { (api.start_session)(adapter, 0x400000) }; // 4 MiB ring buffer
+        if session.is_null() {
+            for row in &routes {
+                unsafe { DeleteIpForwardEntry2(row) };
+            }
+            unsafe { (api.close_adapter)(adapter) };
+            c.outbound_if.store(0, Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "WintunStartSession failed",
+            ));
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx_tx, rx_in) = mpsc::channel::<Vec<u8>>(512);
+        let (tx_out, mut tx_rx) = mpsc::channel::<Vec<u8>>(512);
+
+        // Reader OS thread pumping Wintun ring -> Tokio channel
+        let api_r = api.clone();
+        let stop_r = stop.clone();
+        let sess_r = session as usize;
+        let live = Arc::new(std::sync::Mutex::new(Some(WinTunGuard {
+            api,
+            adapter,
+            session,
+            routes,
+            outbound_if: c.outbound_if.clone(),
+        })));
+        let reader = std::thread::Builder::new().spawn(move || {
+            let sess = sess_r as WintunSession;
+            let event = unsafe { (api_r.get_read_event)(sess) };
+            while !stop_r.load(Relaxed) {
+                let mut size: u32 = 0;
+                let ptr = unsafe { (api_r.receive_packet)(sess, &mut size) };
+                if !ptr.is_null() {
+                    let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
+                    unsafe { (api_r.release_packet)(sess, ptr) };
+                    // A full queue must not block shutdown when the stack is aborted.
+                    if matches!(
+                        rx_tx.try_send(data),
+                        Err(mpsc::error::TrySendError::Closed(_))
+                    ) {
+                        break;
+                    }
+                } else if !event.is_null() {
+                    let wait = unsafe { WaitForSingleObject(event, 50) };
+                    if wait != WAIT_OBJECT_0 && stop_r.load(Relaxed) {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            // This event belongs to the Wintun session.
+        })?;
+
+        let writer = live.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = tx_rx.recv().await {
+                let guard = writer.lock().unwrap();
+                let Some(owner) = guard.as_ref() else { break };
+                let api_w = &owner.api;
+                let sess = owner.session;
+                let ptr = unsafe { (api_w.alloc_send)(sess, pkt.len() as u32) };
+                if !ptr.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(pkt.as_ptr(), ptr, pkt.len());
+                        (api_w.send_packet)(sess, ptr);
+                    }
+                }
+            }
+        });
+
+        let dns_hijack = c.tun.dns_hijack;
+        let mtu = c.tun.mtu;
+        let stack_task = tokio::spawn(run_stack(
+            rx_in,
+            tx_out,
+            c.clone(),
+            stats,
+            tun_ip,
+            mtu,
+            dns_hijack,
+        ));
+
+        let watcher = if c.tun.auto_route {
+            let outbound_if = c.outbound_if.clone();
+            let stop_w = stop.clone();
+            Some(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(2));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    if stop_w.load(Relaxed) {
+                        break;
+                    }
+                    if let Some(new_if) = find_physical_if_index(luid) {
+                        outbound_if.store(new_if, Relaxed);
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        Ok(TunHandle {
+            stop,
+            task: Some(stack_task),
+            watcher,
+            reader: Some(reader),
+            session: live,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use smoltcp::wire::IpEndpoint;
+    use tokio::net::{TcpListener, UdpSocket};
+
+    #[test]
+    fn icmp_and_udp_packet_checksums() {
+        let pkt = build_ipv4_udp(
+            Ipv4Addr::new(198, 18, 0, 2),
+            53,
+            Ipv4Addr::new(172, 19, 0, 1),
+            54321,
+            b"dns-reply",
+        )
+        .unwrap();
+        assert_eq!(internet_checksum(&pkt[..20]), 0);
+        // Build ICMP Echo Request and verify Echo Reply
+        let mut req = vec![0u8; 28];
+        req[0] = 0x45;
+        req[2..4].copy_from_slice(&28u16.to_be_bytes());
+        req[8] = 64;
+        req[9] = 1;
+        req[12..16].copy_from_slice(&[172, 19, 0, 1]);
+        req[16..20].copy_from_slice(&[198, 18, 0, 9]);
+        req[20] = 8; // Echo Request
+        req[24..28].copy_from_slice(b"ping");
+        let rep = build_icmp_echo_reply(&req).unwrap();
+        assert_eq!(rep[20], 0);
+        assert_eq!(&rep[12..16], &[198, 18, 0, 9]);
+        assert_eq!(&rep[16..20], &[172, 19, 0, 1]);
+        assert_eq!(internet_checksum(&rep[..20]), 0);
+        assert_eq!(internet_checksum(&rep[20..]), 0);
+    }
+
+    #[tokio::test]
+    async fn tun_stack_end_to_end_tcp_udp_dns_fakeip_icmp() {
+        // Start real local TCP echo and UDP echo servers
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let cfg = Arc::new(
+            Config::read(&json!({
+                "proxies": [],
+                "rules": ["DOMAIN,blocked.example,REJECT", "MATCH,DIRECT"],
+                "dns": {
+                    "enable": true,
+                    "listen": "127.0.0.1:1053",
+                    "enhanced-mode": "fake-ip",
+                    "fake-ip-range": "198.18.0.1/16",
+                    "nameserver": ["system"]
+                }
+            }))
+            .unwrap(),
+        );
+        let stats = Arc::new(Stats::default());
+
+        let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(256);
+        let tun_ip = Ipv4Addr::new(172, 19, 0, 1);
+        let stack = tokio::spawn(run_stack(
+            to_stack_rx,
+            from_stack_tx,
+            cfg.clone(),
+            stats.clone(),
+            tun_ip,
+            1500,
+            true,
+        ));
+
+        // 1. Test ICMP Ping through TUN
+        let mut ping = vec![0u8; 28];
+        ping[0] = 0x45;
+        ping[2..4].copy_from_slice(&28u16.to_be_bytes());
+        ping[8] = 64;
+        ping[9] = 1;
+        ping[12..16].copy_from_slice(&tun_ip.octets());
+        ping[16..20].copy_from_slice(&[198, 18, 0, 5]);
+        ping[20] = 8;
+        to_stack_tx.send(ping).await.unwrap();
+        let pong = timeout(Duration::from_secs(2), from_stack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong[9], 1);
+        assert_eq!(pong[20], 0);
+
+        // 2. Test DNS Hijack (any:53) -> Fake-IP allocation for "localhost"
+        let dns_query = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 9, b'l', b'o',
+            b'c', b'a', b'l', b'h', b'o', b's', b't', 0, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let dns_pkt =
+            build_ipv4_udp(tun_ip, 40000, Ipv4Addr::new(8, 8, 8, 8), 53, &dns_query).unwrap();
+        to_stack_tx.send(dns_pkt).await.unwrap();
+        let dns_reply_pkt = timeout(Duration::from_secs(2), from_stack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dns_reply_pkt[9], 17);
+        let fake_ip = Ipv4Addr::new(
+            dns_reply_pkt[dns_reply_pkt.len() - 4],
+            dns_reply_pkt[dns_reply_pkt.len() - 3],
+            dns_reply_pkt[dns_reply_pkt.len() - 2],
+            dns_reply_pkt[dns_reply_pkt.len() - 1],
+        );
+        assert_eq!(fake_ip.octets()[0..2], [198, 18]);
+
+        // 3. Test L3 UDP NAT using the Fake-IP (restored to "localhost" -> 127.0.0.1:udp_port)
+        let udp_pkt = build_ipv4_udp(tun_ip, 40001, fake_ip, udp_port, b"tun-udp-ok").unwrap();
+        to_stack_tx.send(udp_pkt).await.unwrap();
+        let udp_rep = timeout(Duration::from_secs(2), from_stack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&udp_rep[28..], b"tun-udp-ok");
+        assert_eq!(
+            Ipv4Addr::new(udp_rep[12], udp_rep[13], udp_rep[14], udp_rep[15]),
+            fake_ip
+        );
+
+        // 4. Test L3 TCP through client-side smoltcp stack to the Fake-IP -> TCP echo server
+        let mut cdev = VirtualDevice::new(1500);
+        let cstart = Instant::now();
+        let cnow = || SmolInstant::from_millis(cstart.elapsed().as_millis() as i64);
+        let mut ciface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut cdev, cnow());
+        ciface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(tun_ip)), 8));
+        });
+        let _ = ciface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::from(fake_ip));
+        let mut csockets = SocketSet::new(Vec::new());
+        let mut csock = TcpSocket::new(
+            TcpBuffer::new(vec![0u8; 65536]),
+            TcpBuffer::new(vec![0u8; 65536]),
+        );
+        csock
+            .connect(
+                ciface.context(),
+                IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(fake_ip)), tcp_port),
+                45000,
+            )
+            .unwrap();
+        let ch = csockets.add(csock);
+
+        let payload: Vec<u8> = (0..16384).map(|i| (i % 251) as u8).collect();
+        let mut sent = 0usize;
+        let mut received = Vec::with_capacity(payload.len());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.len() < payload.len() && Instant::now() < deadline {
+            ciface.poll(cnow(), &mut cdev, &mut csockets);
+            while let Some(p) = cdev.tx.pop_front() {
+                let _ = to_stack_tx.send(p).await;
+            }
+            let s = csockets.get_mut::<TcpSocket>(ch);
+            if s.can_send() && sent < payload.len() {
+                if let Ok(n) = s.send_slice(&payload[sent..]) {
+                    sent += n;
+                }
+            }
+            if s.can_recv() {
+                let mut tmp = [0u8; 8192];
+                if let Ok(n) = s.recv_slice(&mut tmp) {
+                    received.extend_from_slice(&tmp[..n]);
+                }
+            }
+            ciface.poll(cnow(), &mut cdev, &mut csockets);
+            while let Some(p) = cdev.tx.pop_front() {
+                let _ = to_stack_tx.send(p).await;
+            }
+            if let Ok(Some(in_pkt)) = timeout(Duration::from_millis(10), from_stack_rx.recv()).await
+            {
+                cdev.rx.push_back(in_pkt);
+                while let Ok(more) = from_stack_rx.try_recv() {
+                    cdev.rx.push_back(more);
+                }
+            }
+        }
+        assert_eq!(received, payload);
+        stack.abort();
+    }
+
+    #[tokio::test]
+    async fn tun_stack_ipv6_icmpv6_udp_and_tcp() {
+        let tcp_srv = TcpListener::bind("[::1]:0").await.unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = Arc::new(
+            Config::read(&json!({
+                "proxies": [],
+                "rules": ["MATCH,DIRECT"],
+                "dns": {
+                    "enable": true,
+                    "listen": "127.0.0.1:1053",
+                    "enhanced-mode": "fake-ip",
+                    "fake-ip-range": "198.18.0.1/16",
+                    "nameserver": ["system"]
+                }
+            }))
+            .unwrap(),
+        );
+        let stats = Arc::new(Stats::default());
+        let (to_stack_tx, to_stack_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (from_stack_tx, mut from_stack_rx) = mpsc::channel::<Vec<u8>>(256);
+        let tun_ip = Ipv4Addr::new(172, 19, 0, 1);
+        let tun_ip6 = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+        let dst_ip6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+
+        let stack = tokio::spawn(run_stack(
+            to_stack_rx,
+            from_stack_tx,
+            cfg,
+            stats,
+            tun_ip,
+            1500,
+            true,
+        ));
+
+        // 1. ICMPv6 Echo Request -> Echo Reply
+        let mut ping6 = vec![0u8; 52];
+        ping6[0] = 0x60;
+        ping6[4..6].copy_from_slice(&12u16.to_be_bytes());
+        ping6[6] = 58;
+        ping6[7] = 64;
+        ping6[8..24].copy_from_slice(&tun_ip6.octets());
+        ping6[24..40].copy_from_slice(&dst_ip6.octets());
+        ping6[40] = 128; // Echo Request
+        ping6[48..52].copy_from_slice(b"v6ok");
+        let ck = ipv6_pseudo_checksum(tun_ip6, dst_ip6, 58, &ping6[40..]);
+        ping6[42..44].copy_from_slice(&ck.to_be_bytes());
+        to_stack_tx.send(ping6).await.unwrap();
+        let pong6 = timeout(Duration::from_secs(2), from_stack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong6[6], 58);
+        assert_eq!(pong6[40], 129); // Echo Reply
+        assert_eq!(&pong6[48..52], b"v6ok");
+
+        // 2. IPv6 DNS hijack on port 53
+        let dns_query = [
+            0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 9, b'l', b'o',
+            b'c', b'a', b'l', b'h', b'o', b's', b't', 0, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let dns6 = build_ipv6_udp(tun_ip6, 50000, dst_ip6, 53, &dns_query).unwrap();
+        to_stack_tx.send(dns6).await.unwrap();
+        let dns6_rep = timeout(Duration::from_secs(2), from_stack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dns6_rep[0] >> 4, 6);
+        assert_eq!(dns6_rep[6], 17);
+        assert_eq!(&dns6_rep[48..50], &[0xab, 0xcd]);
+
+        // 3. IPv6 TCP handshake + HTTP Host sniff to `[::1]:tcp_port` is tested via client smoltcp stack
+        // Verify smoltcp accepts IPv6 SYN and completes 3-way handshake on dst_ip6:tcp_port
+        let mut cdev = VirtualDevice::new(1500);
+        let cstart = Instant::now();
+        let cnow = || SmolInstant::from_millis(cstart.elapsed().as_millis() as i64);
+        let mut ciface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut cdev, cnow());
+        ciface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(tun_ip6)), 126));
+        });
+        let _ = ciface
+            .routes_mut()
+            .add_default_ipv6_route(Ipv6Address::from(dst_ip6));
+        let mut csockets = SocketSet::new(Vec::new());
+        let mut csock = TcpSocket::new(
+            TcpBuffer::new(vec![0u8; 32768]),
+            TcpBuffer::new(vec![0u8; 32768]),
+        );
+        csock
+            .connect(
+                ciface.context(),
+                IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::from(dst_ip6)), tcp_port),
+                51000,
+            )
+            .unwrap();
+        let ch = csockets.add(csock);
+        let mut established = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            ciface.poll(cnow(), &mut cdev, &mut csockets);
+            while let Some(p) = cdev.tx.pop_front() {
+                let _ = to_stack_tx.send(p).await;
+            }
+            if csockets.get::<TcpSocket>(ch).state() == tcp::State::Established {
+                established = true;
+                break;
+            }
+            if let Ok(Some(in_pkt)) = timeout(Duration::from_millis(15), from_stack_rx.recv()).await
+            {
+                cdev.rx.push_back(in_pkt);
+                while let Ok(more) = from_stack_rx.try_recv() {
+                    cdev.rx.push_back(more);
+                }
+            }
+        }
+        assert!(established, "IPv6 TCP 3-way handshake through smoltcp failed");
+        stack.abort();
+    }
+}

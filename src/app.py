@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from pathlib import Path
 import bridge as b
+import cores
 import inherit
 from nodes import parse,fetch,LIMIT
 import filters, appearance, webbrowser
@@ -36,6 +37,7 @@ class Desk:
         self.next_test=0
         self.last_poll=0
         data=b.load()
+        self.engine=tk.StringVar(value=cores.preferred_engine(data.get("engine")))
         self.nodes=data.get("nodes",[])
         if not self.nodes and data.get("server"): self.nodes=parse(data["server"])[0]
         self.selected=data.get("selected",0)
@@ -59,6 +61,9 @@ class Desk:
         self.theme_box=ttk.Combobox(head,values=["跟随系统","浅色","深色"],textvariable=self.appearance,state="readonly",width=9)
         self.theme_box.pack(side="right",padx=5)
         self.theme_box.bind("<<ComboboxSelected>>",lambda e:appearance.apply(self,True))
+        self.engine_box=ttk.Combobox(head,values=list(cores.LABELS),textvariable=self.engine,state="readonly",width=9)
+        self.engine_box.pack(side="right",padx=5)
+        self.engine_box.bind("<<ComboboxSelected>>",lambda e:self.save())
         self.combos=[]
         for label,var,color,size in [("HarborWing",None,"white",20),("",self.status,MINT,11),("",self.stats,"white",11)]:
             tk.Label(head,text=label,textvariable=var,bg=BLUE,fg=color,font=("Segoe UI" if label else appearance.FONT,size,"bold")).pack(side="right" if var is self.stats else "left",padx=9)
@@ -162,7 +167,7 @@ TUN    管理员模式下创建虚拟网卡，接管 IPv4 路由与常规 DNS。
 
 PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连接。
 选择节点时默认出口将变成 PROXY，已有域名规则仍优先。测速会向每个节点发送测试请求。""").pack(anchor="w",pady=16)
-        ttk.Button(guide,text="打开 HTML 交互专题  ↗",command=lambda:webbrowser.open((Path(__file__).resolve().parents[1]/"docs/index.html").as_uri())).pack(anchor="w")
+        ttk.Button(guide,text="打开 HTML 交互专题  ↗",command=lambda:webbrowser.open((Path(__file__).resolve().parents[1]/"docs/lab.html").as_uri())).pack(anchor="w")
         self.query.trace_add("write",lambda *_:self.draw())
         self.protocol.trace_add("write",lambda *_:self.draw())
         appearance.apply(self)
@@ -299,7 +304,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
         self.choose()
 
     def profile(self):
-        return dict(automatic=self.automatic.get(),nodes=self.nodes,selected=self.selected,lines=self.rules.get("1.0","end-1c"),port=self.port.get(),default=self.default.get(),target=self.target.get(),auto=self.auto.get())
+        return dict(engine=self.engine.get(),automatic=self.automatic.get(),nodes=self.nodes,selected=self.selected,lines=self.rules.get("1.0","end-1c"),port=self.port.get(),default=self.default.get(),target=self.target.get(),auto=self.auto.get())
 
     def save(self):
         try: b.save({**b.load(), **self.profile()})
@@ -330,7 +335,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
         self.testing=True
         self.delays.clear()
         self.draw()
-        core=b.Core()
+        core=cores.create(self.engine.get())
         self.log("正在启动独立测速内核…")
         try:
             await core.start(b.config(self.nodes,self.selected,0,"DIRECT",""))
@@ -386,12 +391,14 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
                 core,self.core=self.core,None
                 await core.stop()
             self.status.set("●   未启动")
+            self.engine_box.config(state="readonly")
             self.go.config(text="启动")
             self.stats.set("连接  0       ↑  0 KiB       ↓  0 KiB")
 
     async def toggle(self):
         if self.busy: return
         self.busy=True
+        self.engine_box.config(state="disabled")
         self.go.config(state="disabled")
         try:
             if self.core:
@@ -404,8 +411,10 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
                 if mode=="跟随系统":
                     cfg,summary=inherit.follow(port,inherit.read_system())
                     port=cfg["mixed-port"]
-                    self.port.set(str(port))
                 else:
+                    blocked={int(n["port"]) for n in self.nodes
+                             if str(n.get("server","")).lower() in ("localhost","127.0.0.1","::1")}
+                    port=inherit.available_port(port,blocked)
                     cfg=b.config(self.nodes,self.selected,port,self.default.get(),self.profile()["lines"],mode=="TUN")
                     summary=self.default.get()
                     if self.automatic.get():
@@ -416,7 +425,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
             if mode in ("系统代理","TUN") and not messagebox.askokcancel(mode,"将修改当前用户的系统代理。" if mode=="系统代理" else "将创建虚拟网卡并更改路由和 DNS，可能中断网络。请先关闭其他 TUN。"): return
             if mode=="系统代理" and b.BACKUP.exists(): return self.log("请重新打开工作台恢复上次代理设置")
             self.following=mode=="跟随系统"
-            self.core=b.Core()
+            self.core=cores.create(self.engine.get())
             self.log("正在检查内核与监听端口…")
             self.monitor.names={} if self.following else {f"N{i}":node["name"] for i,node in enumerate(self.nodes)}
             await self.core.start(cfg)
@@ -425,7 +434,11 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
                 self.draw()
             if mode=="系统代理":
                 self.system=True
-                b.system_on(port)
+                try: b.system_on(port)
+                except b.ProxyOccupied:
+                    self.system=False
+                    mode="本地代理"
+                    self.log("已保留现有系统代理或 PAC，仅提供本地端口")
             self.status.set(f"●   {mode}   ：{port}   /   {summary}")
             self.go.config(text="停止")
             self.log(f"已沿用{summary} · 127.0.0.1:{port} · 不改系统设置，双击节点可切换到本地代理" if self.following else "运行中 · 设置修改需停止后重新启动")
@@ -434,6 +447,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
             raise
         finally:
             self.busy=False
+            if not self.core: self.engine_box.config(state="readonly")
             self.go.config(state="normal")
 
     async def poll(self):

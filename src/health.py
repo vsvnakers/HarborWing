@@ -1,11 +1,48 @@
 """Health-based switching using a live selector, independent of the user's default route."""
 import asyncio as aio
+from collections import deque
 import json
 import time
 from urllib import request
 from urllib.parse import urlsplit
 
 GROUP="HarborWing"
+
+
+class NodeStats:
+    """Rolling per-node probe history (last 10 probes) for stability-weighted scoring."""
+    def __init__(self, window=10):
+        self.window=window
+        self.samples={}
+
+    def record(self, index, delay):
+        ok=bool(delay and delay>0)
+        buf=self.samples.get(index)
+        if buf is None:
+            buf=deque(maxlen=self.window)
+            self.samples[index]=buf
+        buf.append((ok, int(delay) if ok else None))
+
+    def summary(self, index):
+        buf=self.samples.get(index)
+        if not buf: return None
+        total=len(buf)
+        ok=sum(1 for flag,_ in buf if flag)
+        delays=[d for flag,d in buf if flag and d is not None]
+        loss=round((total-ok)*100/total)
+        avg=round(sum(delays)/len(delays)) if delays else None
+        return dict(ok=ok,total=total,loss=loss,avg=avg)
+
+    def snapshot(self):
+        return {str(i):s for i in sorted(self.samples) if (s:=self.summary(i))}
+
+    def score(self, index, delay):
+        s=self.summary(index)
+        loss=s["loss"] if s else 0
+        return int(delay)+int(loss*20)
+
+    def clear(self):
+        self.samples.clear()
 
 def enable(cfg,selected,target):
     if not cfg["proxies"] or len(cfg["proxies"])<2: raise ValueError("智能切换至少需要两个节点")
@@ -24,6 +61,7 @@ def enable(cfg,selected,target):
     cfg["proxy-groups"]=[{"name":GROUP,"type":"select","proxies":[active]+names}]
 
 def select(core,index):
+    if hasattr(core,'select'): return core.select(index)
     req=request.Request(f"http://127.0.0.1:{core.api}/proxies/{GROUP}",method="PUT",
         data=json.dumps({"name":f"N{index}"}).encode(),
         headers={"Authorization":"Bearer "+core.secret,"Content-Type":"application/json"})
@@ -32,12 +70,28 @@ def select(core,index):
     if core.call("proxies/"+GROUP)["now"]!=f"N{index}": raise RuntimeError("节点切换未获确认")
 
 class Guard:
-    def __init__(self,core,active,count,target):
+    def __init__(self,core,active,count,target,stats=None,auto_fast=False):
         self.core,self.active,self.count,self.target=core,active,count,target
+        self.stats=stats if stats is not None else NodeStats()
+        self.auto_fast=bool(auto_fast)
         self.failed=0
         self.next_at=0
+        self.next_fast=time.monotonic()+300
         self.busy=False
         self.cooldown=0
+
+    async def _scan_best(self,exclude):
+        others=[i for i in range(self.count) if i!=exclude][:25]
+        best=None
+        for start in range(0,len(others),5):
+            group=others[start:start+5]
+            samples=await aio.gather(*(self.core.delay(i,self.target) for i in group))
+            for i,d in zip(group,samples):
+                self.stats.record(i,d)
+                if d and d>0:
+                    cand=(self.stats.score(i,d),d,i)
+                    if best is None or cand<best: best=cand
+        return best
 
     async def check(self,now):
         if self.busy or now<self.next_at: return
@@ -45,8 +99,19 @@ class Guard:
         self.next_at=now+30
         try:
             d=await self.core.delay(self.active,self.target)
+            self.stats.record(self.active,d)
             if d and d>0:
                 self.failed=0
+                if self.auto_fast and self.count>=2 and now>=self.next_fast and now>=self.cooldown:
+                    self.next_fast=now+300
+                    cur_score=self.stats.score(self.active,d)
+                    best=await self._scan_best(self.active)
+                    if best and best[0]+35<cur_score:
+                        _,delay,candidate=best
+                        await aio.to_thread(select,self.core,candidate)
+                        self.active=candidate
+                        self.cooldown=time.monotonic()+90
+                        return f"自动优选节点 · {delay} ms · 仅影响新连接"
                 return f"当前节点健康 · {d} ms"
             self.failed+=1
             if self.failed<2: return "首次探测失败 · 30 秒后复查"
@@ -56,9 +121,12 @@ class Guard:
             for start in range(0,len(others),5):
                 group=others[start:start+5]
                 samples=await aio.gather(*(self.core.delay(i,self.target) for i in group))
-                valid=[(d,i) for i,d in zip(group,samples) if d and d>0]
+                valid=[]
+                for i,sd in zip(group,samples):
+                    self.stats.record(i,sd)
+                    if sd and sd>0: valid.append((self.stats.score(i,sd),sd,i))
                 if valid:
-                    delay,candidate=min(valid)
+                    _,delay,candidate=min(valid)
                     await aio.to_thread(select,self.core,candidate)
                     self.active=candidate
                     self.failed=0

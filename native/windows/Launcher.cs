@@ -7,8 +7,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.5.0")]
-[assembly: AssemblyVersion("0.5.0.0")]
+[assembly: AssemblyInformationalVersion("0.6.0-beta.1")]
+[assembly: AssemblyVersion("0.6.0.0")]
 class Launcher {
     [STAThread]
     static int Main(string[] args) {
@@ -38,7 +38,10 @@ class Launcher {
             info.CreateNoWindow=true;
             info.EnvironmentVariables["TCL_LIBRARY"]=Path.Combine(folder,@"tcl\tcl8.6");
             info.EnvironmentVariables["TK_LIBRARY"]=Path.Combine(folder,@"tcl\tk8.6");
-            info.EnvironmentVariables["HARBORWING_CORE"]=Path.Combine(folder,"mihomo.exe");
+            info.EnvironmentVariables.Remove("HARBORWING_RUST_ONLY");
+            if(File.Exists(Path.Combine(folder,"rust-only.flag")))
+                info.EnvironmentVariables.Remove("HARBORWING_CORE");
+            else info.EnvironmentVariables["HARBORWING_CORE"]=Path.Combine(folder,"mihomo.exe");
             info.EnvironmentVariables.Remove("PYTHONHOME");
             info.EnvironmentVariables.Remove("PYTHONPATH");
             if(test) {

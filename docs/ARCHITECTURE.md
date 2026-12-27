@@ -20,8 +20,8 @@
 flowchart TD
   UI[本地页面] -->|界面命令| View[Windows 窗口]
   View -->|标准输入输出| Service[Python 服务]
-  Service -->|生成配置| Core[Mihomo]
-  Core -->|回环管理接口| Service
+  Service -->|生成配置| Core[所选代理内核]
+  Core -->|统计采样| Service
   Service -->|摘要与采样| View
   Client[应用] -->|HTTP 或 SOCKS| Core
   TUN[虚拟网卡] --> Core
@@ -33,7 +33,7 @@ flowchart TD
 
 打开 EXE 时，[启动器](../native/windows/Launcher.cs) 将白名单资源展开到独立的临时目录。Python 运行 [wing.py](../src/wing.py)，启动窗口并处理逐行 JSON 消息。WebView2 将虚拟域名映射到本地资源，页面无需启动 HTTP 服务。窗口只允许加载入口页面。用户输入的订阅交由服务解析，状态快照只返回节点显示字段和订阅域名。
 
-点击「使用」会触发 select。服务先验证节点序号，再由 [bridge.py](../src/bridge.py) 把规则编译为内核配置。已运行智能选择组时可以更新选择器，否则需要重启内核。内核控制接口使用随机回环端口与临时令牌。用户请求直接进入内核，网页渲染和 Python 控制消息不承载业务数据。
+点击「使用」会触发 select。服务先验证节点序号，再由 [bridge.py](../src/bridge.py) 把规则编译为内核配置。已运行智能选择组时可以更新选择器，否则需要重启内核。Mihomo 控制接口使用随机回环端口与临时令牌。Rust 内核使用父子进程管道。用户请求直接进入内核，网页渲染和 Python 控制消息不承载业务数据。
 
 ## 浏览器独立入口
 
@@ -58,7 +58,7 @@ flowchart TD
 
 连接数超过 500 时，[ranking.py](../src/ranking.py) 将每条连接的两项无符号字节计数传给 Rust。Rust 用 128 位和避免溢出，先分区，再排序前 500 条，同流量保留输入顺序。返回索引后才查询进程和展开节点名称。未构建 DLL 时使用 Python 的 heapq.nlargest。两条路径共用随机数据一致性测试。
 
-这一步只迁移了排序。Python 动态库调用和计数数组转换仍有开销，实际加速要以端到端采样耗时为准。下一步适合测量 JSON 解析、进程查询和界面刷新各占多少时间，再决定是否继续迁移。
+[HarborWing Core](CORE.md) 是独立的 Rust 转发进程，负责连接、分流和双向数据复制。排序库用于两个内核的监控页面。
 
 ## 复现桌面截图
 
