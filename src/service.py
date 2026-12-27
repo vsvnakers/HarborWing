@@ -143,6 +143,17 @@ class Service:
     def log(self,msg,kind="info"):
         self.send(dict(event="notice",message=msg,kind=kind,time=time.strftime("%H:%M:%S")))
 
+    def _system_proxy_owner(self):
+        if self.system or not b.WINDOWS:
+            return ""
+        try:
+            raw, _, pac, _ = inherit.read_system()
+            if pac:
+                return "PAC"
+            return str(raw or "").strip()
+        except OSError:
+            return ""
+
     def state(self):
         d=self.data
         if self._checked_nodes is not d["nodes"]:
@@ -150,6 +161,7 @@ class Service:
             self._checked_nodes=d["nodes"]
         self.send(dict(event="state",platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
             port=self.port,upstream=self.upstream,bypassCount=self.bypass_count,
+            systemProxyOwner=self._system_proxy_owner(),
             portShifted=bool(self.core and self.port!=int(d["port"])),
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
@@ -234,7 +246,7 @@ class Service:
                     await cleanup
                     raise
 
-    async def start(self,mode,d):
+    async def start(self,mode,d,force=False):
         if mode not in MODES: raise ValueError("入口不可用")
         if b.BACKUP.exists() and not self.system: raise RuntimeError("请先恢复上次系统代理")
         if mode=="tun" and not (b.WINDOWS or b.MAC_APP):
@@ -281,13 +293,14 @@ class Service:
         self.names={f"N{i}":n["name"] for i,n in enumerate(d["nodes"])} if snap is None else {n["name"]:n["server"]+":"+str(n["port"]) for n in cfg["proxies"]}
         self.snapshot,self.upstream=snap,label
         self.bypass_count=len(inherit.bypass_rules(snap[1])) if snap and snap[1] else 0
+        occupied_msg=""
         if mode=="system":
             self.system=True
-            try: b.system_on(self.port)
-            except b.ProxyOccupied:
+            try: b.system_on(self.port,force=force)
+            except b.ProxyOccupied as exc:
                 self.system=False
                 self.mode="local"
-                self.log("已保留现有系统代理或 PAC，HarborWing 仅提供本地端口")
+                occupied_msg=str(exc) or "已保留现有系统代理或 PAC，HarborWing 仅提供本地端口"
             except Exception:
                 await self.stop()
                 raise
@@ -296,6 +309,8 @@ class Service:
         if self.port!=preferred:
             self.log(f"端口 {preferred} 已被占用，已自动避让到 {self.port}")
         self.log(cores.LABELS[d["engine"]]+" 已启动 127.0.0.1:"+str(self.port)+(" → "+label if label else ""))
+        if occupied_msg:
+            self.log(occupied_msg,"error")
 
     async def update_rules(self, data):
         core = self.core
@@ -606,7 +621,7 @@ class Service:
         if op=="start":
             previous=self.mode
             running=bool(self.core)
-            try: await self.start(msg["mode"],d)
+            try: await self.start(msg["mode"],d,force=bool(msg.get("force",False)))
             except Exception:
                 if msg.get("changed") and self.core: await self.stop()
                 if running and not self.core and previous=="follow" and b.MAC_APP and msg["mode"]=="tun":

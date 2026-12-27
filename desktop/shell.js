@@ -356,7 +356,10 @@ function render(){
  $('rotateBtn').disabled=s.busy||s.nodes.length<2;
  $('diagnoseBtn').innerHTML=icon('shield',15)+'一键诊断';
  $('diagnoseBtn').disabled=s.busy;
- $('switches').innerHTML=[['system','系统代理','pc',s.mode==='system'&&s.running],['tun','TUN 模式','shield',s.mode==='tun'&&s.running],['automatic','智能切换','pulse',s.automatic]].map(([op,title,glyph,on])=>'<button role="switch" aria-checked="'+!!on+'" class="switch" data-do="'+op+'" '+(s.busy?'disabled':'')+'>'+icon(glyph)+title+'<i></i></button>').join('');
+ const sysHint=s.mode==='system'&&s.running?'已接管':(s.systemProxyOwner==='PAC'?'PAC 已启用':(s.systemProxyOwner?'已被 '+s.systemProxyOwner+' 占用':''));
+ const tunHint=s.mode==='tun'&&s.running?'已开启':(s.platform?.windows&&!s.platform?.admin?'需管理员权限':'');
+ const autoHint=s.automatic?'已开启':(s.nodes.length<2?'需至少 2 个节点':'');
+ $('switches').innerHTML=[['system','系统代理','pc',s.mode==='system'&&s.running,sysHint],['tun','TUN 模式','shield',s.mode==='tun'&&s.running,tunHint],['automatic','智能切换','pulse',s.automatic,autoHint]].map(([op,title,glyph,on,hint])=>'<button role="switch" aria-checked="'+!!on+'" class="switch" data-do="'+op+'" '+(s.busy?'disabled':'')+'>'+icon(glyph)+'<span class="sw-label"><span>'+title+'</span>'+(hint?'<small>'+esc(hint)+'</small>':'')+'</span><i></i></button>').join('');
  $('recovery').hidden=!s.recovery;
  $('systemInfo').textContent=(s.upstream?'上游 · '+s.upstream+'   /   ':'')+(macDesktop?'菜单栏已就绪':tray?'托盘已注册':'当前使用任务栏')+'   /   '+(s.health||'代理变化每 4 秒检测一次');
  if(!ruleDirty){$('raw').value=s.lines||'';$('default').value=s.default;drawRules()}
@@ -549,9 +552,21 @@ function modal(title,html,confirm){
  $('modalBody').querySelector('input')?.focus();
 }
 function choose(mode){
- const start=()=>send('start',{mode});
- if(['system','tun'].includes(mode))modal('启用'+modes[mode][0],'<p>'+modes[mode][1]+'。当前默认出口为'+actions[state.default]+'。请先确认分流规则和节点。</p>',start);
- else {$('modal').close();start()}
+ const start=(extra={})=>send('start',{mode,...extra});
+ if(mode==='system'){
+   const owner=state.systemProxyOwner||'';
+   if(owner==='PAC'){
+     modal('检测到系统 PAC 自动配置','<p>当前 Windows 已启用自动代理脚本（PAC）。为避免破坏现有网络策略，请先在 Windows「网络和 Internet → 代理」中关闭自动设置脚本后再启用系统代理。</p><div class="row">'+btn('dismiss','知道了','right primary')+'</div>');
+     return;
+   }
+   if(owner){
+     modal('接管系统代理','<p>当前已有其他程序占用 Windows 系统代理（<b>'+esc(owner)+'</b>）。</p><p class="small">默认不覆盖对方设置；若点击下方确认，HarborWing 将暂时接管系统代理，并在停止转发时自动恢复原代理（'+esc(owner)+'）。当前默认出口为'+actions[state.default]+'。</p>',()=>start({force:true}));
+     return;
+   }
+   modal('启用'+modes[mode][0],'<p>'+modes[mode][1]+'。当前默认出口为'+actions[state.default]+'。请先确认分流规则和节点。</p>',()=>start());
+ }else if(mode==='tun'){
+   modal('启用'+modes[mode][0],'<p>'+modes[mode][1]+'。当前默认出口为'+actions[state.default]+'。请先确认分流规则和节点。</p>',()=>start());
+ }else {$('modal').close();start()}
 }
 function rules(){return {lines:$('raw').value,default:$('default').value}}
 function updateRules(lines){

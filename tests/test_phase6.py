@@ -477,3 +477,57 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
         finally:
             w.close()
             await w.wait_closed()
+
+    async def test_mihomo_starts_offline_with_all_rule_presets(self):
+        try:
+            b.binary()
+        except RuntimeError:
+            self.skipTest("Mihomo binary not available")
+        import diagnose
+        pool = [{"name": "JP-Demo", "type": "http", "server": "127.0.0.1", "port": 1}]
+        with tempfile.TemporaryDirectory() as td:
+            empty_geo = Path(td) / "geo"
+            with patch.object(geodata, "GEO_DIR", empty_geo), \
+                 patch.dict(os.environ, {"HARBORWING_IP_DAT": "", "HARBORWING_SITE_DAT": ""}, clear=False):
+                for key, tpl in diagnose.RULE_PRESETS.items():
+                    port = b.freeport()
+                    cfg = b.config(pool, 0, port, tpl["default"], tpl["lines"])
+                    core = b.Core()
+                    try:
+                        await core.start(cfg)
+                        self.assertIsNone(core.proc.returncode, f"preset {key} exited early")
+                    finally:
+                        await core.stop()
+
+    @unittest.skipUnless(b.WINDOWS, "WinINet registry and Windows SO_EXCLUSIVEADDRUSE")
+    def test_system_proxy_force_takeover_and_wildcard_port_detection(self):
+        initial = {"ProxyServer": ["127.0.0.1:7890", 1], "ProxyEnable": [1, 4]}
+        db = dict(initial)
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(b, "HOME", Path(tmp)), \
+             patch.object(b, "BACKUP", Path(tmp) / "wininet.json"), \
+             patch.object(b.winreg, "OpenKey", MagicMock()), \
+             patch.object(b, "read", lambda k, n: db.get(n)), \
+             patch.object(b, "write", lambda k, n, v: db.update({n: v})), \
+             patch.object(b, "refresh"):
+            with self.assertRaises(b.ProxyOccupied):
+                b.system_on(17992, force=False)
+            b.system_on(17992, force=True)
+            self.assertEqual(db["ProxyServer"][0], "127.0.0.1:17992")
+            b.restore()
+            self.assertEqual(db, initial)
+            # PAC remains blocked even when force=True
+            db["AutoConfigURL"] = ["http://127.0.0.1/pac.js", 1]
+            with self.assertRaises(b.ProxyOccupied):
+                b.system_on(17992, force=True)
+        # Wildcard 0.0.0.0 listener with SO_REUSEADDR must still be detected as in-use
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", 0))
+            s.listen(1)
+            port = s.getsockname()[1]
+            self.assertTrue(inherit._port_in_use(port))
+        finally:
+            s.close()

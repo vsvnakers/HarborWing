@@ -394,6 +394,147 @@ def compile_rules(lines, actions, nodes=(), delays=None, stats=None):
         else: result.append(f"DOMAIN-SUFFIX,{pattern},{target}")
     return result
 
+_PRIVATE_CIDRS = (
+    "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+)
+_PRIVATE_DOMAINS = ("localhost", "local", "lan", "home.arpa", "internal")
+_BUILTIN_CN_DOMAINS = (
+    "cn", "baidu.com", "bdstatic.com", "qq.com", "weixin.qq.com", "wechat.com",
+    "taobao.com", "tmall.com", "alicdn.com", "alipay.com", "jd.com", "360buyimg.com",
+    "bilibili.com", "hdslb.com", "zhihu.com", "zhimg.com", "douyin.com", "bytedance.com",
+    "toutiao.com", "163.com", "126.com", "weibo.com", "sina.com.cn", "xiaomi.com",
+    "mi.com", "huawei.com", "meituan.com", "pinduoduo.com", "ctrip.com", "csdn.net", "gitee.com",
+)
+_BUILTIN_ADS_DOMAINS = (
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "adservice.google.com", "pagead2.googlesyndication.com", "adnxs.com", "adsrvr.org",
+    "criteo.com", "taboola.com", "outbrain.com", "scorecardresearch.com", "umeng.com",
+    "cpro.baidu.com", "pos.baidu.com", "eclick.baidu.com", "gdt.qq.com", "l.qq.com",
+    "pangle.io", "pangolin-sdk-toutiao.com",
+)
+_BUILTIN_CN_CIDRS = (
+    "1.0.1.0/24", "1.0.2.0/23", "1.0.8.0/21", "1.2.0.0/16", "14.0.0.0/8", "27.0.0.0/8",
+    "36.0.0.0/8", "39.0.0.0/8", "42.0.0.0/8", "49.0.0.0/8", "58.0.0.0/8", "59.0.0.0/8",
+    "60.0.0.0/8", "61.0.0.0/8", "101.0.0.0/8", "106.0.0.0/8", "110.0.0.0/7", "112.0.0.0/6",
+    "116.0.0.0/6", "120.0.0.0/6", "124.0.0.0/7", "139.128.0.0/9", "140.205.0.0/16",
+    "171.0.0.0/8", "175.0.0.0/8", "180.0.0.0/8", "182.0.0.0/7", "202.96.0.0/11",
+    "218.0.0.0/7", "220.160.0.0/11", "221.0.0.0/8", "222.0.0.0/7",
+)
+_MIHOMO_SITE_ALIASES = {
+    "ads": "category-ads-all",
+    "category-ads": "category-ads-all",
+    "direct": "cn",
+    "proxy": "geolocation-!cn",
+    "!cn": "geolocation-!cn",
+    "lan": "private",
+}
+_CHANNEL_TAG_MAP = {
+    "gemini": "gemini", "google-ai": "gemini",
+    "openai": "openai", "chatgpt": "openai",
+    "claude": "claude", "anthropic": "claude",
+    "ai": "ai",
+}
+
+
+def adapt_rules_for_mihomo(rules, ip_tags=frozenset(), site_tags=frozenset()):
+    """Expand HarborWing-specific or offline GeoIP/GeoSite rules so Mihomo never stalls
+    downloading MMDB/GeoSite.dat from GitHub during startup."""
+    import geodata
+
+    out = []
+    seen = set()
+
+    def add(rule):
+        if rule not in seen:
+            seen.add(rule)
+            out.append(rule)
+
+    def add_domains(doms, target):
+        for d in doms:
+            add(f"DOMAIN-SUFFIX,{d},{target}")
+
+    def add_cidrs(cidrs, target):
+        for c in cidrs:
+            kind = "IP-CIDR6" if ":" in c else "IP-CIDR"
+            add(f"{kind},{c},{target},no-resolve")
+
+    def text_geo_lines(spec_key, limit=4000):
+        spec = geodata.GEO_SPECS.get(spec_key)
+        if not spec:
+            return []
+        f = geodata.GEO_DIR / spec["file"]
+        if not f.is_file():
+            return []
+        items = []
+        try:
+            for ln in f.read_text("utf8").splitlines():
+                s = ln.strip()
+                if s and not s.startswith("#"):
+                    items.append(s)
+                    if len(items) >= limit:
+                        break
+        except OSError:
+            return []
+        return items
+
+    for rule in rules or ():
+        parts = rule.split(",")
+        if len(parts) < 3:
+            add(rule)
+            continue
+        kind, raw_tag, target = parts[0].upper(), parts[1].strip(), parts[2].strip()
+        tag = raw_tag.lower()
+        if kind == "GEOIP":
+            if tag in ("private", "lan"):
+                if "private" in ip_tags:
+                    add(f"GEOIP,PRIVATE,{target},no-resolve")
+                else:
+                    add_cidrs(_PRIVATE_CIDRS, target)
+            elif tag == "cn":
+                if "cn" in ip_tags:
+                    add(f"GEOIP,CN,{target},no-resolve")
+                else:
+                    add_cidrs(text_geo_lines("geoip_cn", 6000) or _BUILTIN_CN_CIDRS, target)
+            elif tag in ip_tags:
+                add(f"GEOIP,{tag.upper()},{target},no-resolve")
+            else:
+                raise RuntimeError(
+                    f"Mihomo 模式使用 geoip:{tag} 需要先在「分流规则」下载完整 Geo 数据库，或切换到 HarborWing Core 内核"
+                )
+        elif kind == "GEOSITE":
+            if tag in _CHANNEL_TAG_MAP:
+                mapped_dat = tag if tag in site_tags else None
+                if mapped_dat:
+                    add(f"GEOSITE,{mapped_dat},{target}")
+                else:
+                    add_domains(CHANNEL_DOMAINS[_CHANNEL_TAG_MAP[tag]], target)
+            elif tag in ("private", "lan"):
+                if "private" in site_tags:
+                    add(f"GEOSITE,private,{target}")
+                else:
+                    add_domains(_PRIVATE_DOMAINS, target)
+            elif tag in site_tags:
+                add(f"GEOSITE,{tag},{target}")
+            elif _MIHOMO_SITE_ALIASES.get(tag) in site_tags:
+                add(f"GEOSITE,{_MIHOMO_SITE_ALIASES[tag]},{target}")
+            elif tag in ("cn", "direct"):
+                add_domains(text_geo_lines("geosite_cn", 4000) or _BUILTIN_CN_DOMAINS, target)
+            elif tag in ("ads", "category-ads", "category-ads-all"):
+                add_domains(text_geo_lines("geosite_ads", 4000) or _BUILTIN_ADS_DOMAINS, target)
+            elif tag in ("proxy", "geolocation-!cn", "!cn"):
+                add_domains(text_geo_lines("geosite_proxy", 4000) or _PREVIEW_GEOSITE_DOMAINS["proxy"], target)
+            elif tag == "gfw":
+                add_domains(text_geo_lines("geosite_gfw", 4000) or _PREVIEW_GEOSITE_DOMAINS["gfw"], target)
+            else:
+                raise RuntimeError(
+                    f"Mihomo 模式使用 geosite:{tag} 需要先在「分流规则」下载完整 Geo 数据库，或切换到 HarborWing Core 内核"
+                )
+        else:
+            add(rule)
+    return out
+
+
 def matching(nodes,query,protocol):
     words=query.casefold().split()
     return [i for i,n in enumerate(nodes) if protocol in ("全部",n["type"])

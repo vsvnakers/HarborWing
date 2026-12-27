@@ -86,12 +86,12 @@ class ProxyOccupied(RuntimeError):
     """Another application owns the user proxy or PAC."""
 
 
-def system_on(port):
+def system_on(port, force=False):
     if MAC_APP: return mac_platform.system_on(port,BACKUP)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         if BACKUP.exists(): raise RuntimeError("请先恢复上次的系统代理")
         if (read(k,"AutoConfigURL") or [""])[0]: raise ProxyOccupied("检测到 PAC，请先自行处理自动配置")
-        if (read(k,"ProxyEnable") or [0])[0] and str((read(k,"ProxyServer") or [""])[0]).strip():
+        if not force and (read(k,"ProxyEnable") or [0])[0] and str((read(k,"ProxyServer") or [""])[0]).strip():
             raise ProxyOccupied("检测到其他代理正在使用系统代理，未覆盖。请先关闭原软件的“系统代理”，或使用“跟随系统”模式。")
         new={"ProxyServer":[f"127.0.0.1:{port}",winreg.REG_SZ],"ProxyEnable":[1,winreg.REG_DWORD]}
         old={name:read(k,name) for name in new}
@@ -253,15 +253,31 @@ class Core:
             return json.load(r)
 
     async def start(self,data):
+        import filters, geodata
         if "tun" in data and not WINDOWS: raise RuntimeError("Linux 版当前只提供普通用户模式")
         if "tun" in data and not ct.windll.shell32.IsUserAnAdmin():
             raise RuntimeError("TUN 需要以管理员身份运行 Start.cmd")
         exe=binary()
         while self.api==data.get("mixed-port"): self.api=freeport()
-        data=dict(data,secret=self.secret,**{"external-controller":f"127.0.0.1:{self.api}"})
+        ip_tags = geodata.dat_tags("geoip")
+        site_tags = geodata.dat_tags("geosite")
+        rules = filters.adapt_rules_for_mihomo(data.get("rules", []), ip_tags=ip_tags, site_tags=site_tags)
+        data = dict(data, rules=rules, secret=self.secret, **{"external-controller": f"127.0.0.1:{self.api}"})
+        needs_dat = any(r.startswith(("GEOIP,", "GEOSITE,")) for r in rules)
+        if needs_dat:
+            data["geodata-mode"] = True
         self.folder=tempfile.TemporaryDirectory(prefix="hw-run-")
         profile=Path(self.folder.name)/"runtime.json"
         try:
+            if needs_dat:
+                for kind, (_, fname) in geodata.DAT_FILES.items():
+                    src = geodata.dat_file(kind)
+                    if src and src.is_file():
+                        dest = Path(self.folder.name) / fname
+                        try:
+                            os.link(src, dest)
+                        except OSError:
+                            shutil.copy2(src, dest)
             profile.write_text(json.dumps(data),encoding="utf8")
             self.proc=await aio.create_subprocess_exec(exe,"-d",self.folder.name,"-f",str(profile),
                 stdin=aio.subprocess.DEVNULL,stdout=aio.subprocess.PIPE,stderr=aio.subprocess.STDOUT,
@@ -269,6 +285,7 @@ class Core:
             self.job=attach_job(self.proc.pid) if WINDOWS else None
             self.tun="tun" in data
             self.errors=[]
+            self.error_lines=[]
             self.reader=aio.create_task(self.drain())
             for _ in range(55):
                 await aio.sleep(.1)
@@ -281,14 +298,35 @@ class Core:
                     profile.unlink()
                     return
                 except OSError: pass
-            raise RuntimeError("内核启动失败，请检查节点参数、端口和 TUN 驱动")
+            raise RuntimeError(self._error_message())
         except BaseException:
             await self.stop()
             raise
 
+    def _error_message(self):
+        detail = "；".join(self.error_lines[:2]).strip()
+        if not detail:
+            return "内核启动失败，请检查节点参数、端口和 TUN 驱动"
+        low = detail.lower()
+        if "address already in use" in low or "only one usage of each socket address" in low or "bind:" in low:
+            return f"内核启动失败：端口被占用（{detail}）"
+        if "mmdb" in low or "geosite" in low or "geoip" in low:
+            return f"内核启动失败：Geo 数据库不可用（{detail}）"
+        return f"内核启动失败：{detail}"
+
     async def drain(self):
         while line:=await self.proc.stdout.readline():
-            if b"level=error" in line or b"level=fatal" in line: self.errors[:]=[True]
+            if b"level=error" in line or b"level=fatal" in line:
+                self.errors[:]=[True]
+                text = line.decode("utf8", "replace").strip()
+                if 'msg="' in text:
+                    text = text.split('msg="', 1)[1].rsplit('"', 1)[0]
+                text = text.replace(self.secret, "***")[:180]
+                if text and len(self.error_lines) < 4:
+                    self.error_lines.append(text)
+            elif b"Can't find MMDB" in line or b"Can't find GeoSite.dat" in line:
+                if len(self.error_lines) < 4:
+                    self.error_lines.append("缺少 GeoIP/GeoSite 数据库且无法联网下载")
 
     def disable_tun(self):
         req=request.Request(f"http://127.0.0.1:{self.api}/configs",method="PATCH",

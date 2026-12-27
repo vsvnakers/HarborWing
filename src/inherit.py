@@ -164,10 +164,15 @@ def bypass_to_user_lines(spec):
     return lines
 
 def _port_in_use(port):
+    addrs = ("0.0.0.0", "127.0.0.1") if hasattr(socket, "SO_EXCLUSIVEADDRUSE") else ("127.0.0.1",)
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-        with socket.socket(socket.AF_INET, kind) as sock:
-            try: sock.bind(("127.0.0.1",port))
-            except OSError: return True
+        for host in addrs:
+            with socket.socket(socket.AF_INET, kind) as sock:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    try: sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    except OSError: pass
+                try: sock.bind((host, port))
+                except OSError: return True
     return False
 
 
