@@ -68,20 +68,14 @@ struct WireCacheEntry {
     tick: u64,
 }
 
-struct SysCacheEntry {
-    ips: Vec<IpAddr>,
-    expires: Instant,
-    tick: u64,
-}
-
 #[derive(Default)]
 struct Pool {
     next: u32,
     tick: u64,
     hosts: HashMap<String, LeaseEntry>,
     reverse: HashMap<u32, String>,
-    sys_cache: HashMap<String, SysCacheEntry>,
-    wire_cache: HashMap<(String, u16), WireCacheEntry>,
+    generation: u64,
+    wire_cache: HashMap<(String, u16, u64), WireCacheEntry>,
 }
 
 pub struct Resolver {
@@ -94,7 +88,7 @@ pub struct Resolver {
     pub(crate) outbound_if: Arc<std::sync::atomic::AtomicU32>,
     upstreams: Vec<Upstream>,
     pool: RwLock<Pool>,
-    inflight: Mutex<HashMap<(String, u16), watch::Receiver<Option<Vec<u8>>>>>,
+    inflight: Mutex<HashMap<(String, u16, u64), watch::Receiver<Option<Vec<u8>>>>>,
     doh_pool: Arc<DohPool>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -320,7 +314,7 @@ impl Resolver {
             "fakeAllocs": self.fake_allocs.load(Relaxed),
             "upstreamErrors": self.upstream_errors.load(Relaxed),
             "activeLeases": p.hosts.len(),
-            "cacheEntries": p.sys_cache.len() + p.wire_cache.len(),
+            "cacheEntries": p.wire_cache.len() + crate::dialer::cache_len(),
         })
     }
 
@@ -425,61 +419,23 @@ impl Resolver {
             .any(|u| !matches!(u, Upstream::System))
     }
 
+    pub fn clear_cache(&self) {
+        let mut pool = self.pool.write().unwrap();
+        pool.generation = pool.generation.wrapping_add(1);
+        pool.wire_cache.clear();
+        self.doh_pool.slots.lock().unwrap().clear();
+    }
+
     async fn lookup_system(&self, host: &str) -> io::Result<(Vec<IpAddr>, u32)> {
-        let now = Instant::now();
-        {
-            let p = self.pool.read().unwrap();
-            if let Some(entry) = p.sys_cache.get(host) {
-                if entry.expires > now {
-                    let ttl = (entry.expires - now).as_secs().max(1) as u32;
-                    let ips = entry.ips.clone();
-                    self.hits.fetch_add(1, Relaxed);
-                    return Ok((ips, ttl));
-                }
-            }
-        }
-        self.misses.fetch_add(1, Relaxed);
-        let mut ips = Vec::new();
-        for addr in timeout(Duration::from_secs(3), tokio::net::lookup_host((host, 0))).await?? {
-            if !ips.contains(&addr.ip()) {
-                ips.push(addr.ip());
-            }
-            if ips.len() == 8 {
-                break;
-            }
-        }
-        if ips.is_empty() {
-            return Err(bad());
-        }
-        let mut p = self.pool.write().unwrap();
-        if p.sys_cache.len() >= MAX_CACHE {
-            p.sys_cache.retain(|_, e| e.expires > now);
-            if p.sys_cache.len() >= MAX_CACHE {
-                if let Some(oldest) = p
-                    .sys_cache
-                    .iter()
-                    .min_by_key(|(_, e)| e.tick)
-                    .map(|(k, _)| k.clone())
-                {
-                    p.sys_cache.remove(&oldest);
-                }
-            }
-        }
-        p.tick = p.tick.wrapping_add(1);
-        let tick = p.tick;
-        p.sys_cache.insert(
-            host.to_owned(),
-            SysCacheEntry {
-                ips: ips.clone(),
-                expires: now + Duration::from_secs(SYSTEM_TTL as u64),
-                tick,
-            },
-        );
-        Ok((ips, SYSTEM_TTL))
+        let (mut ips, ttl, cached) = crate::dialer::lookup(host, self.outbound_if.load(Relaxed)).await?;
+        let counter = if cached { &self.hits } else { &self.misses };
+        counter.fetch_add(1, Relaxed);
+        ips.truncate(8);
+        Ok((ips, ttl))
     }
 
     async fn exchange_wire(&self, host: &str, qtype: u16, raw_query: &[u8]) -> io::Result<Vec<u8>> {
-        let key = (host.to_owned(), qtype);
+        let key = (host.to_owned(), qtype, self.pool.read().unwrap().generation);
         let tx_id = [raw_query[0], raw_query[1]];
         {
             let now = Instant::now();
@@ -511,7 +467,7 @@ impl Resolver {
             // Singleflight: coalesce concurrent identical upstream queries.
             // Publish after inserting the cache entry. Dropping a cancelled leader
             // closes its channel so waiters never wait for an abandoned query.
-            struct Flight<'a>(&'a Resolver, (String, u16));
+            struct Flight<'a>(&'a Resolver, (String, u16, u64));
             impl Drop for Flight<'_> {
                 fn drop(&mut self) {
                     self.0.inflight.lock().unwrap().remove(&self.1);
@@ -564,6 +520,10 @@ impl Resolver {
                 {
                     let now = Instant::now();
                     let mut p = self.pool.write().unwrap();
+                    // A previous network's reply must not repopulate this cache.
+                    if p.generation != key.2 {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     if p.wire_cache.len() >= MAX_CACHE {
                         p.wire_cache.retain(|_, e| e.expires > now);
                         if p.wire_cache.len() >= MAX_CACHE {

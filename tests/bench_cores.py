@@ -43,8 +43,14 @@ class PROCESS_MEMORY_COUNTERS_EX(ct.Structure):
 
 
 def process_memory_mib(pid):
-    """Return (working_set_mib, private_mib) for a PID on Windows, or (0.0, 0.0)."""
-    if os.name != "nt" or not pid:
+    """Return RSS and private MiB. Private memory is only measured on Windows."""
+    if pid and os.name == "posix":
+        try:
+            rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)])
+            return int(rss) / 1024, 0.0
+        except (ValueError, OSError, subprocess.CalledProcessError):
+            return 0.0, 0.0
+    if not pid or os.name != "nt":
         return 0.0, 0.0
     kernel = ct.windll.kernel32
     psapi = ct.windll.psapi

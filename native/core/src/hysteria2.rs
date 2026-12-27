@@ -24,7 +24,7 @@ use std::{
     any::Any,
     collections::HashMap,
     fmt, io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
@@ -1000,24 +1000,6 @@ impl Hy2Pool {
     }
 }
 
-async fn resolve_server(host: &str, port: u16, local_port: u16) -> io::Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let canon = ip.to_canonical();
-        if port == local_port && (canon.is_loopback() || canon.is_unspecified()) {
-            return Err(bad());
-        }
-        return Ok(SocketAddr::new(ip, port));
-    }
-    tokio::net::lookup_host((host, port))
-        .await?
-        .filter(|a| {
-            let ip = a.ip().to_canonical();
-            !(a.port() == local_port && (ip.is_loopback() || ip.is_unspecified()))
-        })
-        .min_by_key(|a| a.is_ipv6())
-        .ok_or_else(bad)
-}
-
 fn create_std_udp_socket(v4: bool, if_index: u32, is_loopback: bool) -> io::Result<std::net::UdpSocket> {
     let domain = if v4 { Domain::IPV4 } else { Domain::IPV6 };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
@@ -1091,8 +1073,8 @@ async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
     transport.max_concurrent_bidi_streams(VarInt::from_u32(256));
     client_cfg.transport_config(Arc::new(transport));
 
-    let server_addr = resolve_server(host, port, c.port).await?;
     let if_index = c.outbound_if.load(Ordering::Relaxed);
+    let server_addr = crate::dialer::first(host, port, c.port, if_index).await?;
     let std_sock = create_std_udp_socket(
         server_addr.is_ipv4(),
         if_index,

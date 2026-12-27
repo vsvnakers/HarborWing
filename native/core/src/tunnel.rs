@@ -671,22 +671,7 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
     let if_index = c.outbound_if.load(Ordering::Relaxed);
     match exit {
         Exit::Direct => {
-            let addr = if let Ok(ip) = d.host.parse::<IpAddr>() {
-                let canon = ip.to_canonical();
-                if d.port == c.port && (canon.is_loopback() || canon.is_unspecified()) {
-                    return Err(bad());
-                }
-                SocketAddr::new(ip, d.port)
-            } else {
-                tokio::net::lookup_host((d.host.as_str(), d.port))
-                    .await?
-                    .filter(|a| {
-                        let ip = a.ip().to_canonical();
-                        !(a.port() == c.port && (ip.is_loopback() || ip.is_unspecified()))
-                    })
-                    .min_by_key(|address| address.is_ipv6())
-                    .ok_or_else(bad)?
-            };
+            let addr = crate::dialer::first(&d.host, d.port, c.port, if_index).await?;
             let socket = bind_udp_for(addr, if_index).await?;
             Ok(Datagram::Direct(socket))
         }
@@ -698,9 +683,23 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
             match n["type"].as_str() {
                 Some("ss") => {
                     let (cfg, addr) = ss(n, d)?;
-                    let socket = ProxySocket::connect(Context::new_shared(ServerType::Local), &cfg)
-                        .await
-                        .map_err(|_| bad())?;
+                    let opts = shadowsocks::net::ConnectOpts::default();
+                    #[cfg(target_os = "macos")]
+                    let opts = {
+                        let mut opts = opts;
+                        let host = n["server"].as_str().ok_or_else(bad)?;
+                        if if_index != 0 && host != "localhost"
+                            && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                        {
+                            opts.bind_interface = Some(
+                                std::env::var("HARBORWING_OUTBOUND_NAME").map_err(|_| bad())?,
+                            );
+                        }
+                        opts
+                    };
+                    let socket = ProxySocket::connect_with_opts(
+                        Context::new_shared(ServerType::Local), &cfg, &opts,
+                    ).await.map_err(|_| bad())?;
                     let mut sid = u64::from_be_bytes(random::<8>()?);
                     if sid == 0 {
                         sid = 1;
@@ -804,10 +803,7 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                         Ok(ip) if !ip.is_unspecified() => SocketAddr::new(ip, bnd_port),
                         _ => {
                             let server = n["server"].as_str().ok_or_else(bad)?;
-                            tokio::net::lookup_host((server, bnd_port))
-                                .await?
-                                .min_by_key(|a| a.is_ipv6())
-                                .ok_or_else(bad)?
+                            crate::dialer::first(server, bnd_port, c.port, if_index).await?
                         }
                     };
                     let socket = bind_udp_for(relay_addr, if_index).await?;

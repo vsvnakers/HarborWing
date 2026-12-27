@@ -105,13 +105,13 @@
 <label>DoH 上游 · HTTP/2 <input id="dnsDoh" type="url" placeholder="https://dns.example/dns-query" style="width:100%"></label>
 <p>留空使用系统解析。仅用于真实查询，Fake-IP 合成记录不访问上游。解析器域名首次连接需系统解析。</p>
 <p>此开关仅控制本机 TCP / UDP 监听。TUN 内部仍会处理 DNS。请在应用中单独指定此解析器。Fake-IP 需配合本内核转发，普通模式会向系统解析器查询域名。</p>
-</section></article><article><h3>网络与自动化</h3><p>设置保存在当前 Windows 账户下。运行中修改网络参数可能重连。</p>
+</section></article><article><h3>网络与自动化</h3><p>设置保存在当前用户账户下。运行中修改网络参数可能重连。</p>
 <div class="field"><label for="port">本地端口</label><input id="port" type="number" min="1" max="65535"></div>
 <div class="field"><label for="target">HTTPS 测速地址</label><input id="target" type="url"></div>
 <label class="check"><input type="checkbox" id="auto">每 5 分钟自动测速，最多同时测试 5 个节点</label>
 <label class="check"><input type="checkbox" id="automatic">连续两次探测失败后自动切换备用节点</label>
 <label class="check"><input type="checkbox" id="autoFast">定期自动优选最快最稳节点（稳定度加权，类似 url-test）</label>
-<label class="check"><input type="checkbox" id="fallback">单次连接失败时自动换备用 IP 兜底重试，并短期避开坏 IP（Rust 内核）</label>
+<label class="check"><input type="checkbox" id="fallback">TCP 连接失败时尝试备用节点。指定节点保持固定，地区规则仅在同地区重试（Rust 内核）</label>
 <p>智能切换、自动优选与请求级换 IP 兜底均至少需要两个节点。系统上游变化会自动检测。</p><div class="row"><button data-do="saveSettings" class="primary">保存设置</button></div></article>
 <article id="appearanceCard"><div class="row wrap"><h3>外观、风格与自定义背景</h3><button class="right bare" data-do="resetAppearance">恢复默认外观</button></div>
 <div class="field"><label for="theme">颜色模式</label><select id="theme"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>

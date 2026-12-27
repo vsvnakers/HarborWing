@@ -5,7 +5,6 @@ import copy
 import json
 import hashlib
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -23,7 +22,7 @@ import inherit
 import nodes
 import processes
 
-ROOT=Path(__file__).resolve().parents[1]
+ROOT=b.ROOT
 DEFAULT="https://www.gstatic.com/generate_204"
 MODES=("follow","local","system","tun")
 PREF=b.HOME/"appearance.txt"
@@ -201,7 +200,7 @@ class Service:
                     raise ValueError("系统代理指向本工作台，已阻止转发回环")
             label=" · ".join(("" if k=="all" else k.upper()+" ")+f'{v["server"]}:{v["port"]}' for k,v in servers.items())
             return cfg,snap,label or "系统直连"
-        cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()))
+        cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust")
         if (d["automatic"] or d.get("autoFast")) and len(d["nodes"])>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
             health.enable(cfg,d["selected"],d["target"])
         return cfg,None,""
@@ -238,11 +237,11 @@ class Service:
     async def start(self,mode,d):
         if mode not in MODES: raise ValueError("入口不可用")
         if b.BACKUP.exists() and not self.system: raise RuntimeError("请先恢复上次系统代理")
-        if mode=="tun" and not b.WINDOWS:
+        if mode=="tun" and not (b.WINDOWS or b.MAC_APP):
             raise RuntimeError("当前平台还不支持 TUN")
-        if mode=="tun" and not b.ct.windll.shell32.IsUserAnAdmin():
+        if mode=="tun" and b.WINDOWS and not b.ct.windll.shell32.IsUserAnAdmin():
             raise RuntimeError("TUN 需要管理员权限。普通模式请使用跟随系统或本地代理。")
-        if mode=="tun" and d["engine"]=="rust" and not cores.wintun_binary():
+        if mode=="tun" and b.WINDOWS and d["engine"]=="rust" and not cores.wintun_binary():
             raise ValueError("Rust TUN 需要 wintun.dll（可用 HARBORWING_WINTUN 指定可信 DLL 的绝对路径）")
         if self.system and mode=="follow":
             await self.stop()
@@ -298,11 +297,41 @@ class Service:
             self.log(f"端口 {preferred} 已被占用，已自动避让到 {self.port}")
         self.log(cores.LABELS[d["engine"]]+" 已启动 127.0.0.1:"+str(self.port)+(" → "+label if label else ""))
 
+    async def update_rules(self, data):
+        core = self.core
+        if not isinstance(core, cores.RustCore) or core.current_rules is None:
+            return False
+        mutable = {"lines", "default", "channels", "ruleSources"}
+        if any(data.get(k) != self.data.get(k) for k in data.keys() | self.data.keys() if k not in mutable):
+            return False
+        cfg, _, _ = self.config(self.mode, data, port=self.port)
+        if bool(cfg.get("proxy-groups")) != bool(self.guard):
+            return False
+        previous = core.current_rules
+        try:
+            await core.reload_rules(cfg["rules"])
+            b.save(data)
+        except Exception as exc:
+            # Rejected tables never replace the live snapshot.
+            if isinstance(exc, ValueError) and core.current_rules is previous:
+                raise
+            # A lost acknowledgement may mean that the swap already happened.
+            try:
+                await core.reload_rules(previous)
+            except Exception:
+                await self.stop()
+            raise
+        self.data = data
+        self.log("分流规则已热更新，现有连接继续运行")
+        return True
+
     async def commit(self,d,mode=None,reload=True):
         old=self.data
         previous=self.mode
         was_running=bool(self.core)
         apply=mode is not None or (reload and was_running and self.mode!="follow")
+        if apply and mode is None and await self.update_rules(d):
+            return
         try:
             before=self.core
             if apply: await self.start(mode or previous,d)
@@ -580,6 +609,8 @@ class Service:
             try: await self.start(msg["mode"],d)
             except Exception:
                 if msg.get("changed") and self.core: await self.stop()
+                if running and not self.core and previous=="follow" and b.MAC_APP and msg["mode"]=="tun":
+                    await self.start(previous,d)
                 if running and not self.core and previous=="local" and previous!=msg["mode"]:
                     await self.start(previous,d)
                 raise
@@ -794,7 +825,7 @@ class Service:
         elif op=="importSystem":
             snap=inherit.read_system()
             servers=inherit.parse_servers(snap[0])
-            if not servers: raise ValueError("当前未检测到可导入的 Windows 手动代理，请确认原机代理已开启")
+            if not servers: raise ValueError("当前未检测到可导入的系统手动代理，请确认原机代理已开启")
             added=0
             last_idx=d["selected"]
             for k,srv in servers.items():
@@ -954,11 +985,21 @@ class Service:
                 if core and core.proc.returncode is not None:
                     self.log("内核意外退出，已停止转发","error")
                     await self.execute(dict(cmd="stop"))
+                elif core and self.mode=="tun" and b.MAC_APP and now>=self.next_follow:
+                    import mac_tun
+                    self.next_follow=now+2
+                    try:
+                        changed=mac_tun.network()!=core.mac_network
+                    except (RuntimeError,OSError):
+                        changed=True
+                    if changed:
+                        self.log("网络出口或 DNS 已变更，已停止 TUN，请重新启用","error")
+                        await self.execute(dict(cmd="stop"))
                 elif core and self.mode=="follow" and now>=self.next_follow:
                     self.next_follow=now+4
                     try:
                         if inherit.read_system()!=self.snapshot:
-                            self.log("检测到 Windows 代理变更，正在刷新")
+                            self.log("检测到系统代理变更，正在刷新")
                             await self.execute(dict(cmd="start",mode="follow",changed=True))
                     except OSError: self.log("暂时无法读取系统代理","error")
                 if self.data["auto"] and not self.testing and now>=self.next_test and self.data["nodes"]:
@@ -978,6 +1019,8 @@ class Service:
                         metrics=await core.metrics()
                         # Share counters only. Device identifiers and leases stay inside the service.
                         sample["native"]={k:metrics[k] for k in ("activeTcp","activeUdp","udpDrops","failedDials","rejected")}
+                        sample["native"]["dialErrors"]=metrics.get("dialErrors",{})
+                        sample["native"]["recovered"]=metrics.get("fallbackRecovered",0)
                         sample["native"].update({k:metrics["dns"][k] for k in ("hits","misses","activeLeases","upstreamErrors")})
                     if self.core is core: self.send(dict(event="stats",at=time.time(),**sample))
                     self.retries=0

@@ -157,7 +157,7 @@ async def run(service):
             items.append(dict(
                 name="系统代理与冲突",
                 status="warn",
-                detail=f"Windows 系统代理指向了未监听的本机端口 127.0.0.1:{conflict}，浏览器可能无法联网。",
+                detail=f"系统代理指向了未监听的本机端口 127.0.0.1:{conflict}，浏览器可能无法联网。",
             ))
         else:
             priv = "管理员权限（支持 TUN）" if is_admin else "普通用户权限"

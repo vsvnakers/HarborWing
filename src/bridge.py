@@ -1,10 +1,11 @@
-"""Isolated Windows user configuration, proxy rollback and the Mihomo adapter."""
+"""Isolated user configuration, proxy rollback and the Mihomo adapter."""
 import asyncio as aio
 import ctypes as ct
 import json
 import os
 from pathlib import Path
 import secrets
+import sys
 import socket
 import subprocess
 import tempfile
@@ -12,15 +13,20 @@ from urllib import request, parse
 import shutil
 from filters import parse_rules, compile_rules, compile_channels
 WINDOWS=os.name=="nt"
+MAC_APP=sys.platform=="darwin" and os.getenv("HARBORWING_MAC_APP")=="1"
+ROOT=Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parents[1]))
 if WINDOWS: import winreg
 
 HOME=(Path(os.environ["LOCALAPPDATA"]) if WINDOWS else Path(os.getenv("XDG_CONFIG_HOME") or Path.home()/".config"))/"HarborWing"
-if (Path(__file__).resolve().parents[1]/"preview.flag").is_file():
+if MAC_APP:
+    import mac_platform
+    HOME=Path(os.getenv("HARBORWING_MAC_TEST_HOME") or Path.home()/"Library/Application Support/HarborWing")
+if (ROOT/"preview.flag").is_file():
     HOME = HOME / "Preview"
 HOME.mkdir(exist_ok=True,parents=True,mode=0o700)
-RUST_ONLY=(Path(__file__).resolve().parents[1]/"rust-only.flag").is_file() or os.getenv("HARBORWING_RUST_ONLY")=="1"
+RUST_ONLY=(ROOT/"rust-only.flag").is_file() or os.getenv("HARBORWING_RUST_ONLY")=="1"
 STATE=HOME/("profile-rust.bin" if RUST_ONLY else "profile.bin")
-BACKUP=HOME/"wininet.json"
+BACKUP=HOME/("proxy-backup.json" if MAC_APP else "wininet.json")
 KEY=r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 RUN_KEY=r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME="HarborWing"
@@ -29,6 +35,7 @@ class Blob(ct.Structure):
     _fields_=[("size",ct.c_uint32),("data",ct.c_void_p)]
 
 def protect(data,encrypt=True):
+    if MAC_APP: return mac_platform.protect(data,encrypt)
     if not WINDOWS: return data
     buffer=ct.create_string_buffer(data)
     src=Blob(len(data),ct.addressof(buffer))
@@ -80,6 +87,7 @@ class ProxyOccupied(RuntimeError):
 
 
 def system_on(port):
+    if MAC_APP: return mac_platform.system_on(port,BACKUP)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         if BACKUP.exists(): raise RuntimeError("请先恢复上次的系统代理")
         if (read(k,"AutoConfigURL") or [""])[0]: raise ProxyOccupied("检测到 PAC，请先自行处理自动配置")
@@ -100,6 +108,7 @@ def system_on(port):
             raise
 
 def restore():
+    if MAC_APP: return mac_platform.restore(BACKUP)
     if not BACKUP.exists(): return
     old,new=json.loads(BACKUP.read_text())
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
@@ -177,7 +186,7 @@ def freeport():
             return addr[1]
     raise OSError("无法分配本机 TCP / UDP 端口")
 
-def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=()):
+def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False):
     import geodata
     if default not in ("PROXY","DIRECT","BLOCK"): raise ValueError("未知默认出口")
     needs_node = default=="PROXY" or any(a not in ("DIRECT","BLOCK") for _,a,_ in parse_rules(lines)) or any(
@@ -191,6 +200,7 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
         raise ValueError("请先选择节点")
     proxies=[dict(node,name=f"N{i}") for i,node in enumerate(nodes)]
     actions={"BLOCK":"REJECT","DIRECT":"DIRECT","PROXY":f"N{selected}"}
+    if strict_exits: actions["strict_exits"]=True
     if nodes and not 0<=selected<len(nodes): raise ValueError("请选择节点")
     if any(n["port"]==port and n["server"] in ("localhost","127.0.0.1") for n in nodes):
         raise ValueError("节点不能指向本地监听")

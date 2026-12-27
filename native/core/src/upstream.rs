@@ -11,11 +11,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{atomic::Ordering::Relaxed, Arc, OnceLock, RwLock},
-    time::{Duration, Instant},
+    sync::{atomic::Ordering::Relaxed, Arc, OnceLock},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -199,39 +198,15 @@ pub async fn tls_alpn_pinned(
     Ok(Box::new(connector.connect(server_name, stream).await?))
 }
 
-fn order_candidates(raw: Vec<SocketAddr>, local: u16) -> Vec<SocketAddr> {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for addr in raw {
-        let ip = addr.ip().to_canonical();
-        if addr.port() == local && (ip.is_loopback() || ip.is_unspecified()) {
-            continue;
-        }
-        if addr.is_ipv4() {
-            if !v4.contains(&addr) {
-                v4.push(addr);
-            }
-        } else if !v6.contains(&addr) {
-            v6.push(addr);
-        }
-    }
-    // Interleave IPv4-first with IPv6 (Happy Eyeballs style) up to 4 candidates.
-    let mut ordered = Vec::with_capacity(4);
-    let (mut i, mut j) = (0, 0);
-    while ordered.len() < 4 && (i < v4.len() || j < v6.len()) {
-        if i < v4.len() {
-            ordered.push(v4[i]);
-            i += 1;
-        }
-        if ordered.len() < 4 && j < v6.len() {
-            ordered.push(v6[j]);
-            j += 1;
-        }
-    }
-    ordered
-}
-
 pub fn bind_interface(_sock: &Socket, _if_index: u32, _v4: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(index) = std::num::NonZeroU32::new(_if_index) {
+        if _v4 {
+            _sock.bind_device_by_index_v4(Some(index))?;
+        } else {
+            _sock.bind_device_by_index_v6(Some(index))?;
+        }
+    }
     #[cfg(windows)]
     if _if_index != 0 {
         use std::os::windows::io::AsRawSocket;
@@ -268,80 +243,35 @@ pub(crate) async fn connect_addr(addr: SocketAddr, if_index: u32) -> io::Result<
     Ok(s)
 }
 
-const HOST_CACHE_TTL: Duration = Duration::from_secs(60);
-const MAX_HOST_CACHE: usize = 512;
-
-fn host_cache() -> &'static RwLock<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>> {
-    static CACHE: OnceLock<RwLock<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let key = (host.to_owned(), port);
-    let now = Instant::now();
-    if let Some((addrs, exp)) = host_cache().read().unwrap().get(&key) {
-        if *exp > now {
-            return Ok(addrs.clone());
-        }
-    }
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-    if !resolved.is_empty() {
-        let mut cache = host_cache().write().unwrap();
-        if cache.len() >= MAX_HOST_CACHE {
-            cache.retain(|_, (_, exp)| *exp > now);
-            if cache.len() >= MAX_HOST_CACHE {
-                cache.clear();
-            }
-        }
-        cache.insert(key, (resolved.clone(), now + HOST_CACHE_TTL));
-    }
-    Ok(resolved)
-}
-
 pub async fn tcp_if(d: &Endpoint, local: u16, if_index: u32) -> io::Result<Pipe> {
-    // Fast path: skip tokio::net::lookup_host (which uses spawn_blocking/getaddrinfo)
-    // whenever the target host is already an IP literal.
-    if let Ok(ip) = d.host.parse::<IpAddr>() {
-        let canon = ip.to_canonical();
-        if d.port == local && (canon.is_loopback() || canon.is_unspecified()) {
-            return Err(bad());
-        }
-        let s = connect_addr(SocketAddr::new(ip, d.port), if_index).await?;
-        return Ok(Box::new(s));
+    if let Some(addr) = crate::dialer::literal(&d.host, d.port, local) {
+        return Ok(Box::new(connect_addr(addr?, if_index).await?));
     }
-    let resolved = resolve_cached(&d.host, d.port).await?;
-    let candidates = order_candidates(resolved, local);
-    if candidates.is_empty() {
-        return Err(bad());
-    }
+    let candidates = crate::dialer::candidates(&d.host, d.port, local, if_index).await?;
     if candidates.len() == 1 {
-        let s = connect_addr(candidates[0], if_index).await?;
-        return Ok(Box::new(s));
+        return Ok(Box::new(connect_addr(candidates[0], if_index).await?));
     }
-
-    // Staggered concurrent dial (Happy Eyeballs): attempt 0 immediately, others +150ms apart.
-    let mut set = JoinSet::new();
-    for (idx, addr) in candidates.into_iter().enumerate() {
-        set.spawn(async move {
-            if idx > 0 {
-                tokio::time::sleep(Duration::from_millis(150 * idx as u64)).await;
-            }
-            connect_addr(addr, if_index).await
-        });
-    }
+    let mut pending = candidates.into_iter();
+    let mut attempts = JoinSet::new();
     let mut last = bad();
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(stream)) => {
-                set.abort_all();
-                return Ok(Box::new(stream));
-            }
-            Ok(Err(e)) => last = e,
-            Err(_) => {}
+    // Start another candidate immediately on failure. A stalled connection
+    // gets a short head start; dropping the set cancels all losing attempts.
+    loop {
+        if let Some(addr) = pending.next() {
+            attempts.spawn(connect_addr(addr, if_index));
+        }
+        if attempts.is_empty() {
+            return Err(last);
+        }
+        tokio::select! {
+            result = attempts.join_next() => match result {
+                Some(Ok(Ok(stream))) => return Ok(Box::new(stream)),
+                Some(Ok(Err(error))) => last = error,
+                _ => {}
+            },
+            _ = tokio::time::sleep(Duration::from_millis(150)), if pending.len() > 0 => {}
         }
     }
-    Err(last)
 }
 
 pub async fn open_node_idx(c: &Config, node_idx: Option<usize>, n: &Value) -> io::Result<Pipe> {
@@ -542,24 +472,27 @@ pub async fn dial_resolved(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<(
         let p = tcp_if(d, c.port, c.outbound_if.load(Relaxed)).await?;
         return Ok((p, Exit::Direct));
     }
-    let Exit::Node(primary) = exit else {
-        return Err(bad());
+    let primary = match exit {
+        Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) => i,
+        _ => return Err(bad()),
     };
-    if !c.fallback || c.nodes.len() <= 1 {
+    if matches!(exit, Exit::Pinned(_)) || !c.fallback || c.nodes.len() <= 1 {
         let p = dial_node(c, d, primary).await?;
         return Ok((p, Exit::Node(primary)));
     }
     let candidates = c
         .failover
-        .candidates(&d.host, primary, c.nodes.len(), c.peers_of(primary));
+        .candidates(&d.host, primary, c.nodes.len(), c.peers_of(primary), matches!(exit, Exit::Regional(_)));
     let mut last_err = bad();
+    // Reserve time for each candidate within the outer 12-second deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(11900);
     for (attempt, &idx) in candidates.iter().enumerate() {
-        let step_ms = if attempt + 1 < candidates.len() {
-            4000
-        } else {
-            6000
-        };
-        match tokio::time::timeout(Duration::from_millis(step_ms), dial_node(c, d, idx)).await {
+        let started = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
+        let budget = (remaining / (candidates.len() - attempt) as u32).min(Duration::from_secs(6));
+        let result = tokio::time::timeout(budget, dial_node(c, d, idx)).await;
+        c.failover.observe(idx, started.elapsed(), matches!(result, Ok(Ok(_))));
+        match result {
             Ok(Ok(pipe)) => {
                 c.failover.mark_good(&d.host, idx);
                 if attempt > 0 {

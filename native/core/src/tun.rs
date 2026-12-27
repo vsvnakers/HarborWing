@@ -1,5 +1,5 @@
 //! Layer-3 TUN engine: pure-Rust userspace TCP/IP stack (smoltcp), L3 UDP NAT,
-//! DNS hijacking (any:53), ICMP echo responder, TLS/HTTP sniffing, and Windows Wintun adapter.
+//! DNS hijacking (any:53), ICMP echo responder, TLS/HTTP sniffing, and Windows Wintun / macOS utun adapters.
 use crate::{
     bad, dns,
     route::{Config, Exit},
@@ -428,6 +428,16 @@ struct UdpNatEntry {
     last_used: Instant,
 }
 
+fn tun_route(
+    _c: &Config, _dst: SocketAddr, route: (Exit, &'static str),
+) -> (Exit, &'static str) {
+    #[cfg(target_os = "macos")]
+    if _dst.port() == 53 && _c.tun.system_dns.contains(&_dst.ip()) && route.0 != Exit::Reject {
+        return (Exit::Direct, "SYSTEM-DNS");
+    }
+    route
+}
+
 async fn handle_tun_tcp(
     mut stream: TunTcpStream,
     src: SocketAddr,
@@ -456,20 +466,15 @@ async fn handle_tun_tcp(
         }
     }
 
-    let proc_name = if c.has_process_rules() {
-        crate::process::find_process_name(src, Some(dst.port()), false)
-    } else {
-        None
-    };
-    let (exit, rule) = c.route_full(&d, false, proc_name.as_deref());
+    let ((exit, rule), proc_name) = c.route_connection(&d, false, src, Some(dst.port()));
+    let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         let _ = stream.shutdown().await;
         return Ok(());
     }
 
-    let Ok(Ok((pipe, used_exit))) = timeout(Duration::from_secs(12), upstream::dial_resolved(&c, &d, exit)).await else {
-        stats.failed_dials.fetch_add(1, Relaxed);
+    let Ok((pipe, used_exit)) = stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await else {
         let _ = stream.shutdown().await;
         return Ok(());
     };
@@ -519,17 +524,13 @@ async fn handle_tun_udp(
     if c.dns.restore(&mut d).is_err() {
         return Ok(());
     }
-    let proc_name = if c.has_process_rules() {
-        crate::process::find_process_name(src, None, true)
-    } else {
-        None
-    };
-    let (exit, rule) = c.route_full(&d, true, proc_name.as_deref());
+    let ((exit, rule), proc_name) = c.route_connection(&d, true, src, None);
+    let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let socket = timeout(Duration::from_secs(6), tunnel::udp(&c, &d, exit)).await??;
+    let socket = stats.dial(6, tunnel::udp(&c, &d, exit)).await?;
     let id = stats.seq.fetch_add(1, Relaxed);
     let traffic = Arc::new(Traffic::default());
     let chain = match exit {
@@ -671,7 +672,7 @@ pub async fn run_stack(
                 }
             }
             _ = wake_rx.recv() => {}
-            _ = tick.tick() => {}
+            _ = tick.tick(), if !tcp_flows.is_empty() || !device.tx.is_empty() => {}
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {
                 udp_flows.retain(|_, f| !f.tx.is_closed());
             }
@@ -1145,15 +1146,22 @@ pub async fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<Option<TunHa
     {
         win::start(c, stats).await.map(Some)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::start(c, stats).map(Some)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (c, stats);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "TUN mode is currently implemented for Windows Wintun",
+            "TUN is unavailable on this platform",
         ))
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[cfg(windows)]
 mod win {
@@ -1545,7 +1553,7 @@ mod win {
         ));
 
         let watcher = if c.tun.auto_route {
-            let outbound_if = c.outbound_if.clone();
+            let config = c.clone();
             let stop_w = stop.clone();
             Some(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -1556,7 +1564,9 @@ mod win {
                         break;
                     }
                     if let Some(new_if) = find_physical_if_index(luid) {
-                        outbound_if.store(new_if, Relaxed);
+                        if config.outbound_if.swap(new_if, Relaxed) != new_if {
+                            config.network_changed();
+                        }
                     }
                 }
             }))

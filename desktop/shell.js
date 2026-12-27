@@ -1,11 +1,16 @@
 "use strict";
 const $=id=>document.getElementById(id);
 const browserMode=!!window.browserPanel;
-const host=window.browserPanel||window.chrome?.webview;
+const macDesktop=!!window.macPanel;
+const host=window.macPanel||window.browserPanel||window.chrome?.webview;
 const send=(cmd,data={})=>host?.postMessage(JSON.stringify({cmd,...data}));
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const nav={home:'概览',nodes:'代理节点',subs:'订阅管理',connections:'流量与进程',rules:'分流规则',apps:'应用托管',logs:'运行日志',settings:'设置'};
 const modes={follow:['跟随系统','自动读取当前系统代理与例外列表','change'],local:['本地代理','仅为手动指定本机端口的应用转发','nodes'],system:['系统代理','修改当前用户的系统代理，停止时恢复','pc'],tun:['TUN 模式','接管 IPv4 路由和常规 DNS，需要管理员权限','shield']};
+if(macDesktop){
+ modes.tun[1]='通过 macOS 虚拟网卡接管 IPv4 和 IPv6 流量，需要管理员授权。停止后自动移除路由';
+ modes.system[1]='将当前网络的 HTTP 和 HTTPS 代理指向本机，停止时恢复，可能需要管理员授权';
+}
 const actions={DIRECT:'直连',BLOCK:'拦截',PROXY:'代理'};
 const regionNames={HK:'香港',TW:'台湾',JP:'日本',SG:'新加坡',US:'美国',UK:'英国',KR:'韩国',DE:'德国',CA:'加拿大',AU:'澳大利亚',EU:'欧洲'};
 const channelTemplates=[
@@ -51,7 +56,11 @@ const fmt=(n,r=false)=>display(n,r).join(' ');
 const duration=t=>[Math.floor(t/3600),Math.floor(t/60)%60,Math.floor(t%60)].map(v=>String(v).padStart(2,'0')).join(':');
 function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.now()/1000-state.started)):'未连接'}
 function init(){
- $('nav').innerHTML='<small>工作台</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>网络管理</small>'+['connections','rules','apps','logs'].map(pageLink).join('');
+ $('nav').innerHTML='<small>工作台</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>网络管理</small>'+['connections','rules','apps','logs'].filter(k=>!macDesktop||k!=='apps').map(pageLink).join('');
+ if(macDesktop){
+   $('autostart').closest('label').hidden=true;
+   $('webAction').closest('article').hidden=true;
+ }
  $('settingsLink').innerHTML=icon('settings')+'设置';
  $('settingsLink').title='设置';
  $('guide').innerHTML=icon('book')+'原理实验室';$('guide').title='原理实验室';
@@ -142,6 +151,9 @@ function paintTheme(){
    $('webInfo').textContent='管理地址 '+location.origin+'。关闭标签页后服务继续运行。再次双击网页启动器可重新打开。请勿分享会话链接。';
    $('webAction').textContent='退出后台服务';
    $('systemInfo').textContent='浏览器模式 · 仅限本机访问';
+ }else if(macDesktop){
+   $('tools').querySelector('[data-do=hide]').title='收起到菜单栏';
+   $('trayInfo').textContent='macOS · 菜单栏已就绪';
  }else host?.postMessage(night?'night':'day');
 }
 function changeTheme(v){state.theme=v;paintTheme();send('theme',{value:v})}
@@ -244,6 +256,12 @@ function stats(sample){
      ['UDP 丢弃',native.udpDrops],['拨号失败',native.failedDials],
      ['规则拒绝',native.rejected],['Fake-IP 映射',native.activeLeases],
      ['DNS 缓存命中',native.hits],['DNS 上游错误',native.upstreamErrors]];
+   const reasons={timeout:'连接超时',refused:'连接被拒绝',unreachable:'网络不可达',reset:'连接中断',
+     resolution:'地址解析失败',denied:'权限不足',protocol:'协议或参数错误',other:'其他拨号错误'};
+   if(native.recovered)fields.push(['备用节点恢复',native.recovered]);
+   for(const [key,label] of Object.entries(reasons)){
+     if(native.dialErrors?.[key])fields.push([label,native.dialErrors[key]]);
+   }
    panel.replaceChildren(...fields.map(([label,value])=>{
      const tile=document.createElement('div'),n=document.createElement('b');
      n.textContent=Number(value).toLocaleString('zh-CN');
@@ -306,12 +324,12 @@ function render(){
  const caps=s.platform;
  $('platformStatus').hidden=!caps;
  if(caps)$('platformStatus').textContent='Rust · 进程分流'+(caps.process?'可用':'受限')+
-   (caps.windows?' ｜ Wintun '+(caps.driver?'已找到':'未找到')+' ｜ '+(caps.admin?'管理员会话':'普通会话，TUN 需管理员权限'):' ｜ 当前平台未启用 TUN');
+   (caps.windows?' ｜ Wintun '+(caps.driver?'已找到':'未找到')+' ｜ '+(caps.admin?'管理员会话':'普通会话，TUN 需管理员权限'):macDesktop?' ｜ macOS utun · 启用时授权':' ｜ 当前平台未启用 TUN');
  $('engineM').hidden=!!s.rustOnly;
  $('engineR').style.gridColumn=s.rustOnly?'1 / -1':'';
  $('engineM').disabled=s.rustOnly||s.busy||s.testing||!rust;
  $('engineR').disabled=s.busy||s.testing||rust||!s.rustAvailable;
- $('engineNote').textContent=s.rustOnly?'独立版仅使用 HarborWing Core。未支持的节点会被拒绝，不会切换至其他内核。Windows TUN 需要管理员权限和 Wintun。':s.rustAvailable?'切换内核会断开已有连接。Rust 已支持 SS/2022、VMess、VLESS（含 Reality uTLS / Vision）、Trojan、Hysteria2（含 Salamander / 端口跳跃 / Brutal）、进程与 GeoIP/GeoSite 分流。Windows 双栈 TUN 需管理员权限和 Wintun 驱动。':'当前安装缺少 Rust 内核，请先构建原生组件。';
+ $('engineNote').textContent=s.rustOnly?'独立版仅使用 HarborWing Core。未支持的节点会被拒绝，不会切换至其他内核。'+(macDesktop?'':'Windows TUN 需要管理员权限和 Wintun。'):s.rustAvailable?'切换内核会断开已有连接。Rust 已支持 SS/2022、VMess、VLESS（含 Reality uTLS / Vision）、Trojan、Hysteria2（含 Salamander / 端口跳跃 / Brutal）、进程与 GeoIP/GeoSite 分流。Windows 双栈 TUN 需管理员权限和 Wintun 驱动。':'当前安装缺少 Rust 内核，请先构建原生组件。';
  if(s.nodes.length){
    const failed=s.nodes.filter(n=>n.rustIssue).length;
    $('engineNote').textContent+=' Rust 配置预检通过 '+(s.nodes.length-failed)+' / '+s.nodes.length+(failed?'，请在节点页处理不兼容项后再启动。':'，连通性请通过测速确认。');
@@ -325,7 +343,7 @@ function render(){
  $('online').textContent=(s.running?'转发已开启':'转发已关闭')+' · '+(rust?'Rust':'Mihomo');
  $('home').classList.toggle('off',!s.running);
  $('active').textContent=follow?'跟随系统':s.default==='PROXY'?(node?.name||'请选择节点'):actions[s.default];
- $('route').textContent=follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):'启动时自动读取 Windows 代理'):modes[s.mode][0]+'   /   '+(s.health||'按规则分流')+(s.portShifted?' · 自动避让端口 '+s.port:'');
+ $('route').textContent=follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):'启动时自动读取系统代理'):modes[s.mode][0]+'   /   '+(s.health||'按规则分流')+(s.portShifted?' · 自动避让端口 '+s.port:'');
  $('route').title=$('route').textContent;
  $('local').innerHTML=icon('copy',15)+'127.0.0.1:'+(s.port||s.preferredPort);
  $('local').disabled=!s.running;
@@ -340,7 +358,7 @@ function render(){
  $('diagnoseBtn').disabled=s.busy;
  $('switches').innerHTML=[['system','系统代理','pc',s.mode==='system'&&s.running],['tun','TUN 模式','shield',s.mode==='tun'&&s.running],['automatic','智能切换','pulse',s.automatic]].map(([op,title,glyph,on])=>'<button role="switch" aria-checked="'+!!on+'" class="switch" data-do="'+op+'" '+(s.busy?'disabled':'')+'>'+icon(glyph)+title+'<i></i></button>').join('');
  $('recovery').hidden=!s.recovery;
- $('systemInfo').textContent=(s.upstream?'上游 · '+s.upstream+'   /   ':'')+(tray?'托盘已注册':'当前使用任务栏')+'   /   '+(s.health||'代理变化每 4 秒检测一次');
+ $('systemInfo').textContent=(s.upstream?'上游 · '+s.upstream+'   /   ':'')+(macDesktop?'菜单栏已就绪':tray?'托盘已注册':'当前使用任务栏')+'   /   '+(s.health||'代理变化每 4 秒检测一次');
  if(!ruleDirty){$('raw').value=s.lines||'';$('default').value=s.default;drawRules()}
  if(!settingsDirty){$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true}
  $('autostart').checked=!!s.autostart;
@@ -553,7 +571,7 @@ function click(op,i){
    if(!state.automatic&&state.nodes.length<2)return toast('至少需要两个节点才能自动切换',true);
    if(settingsDirty)return toast('请先保存设置页中的修改',true);
    send('settings',{port:state.preferredPort,target:state.target,auto:state.auto,automatic:!state.automatic,autoFast:!!state.autoFast,fallback:state.fallback??true});break;
- case 'copy':navigator.clipboard.writeText('127.0.0.1:'+state.port).then(()=>toast('已复制本地地址'),()=>toast('复制失败，请手动复制',true));break;
+ case 'copy':if(macDesktop){host.postMessage('copy');toast('已复制本地地址');break}navigator.clipboard.writeText('127.0.0.1:'+state.port).then(()=>toast('已复制本地地址'),()=>toast('复制失败，请手动复制',true));break;
  case 'theme':changeTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');break;
  case 'openAppearance':go('settings');$('appearanceCard')?.scrollIntoView({behavior:'smooth',block:'nearest'});break;
  case 'setStyle':updateAppearance({style:i});break;

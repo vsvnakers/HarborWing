@@ -1,5 +1,6 @@
 //! HarborWing Core: high-performance loopback proxy with private stdio control channel.
 mod datagram;
+mod dialer;
 mod dns;
 mod geo;
 mod geo_dat;
@@ -112,6 +113,7 @@ struct Stats {
     peak_active: AtomicU64,
     rejected: AtomicU64,
     failed_dials: AtomicU64,
+    dial_errors: Mutex<HashMap<&'static str, u64>>,
     udp_drops: AtomicU64,
     started: Instant,
     active: Mutex<HashMap<u64, (ConnMeta, Arc<Traffic>)>>,
@@ -126,6 +128,7 @@ impl Default for Stats {
             peak_active: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             failed_dials: AtomicU64::new(0),
+            dial_errors: Mutex::default(),
             udp_drops: AtomicU64::new(0),
             started: Instant::now(),
             active: Mutex::new(HashMap::new()),
@@ -134,6 +137,29 @@ impl Default for Stats {
 }
 
 impl Stats {
+    // Count final failures once across HTTP, SOCKS and TUN. Never retain
+    // destination names, server credentials or OS error messages.
+    async fn dial<T>(&self, seconds: u64, job: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+        let result = timeout(Duration::from_secs(seconds), job)
+            .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        if let Err(error) = &result {
+            use io::ErrorKind::*;
+            let reason = match error.kind() {
+                TimedOut => "timeout",
+                ConnectionRefused => "refused",
+                NetworkUnreachable | HostUnreachable | AddrNotAvailable => "unreachable",
+                ConnectionReset | BrokenPipe | UnexpectedEof | ConnectionAborted => "reset",
+                NotFound => "resolution",
+                PermissionDenied => "denied",
+                InvalidData | InvalidInput => "protocol",
+                _ => "other",
+            };
+            *self.dial_errors.lock().unwrap().entry(reason).or_default() += 1;
+            self.failed_dials.fetch_add(1, Relaxed);
+        }
+        result
+    }
+
     fn insert(&self, id: u64, meta: ConnMeta, traffic: Arc<Traffic>) -> bool {
         let mut active = self.active.lock().unwrap();
         if active.len() >= MAX_ACTIVE_CONNS {
@@ -195,6 +221,7 @@ impl Stats {
             "totalConnections": self.total_conns.load(Relaxed),
             "rejected": self.rejected.load(Relaxed),
             "failedDials": self.failed_dials.load(Relaxed),
+            "dialErrors": self.dial_errors.lock().unwrap().clone(),
             "fallbackAttempts": c.failover.attempts.load(Relaxed),
             "fallbackRecovered": c.failover.recovered.load(Relaxed),
             "udpDrops": self.udp_drops.load(Relaxed),
@@ -287,12 +314,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         return datagram::associate(client, peer, d.port, c, stats).await;
     }
     c.dns.restore(&mut d)?;
-    let proc_name = if c.has_process_rules() {
-        process::find_process_name(peer, Some(c.port), false)
-    } else {
-        None
-    };
-    let (exit, rule) = c.route_full(&d, false, proc_name.as_deref());
+    let ((exit, rule), proc_name) = c.route_connection(&d, false, peer, Some(c.port));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         if matches!(mode, Mode::Socks) {
@@ -304,8 +326,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         }
         return Ok(());
     }
-    let Ok(Ok((pipe, used_exit))) = timeout(Duration::from_secs(12), upstream::dial_resolved(&c, &d, exit)).await else {
-        stats.failed_dials.fetch_add(1, Relaxed);
+    let Ok((pipe, used_exit)) = stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await else {
         if matches!(mode, Mode::Socks) {
             client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         } else {
@@ -399,6 +420,20 @@ fn run() -> io::Result<()> {
     let stats = Arc::new(Stats::default());
     rt.block_on(dns::listen(c.clone()))?;
     let mut tun_handle = rt.block_on(tun::start(c.clone(), stats.clone()))?;
+    if c.port != 0 && !c.tun.enable {
+        let config = c.clone();
+        let mut previous = dialer::sources();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let current = dialer::sources();
+                if current != previous {
+                    config.network_changed();
+                    previous = current;
+                }
+            }
+        });
+    }
     if c.port != 0 {
         let listener = rt.block_on(TcpListener::bind(("127.0.0.1", c.port)))?;
         let (c, stats) = (c.clone(), stats.clone());
@@ -420,12 +455,17 @@ fn run() -> io::Result<()> {
             }
         });
     }
-    reply(0, json!({"ready":true,"port":c.port}));
+    reply(0, json!({"ready":true,"port":c.port,"ruleReload":true}));
     for line in lines {
         let msg: Value = serde_json::from_str(&line?)?;
         let id = msg["id"].as_u64().ok_or_else(bad)?;
         let i = msg["index"].as_u64().unwrap_or(u64::MAX) as usize;
         match msg["op"].as_str() {
+            Some("network_changed") => {
+                c.network_changed();
+                reply(id, json!(true));
+            }
+            Some("reload_rules") => reply(id, json!(c.reload_rules(&msg["rules"]).is_ok())),
             Some("leases") => reply(id, c.dns.leases()),
             Some("connections") => reply(id, stats.snapshot()),
             Some("metrics") => reply(id, stats.metrics(&c)),

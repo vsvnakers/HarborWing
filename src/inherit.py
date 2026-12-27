@@ -1,4 +1,4 @@
-"""Read Windows proxy preferences without changing them."""
+"""Read platform proxy preferences without changing them."""
 import ctypes as ct
 import ipaddress
 import socket
@@ -19,6 +19,7 @@ def _read_env_proxy():
 
 
 def read_system():
+    if b.MAC_APP: return b.mac_platform.read_system()
     if not b.WINDOWS:
         proxy,bypass=_read_env_proxy()
         return proxy,bypass,False,False
@@ -58,7 +59,7 @@ def parse_servers(spec):
             raise ValueError("不支持的系统代理格式")
         h,p=endpoint(f"{u.hostname}:{u.port or {'http':80,'https':443,'socks5':1080}[u.scheme]}")
         result[key]=dict(type="socks5" if u.scheme=="socks5" else "http",server=h,port=p,
-                         tls=u.scheme=="https",name="Windows · "+key)
+                         tls=u.scheme=="https",name=("macOS · " if b.MAC_APP else "Windows · ")+key)
     return result
 
 def _expand_partial_ipv4(value):
@@ -184,9 +185,9 @@ def available_port(port,blocked=(),owned=()):
 
 def follow(port,settings,owned=()):
     raw,bypass,pac,auto=settings
-    if pac: raise RuntimeError("检测到 PAC，保留 Windows 自动选路，不启动固定转发。")
+    if pac: raise RuntimeError("检测到 PAC，保留系统自动选路，不启动固定转发。")
     servers=parse_servers(raw)
-    if not servers and auto: raise RuntimeError("Windows 正在自动检测代理，保留系统选路，不启动固定转发。")
+    if not servers and auto: raise RuntimeError("系统正在自动检测代理，保留系统选路，不启动固定转发。")
     pool=list(servers.values())
     if not 1<=port<=65535: raise ValueError("端口范围 1–65535")
     port=available_port(port,{n["port"] for n in pool},owned)
@@ -198,7 +199,7 @@ def follow(port,settings,owned=()):
         if proto in servers: rules.append(f"DST-PORT,{dest},{name(servers[proto])}")
     rules.append("MATCH,"+name(fallback))
     cfg["rules"]=rules
-    return cfg,("Windows " if b.WINDOWS else "Linux ")+("手动代理" if pool else "直连")
+    return cfg,("Windows " if b.WINDOWS else "macOS " if b.MAC_APP else "Linux ")+("手动代理" if pool else "直连")
 
 def subscription_proxy():
     raw,_,pac,auto=read_system()

@@ -85,7 +85,7 @@ def resolve_exit(ex, actions, nodes=(), delays=None, stats=None, strict=True):
     if is_node_action(act):
         idx = int(act[1:])
         if 0 <= idx < count:
-            return act
+            return "PIN:"+act if actions.get("strict_exits") else act
         if strict:
             raise ValueError(f"规则指向的节点 {act} 不存在，请重新选择")
         return None
@@ -94,7 +94,7 @@ def resolve_exit(ex, actions, nodes=(), delays=None, stats=None, strict=True):
         node_list = () if isinstance(nodes, int) else (nodes or ())
         idx = resolve_region(code, node_list, delays=delays, stats=stats)
         if idx is not None:
-            return f"N{idx}"
+            return f"REGION:N{idx}" if actions.get("strict_exits") else f"N{idx}"
         if strict:
             raise ValueError(f"当前节点列表中没有匹配「{REGION_LABELS[code]}」地区的节点")
         return None

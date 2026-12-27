@@ -16,7 +16,6 @@ use tokio::{
     net::{TcpStream, UdpSocket},
     sync::mpsc,
     task::JoinSet,
-    time::timeout,
 };
 
 const MAX_FLOWS_PER_ASSOC: usize = 256;
@@ -64,7 +63,7 @@ impl Session {
         exit: Exit,
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let socket = timeout(Duration::from_secs(6), crate::tunnel::udp(&c, &d, exit)).await??;
+        let socket = self.stats.dial(6, crate::tunnel::udp(&c, &d, exit)).await?;
         let mut buf = vec![0u8; 65536];
         let mut reply_buf = Vec::with_capacity(self.header.len() + 1500);
         let idle = tokio::time::sleep(Duration::from_secs(FLOW_IDLE_SECS));
@@ -144,12 +143,7 @@ pub async fn associate(
                 if c.dns.restore(&mut d).is_err() {
                     continue;
                 }
-                let proc_name = if c.has_process_rules() {
-                    crate::process::find_process_name(addr, None, true)
-                } else {
-                    None
-                };
-                let (exit, rule) = c.route_full(&d, true, proc_name.as_deref());
+                let ((exit, rule), proc_name) = c.route_connection(&d, true, addr, None);
                 if exit == Exit::Reject {
                     stats.rejected.fetch_add(1, Relaxed);
                     continue;

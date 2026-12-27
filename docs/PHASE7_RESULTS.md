@@ -1,0 +1,86 @@
+# Phase 7 · 共享拨号、分流与故障恢复
+
+本轮在 Apple Silicon macOS 上用本机回环服务验证。对照组为原生 arm64 Mihomo v1.19.35，测试使用独立端口和临时配置。没有接管系统流量。以下吞吐仅反映本机测试，不能推算公网速度或电池续航。
+
+## 内核行为
+
+- TCP、UDP、QUIC 出站共享系统解析结果。按主机名与接口编号合并并发请求，最多 1,024 项。系统解析没有记录 TTL，成功缓存 30 秒，失败缓存 1 秒。显式 DNS 上游沿用独立的 TTL 缓存。
+- TCP 最多尝试四个地址，IPv4 和 IPv6 交替，间隔 150 毫秒。明确失败后立即启动下一次连接，成功后取消其余尝试。UDP 和 QUIC 只取首个可用候选地址。
+- 普通代理的 TCP 建连失败时，按首选节点、同地区和近期拨号表现选择备用节点。对同一目的地主机失败的节点冷却五分钟。指定节点不切换，指定地区只能在区内切换。不会自动改成直连。已建立的流和 UDP 数据报不做重放。
+- 非 TUN 监听模式每 10 秒检查系统选择的本地源地址。地址变化时清理解析缓存、DoH 连接池、节点评分和冷却记录，保留 Fake-IP 租约。源地址未变的网络切换可能无法识别。
+- 规则、通道、规则源和默认出口可在选择组结构不变时热更新。节点、监听器、DNS 等配置变动仍走重启流程。新表编译失败保留原表，保存失败尝试回滚，回滚失败停止内核。现有 TCP 长连接继续传输。
+- TUN 空闲时暂停 5 毫秒 TCP 定时轮询。此次使用模拟设备覆盖 TCP、UDP、DNS、Fake-IP 和 ICMP，未重新切换真实 utun。
+
+## 同地区节点占用
+
+每组先预热一次，交替启动变更前和当前的 Rust 发布构建各五次。只配置节点，不连接远程服务器。统计进程就绪时间和就绪后 50 毫秒的 RSS 中位数。
+
+| 节点数 | 原 RSS MiB | 当前 RSS MiB | 原就绪 ms | 当前就绪 ms |
+|---:|---:|---:|---:|---:|
+| 100 | 3.52 | 3.39 | 7.97 | 7.58 |
+| 1,000 | 12.92 | 4.98 | 13.39 | 7.04 |
+| 2,000 | 38.14 | 6.70 | 24.55 | 6.58 |
+
+同一地区共享一份索引，消除了逐节点复制整份列表造成的平方级增长。2,000 节点时 RSS 降低约 82%。
+
+## 最终构建对照
+
+TCP 每项预热后传输三次，每次 12 MiB，核对回显内容，取中位数，单位为 MiB/s。UDP 为回环每秒数据报数。表内各项均无 TCP 失败和 UDP 丢包。Trojan 仅运行 HarborWing 一侧，未纳入比较。
+
+| 协议 | HarborWing TCP | Mihomo TCP | HarborWing UDP | Mihomo UDP |
+|---|---:|---:|---:|---:|
+| DIRECT | 1,278.2 | 1,069.5 | 14,705 | 11,188 |
+| SS AES-256 | 1,141.1 | 713.5 | 10,964 | 9,001 |
+| SS 2022 AES-128 | 980.2 | 1,389.4 | 11,115 | 10,209 |
+| VMess AES-128 | 1,446.7 | 691.2 | 11,075 | 10,520 |
+| VMess WS | 981.3 | 969.6 | 11,017 | 10,370 |
+| VLESS | 792.9 | 646.9 | 6,715 | 6,005 |
+
+| 测量项 | HarborWing | Mihomo |
+|---|---:|---:|
+| 空闲 RSS 均值 MiB | 3.25 | 32.52 |
+| DIRECT 建连及 64 字节回显 P95 ms | 0.29 | 1.19 |
+| DIRECT 96 路并发 MiB/s | 938.0 | 325.3 |
+| Fake-IP QPS | 23,077 | 22,667 |
+| Fake-IP P99 ms | 1.01 | 0.97 |
+
+首轮 VMess WS 为 843.6 对 1,052.8 MiB/s，Fake-IP 为 20,055 对 21,868 QPS。两项在重复测试中排名反转，不能认定领先。SS 2022 TCP 在两轮均落后，值得单独分析。macOS 使用 ps 读取 RSS，不报告 Windows 专用的私有内存指标。
+
+## 回归与持续负载
+
+Rust 41 项通过、1 项忽略。Python 104 项通过、9 项跳过。Windows x64 GNU 目标通过 cargo check，尚未在 Windows 上运行。桌面 JavaScript 语法检查、交互实验和移动页测试通过。Mac 应用通过启动自测和签名校验，DMG 校验通过。
+
+专项回归使用本地 HTTP 代理模拟前三个节点握手挂起，第四个在总预算内成功，后续同主机请求直接走第四个节点。另覆盖地区及固定出口限制、保存失败回滚、长连接保持，以及切网前 DNS 响应晚到。
+
+首轮 90 秒 VMess 混合负载共 85 轮。HarborWing 第 73 轮第一笔 UDP 等待超过 2 秒，测试程序结束了该轮 UDP 循环，其余 39 笔未发出。共收到 3,360 次 UDP 回显，Mihomo 收到 3,400 次。此超时的根因尚未确认。
+
+最终构建缩短轮间等待后复测 100 秒，共 109 轮。双方各完成 4,360 次 DNS、2,180 次短连接和 1,744 次大流传输。HarborWing 收到 4,280 次 UDP 回显，有 2 轮首包超时，Mihomo 收到 4,320 次，有 1 轮首包超时。每轮末尾采样时 HarborWing 活跃连接数均为 0。这些短测不能证明全天稳定性。
+
+## UDP 首包专项复测
+
+每次重新建立 SOCKS UDP 关联并发送一份随机 1,024 字节载荷，等待回显 2 秒。每组独立启动客户端和测试端，VMess 的服务端均为 Mihomo。测试记录回显服务是否在截止前看到该份载荷。
+
+| 路径 | 成功 / 测试次数 | 超时前服务未收到 | 服务已收到但客户端超时 |
+|---|---:|---:|---:|
+| HarborWing DIRECT | 250 / 250 | 0 | 0 |
+| Mihomo DIRECT | 250 / 250 | 0 | 0 |
+| HarborWing VMess | 248 / 250 | 1 | 1 |
+| Mihomo VMess | 247 / 250 | 3 | 0 |
+
+另用同一 VMess 测试端连续建立 1,200 次 HarborWing 关联，出现 34 次首包超时，采样时内核未报告拨号失败或队列丢包。插入本地 TCP 转发器观察到 5 次超时时均有出站字节，但没有返回字节，回显服务也未收到对应载荷。结果尚不足以区分客户端、共用服务端和系统网络栈的影响。后续应换用独立服务端交叉验证。没有自动重发可能造成重复操作的 UDP 载荷。
+
+## 复现
+
+先设置 HARBORWING_CORE 指向本地可执行的 Mihomo，保存修改前的 HarborWing 二进制路径为 PREVIOUS_CORE。下列命令在仓库根目录执行。
+
+```sh
+export PYTHONPATH=src:tests
+export XDG_CONFIG_HOME="$(mktemp -d)"
+cargo build --locked --release --manifest-path native/core/Cargo.toml --target-dir build/rust
+cargo test --locked --release --manifest-path native/core/Cargo.toml --target-dir build/rust
+.venv/bin/python -m unittest discover -s tests
+.venv/bin/python tests/bench_regions.py "$PREVIOUS_CORE"
+.venv/bin/python tests/bench_cores.py
+.venv/bin/python tests/long_run.py --seconds 100 --pause 0.05
+.venv/bin/python tests/bench_udp_sessions.py --sessions 250
+```

@@ -27,11 +27,27 @@ const FAILOVER_MAX_ENTRIES: usize = 2048;
 #[derive(Default)]
 pub struct FailoverMemory {
     cooling: RwLock<HashMap<(String, usize), Instant>>,
+    // Bounded by the configured node count, independent of destination count.
+    quality: RwLock<HashMap<usize, (u64, Instant)>>,
     pub attempts: AtomicU64,
     pub recovered: AtomicU64,
 }
 
 impl FailoverMemory {
+    pub fn clear(&self) {
+        self.cooling.write().unwrap().clear();
+        self.quality.write().unwrap().clear();
+    }
+
+    pub fn observe(&self, index: usize, elapsed: Duration, success: bool) {
+        let cost = if success { elapsed.as_millis().min(6000) as u64 } else { 6000 };
+        let now = Instant::now();
+        let mut scores = self.quality.write().unwrap();
+        let previous = scores.get(&index).filter(|(_, until)| *until > now);
+        let ewma = previous.map_or(cost, |(old, _)| (3 * old + cost) / 4);
+        scores.insert(index, (ewma, now + Duration::from_secs(300)));
+    }
+
     #[cfg(test)]
     pub fn is_cooling(&self, host: &str, idx: usize) -> bool {
         let now = Instant::now();
@@ -74,7 +90,7 @@ impl FailoverMemory {
         }
     }
 
-    pub fn candidates(&self, host: &str, primary: usize, total: usize, peers: &[usize]) -> Vec<usize> {
+    pub fn candidates(&self, host: &str, primary: usize, total: usize, peers: &[usize], regional: bool) -> Vec<usize> {
         if total == 0 {
             return Vec::new();
         }
@@ -88,7 +104,8 @@ impl FailoverMemory {
                 }
             }
         }
-        if ordered.len() < 8 {
+        let preferred = ordered.len();
+        if !regional && ordered.len() < 8 {
             for idx in 0..total {
                 if !ordered.contains(&idx) {
                     ordered.push(idx);
@@ -102,7 +119,7 @@ impl FailoverMemory {
         let map = self.cooling.read().unwrap();
         let mut fresh = Vec::with_capacity(ordered.len());
         let mut stale = Vec::new();
-        for idx in ordered {
+        for &idx in &ordered {
             let cooling = map
                 .get(&(host.to_owned(), idx))
                 .is_some_and(|&exp| exp > now);
@@ -113,6 +130,13 @@ impl FailoverMemory {
             }
         }
         drop(map);
+        // Respect the primary and regional preference before ranking alternatives.
+        let quality = self.quality.read().unwrap();
+        fresh.sort_by_key(|&index| {
+            let score = quality.get(&index).filter(|(_, until)| *until > now)
+                .map_or(1000, |(cost, _)| *cost);
+            (index != primary, !ordered[..preferred].contains(&index), score)
+        });
         fresh.extend(stale);
         fresh.truncate(4);
         fresh
@@ -126,6 +150,8 @@ pub struct TunConfig {
     pub mtu: usize,
     pub auto_route: bool,
     pub dns_hijack: bool,
+    #[cfg(target_os = "macos")]
+    pub system_dns: Vec<std::net::IpAddr>,
 }
 
 impl Default for TunConfig {
@@ -136,6 +162,8 @@ impl Default for TunConfig {
             mtu: 1500,
             auto_route: true,
             dns_hijack: true,
+            #[cfg(target_os = "macos")]
+            system_dns: Vec::new(),
         }
     }
 }
@@ -145,6 +173,8 @@ pub enum Exit {
     Direct,
     Reject,
     Node(usize),
+    Pinned(usize),
+    Regional(usize),
     Group,
 }
 
@@ -174,15 +204,10 @@ pub struct Config {
     pub grpc: crate::grpc::GrpcPool,
     pub fallback: bool,
     pub failover: FailoverMemory,
-    node_peers: Vec<Vec<usize>>,
+    node_peers: Vec<Arc<[usize]>>,
     pub nodes: Vec<Value>,
-    exact: HashMap<String, (usize, Exit, &'static str)>,
-    suffix: HashMap<String, (usize, Exit, &'static str)>,
-    ports: HashMap<u16, (usize, Exit, &'static str)>,
-    v4_nets: Vec<(Ipv4Net, usize, Exit, &'static str)>,
-    v6_nets: Vec<(Ipv6Net, usize, Exit, &'static str)>,
-    special: Vec<SpecialRule>,
-    has_proc_rules: bool,
+    rules: RwLock<Rules>,
+    has_group: bool,
     active: AtomicUsize,
 }
 
@@ -212,6 +237,12 @@ impl Config {
                     tun.mtu = (m as usize).clamp(1280, 9000);
                 }
                 tun.auto_route = tv["auto-route"].as_bool().unwrap_or(true);
+                #[cfg(target_os = "macos")]
+                if let Some(servers) = tv["system-dns"].as_array() {
+                    for server in servers {
+                        tun.system_dns.push(server.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?);
+                    }
+                }
                 tun.dns_hijack = match tv.get("dns-hijack") {
                     Some(Value::Array(arr)) => !arr.is_empty(),
                     Some(Value::Bool(b)) => *b,
@@ -293,6 +324,121 @@ impl Config {
             None => 0,
         });
 
+        let rules = Rules::compile(&data["rules"], nodes.len(), group.is_some())?;
+        let fallback = data["fallback"].as_bool().unwrap_or(false);
+        // One shared list per region, including the primary (deduplicated when dialing).
+        let mut node_peers = vec![Arc::<[usize]>::default(); nodes.len()];
+        if let Some(tags) = data["node-regions"].as_array() {
+            let mut regions: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, tag) in tags.iter().take(nodes.len()).enumerate() {
+                if let Some(code) = tag.as_str().filter(|code| !code.is_empty()) {
+                    regions.entry(code).or_default().push(i);
+                }
+            }
+            for indices in regions.into_values() {
+                let peers: Arc<[usize]> = indices.into();
+                for &i in peers.iter() {
+                    node_peers[i] = peers.clone();
+                }
+            }
+        }
+        let dns = crate::dns::Resolver::new(&data["dns"])?;
+        let outbound_if = dns.outbound_if.clone();
+        Ok(Self {
+            port,
+            nodes,
+            dns,
+            tun,
+            outbound_if,
+            hy2: crate::hysteria2::Hy2Pool::default(),
+            grpc: crate::grpc::GrpcPool::default(),
+            fallback,
+            failover: FailoverMemory::default(),
+            node_peers,
+            rules: RwLock::new(rules),
+            has_group: group.is_some(),
+            active,
+        })
+    }
+
+    pub fn network_changed(&self) {
+        crate::dialer::invalidate();
+        self.dns.clear_cache();
+        self.failover.clear();
+    }
+
+    pub fn peers_of(&self, i: usize) -> &[usize] {
+        self.node_peers.get(i).map(|v| v.as_ref()).unwrap_or(&[])
+    }
+
+    pub fn has_process_rules(&self) -> bool {
+        self.rules.read().unwrap().has_proc_rules
+    }
+
+    pub fn reload_rules(&self, value: &Value) -> io::Result<()> {
+        let next = Rules::compile(value, self.nodes.len(), self.has_group)?;
+        if next.has_proc_rules {
+            crate::process::check_access()?;
+        }
+        let old = std::mem::replace(&mut *self.rules.write().unwrap(), next);
+        drop(old);
+        Ok(())
+    }
+
+    pub fn select(&self, i: usize) -> bool {
+        if i >= self.nodes.len() {
+            return false;
+        }
+        self.active.store(i, Ordering::Relaxed);
+        true
+    }
+
+    pub fn route(&self, d: &Endpoint) -> (Exit, &'static str) {
+        self.route_full(d, false, None)
+    }
+
+    #[cfg(test)]
+    pub fn route_proto(&self, d: &Endpoint, is_udp: bool) -> (Exit, &'static str) {
+        self.route_full(d, is_udp, None)
+    }
+
+    pub fn route_connection(
+        &self, d: &Endpoint, udp: bool, src: std::net::SocketAddr, dst_port: Option<u16>,
+    ) -> ((Exit, &'static str), Option<String>) {
+        // Use one snapshot for both the process check and the no-process fast path.
+        // Never hold the rules lock during an OS process-table query.
+        {
+            let rules = self.rules.read().unwrap();
+            if !rules.has_proc_rules {
+                return (rules.lookup(d, udp, None, &self.active), None);
+            }
+        }
+        let name = crate::process::find_process_name(src, dst_port, udp);
+        (self.route_full(d, udp, name.as_deref()), name)
+    }
+
+    pub fn route_full(
+        &self,
+        d: &Endpoint,
+        is_udp: bool,
+        process: Option<&str>,
+    ) -> (Exit, &'static str) {
+        self.rules.read().unwrap().lookup(d, is_udp, process, &self.active)
+    }
+}
+
+struct Rules {
+    exact: HashMap<String, (usize, Exit, &'static str)>,
+    suffix: HashMap<String, (usize, Exit, &'static str)>,
+    ports: HashMap<u16, (usize, Exit, &'static str)>,
+    v4_nets: Vec<(Ipv4Net, usize, Exit, &'static str)>,
+    v6_nets: Vec<(Ipv6Net, usize, Exit, &'static str)>,
+    special: Vec<SpecialRule>,
+    has_proc_rules: bool,
+}
+
+impl Rules {
+    fn compile(rules: &Value, count: usize, has_group: bool) -> io::Result<Self> {
         let mut exact = HashMap::new();
         let mut suffix = HashMap::new();
         let mut ports = HashMap::new();
@@ -301,7 +447,7 @@ impl Config {
         let mut special = Vec::new();
         let mut has_proc_rules = false;
 
-        let raw_rules = data["rules"].as_array().ok_or_else(bad)?;
+        let raw_rules = rules.as_array().ok_or_else(bad)?;
         let mut last_is_match = false;
         for (prio, rule) in raw_rules.iter().enumerate() {
             let mut fields: Vec<_> = rule.as_str().ok_or_else(bad)?.split(',').collect();
@@ -311,8 +457,10 @@ impl Config {
             let exit = match fields.pop().ok_or_else(bad)? {
                 "DIRECT" => Exit::Direct,
                 "REJECT" => Exit::Reject,
-                "HarborWing" if group.is_some() => Exit::Group,
-                name => Exit::Node(index(name, nodes.len())?),
+                "HarborWing" if has_group => Exit::Group,
+                name if name.starts_with("PIN:") => Exit::Pinned(index(&name[4..], count)?),
+                name if name.starts_with("REGION:") => Exit::Regional(index(&name[7..], count)?),
+                name => Exit::Node(index(name, count)?),
             };
             last_is_match = false;
             match fields.as_slice() {
@@ -409,39 +557,7 @@ impl Config {
         if !last_is_match {
             return Err(bad());
         }
-        let fallback = data["fallback"].as_bool().unwrap_or(false);
-        let mut node_peers = vec![Vec::new(); nodes.len()];
-        if let Some(arr) = data["node-regions"].as_array() {
-            let tags: Vec<Option<&str>> = (0..nodes.len())
-                .map(|i| {
-                    arr.get(i)
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                })
-                .collect();
-            for i in 0..nodes.len() {
-                if let Some(tag) = tags[i] {
-                    for (j, other) in tags.iter().enumerate() {
-                        if i != j && *other == Some(tag) {
-                            node_peers[i].push(j);
-                        }
-                    }
-                }
-            }
-        }
-        let dns = crate::dns::Resolver::new(&data["dns"])?;
-        let outbound_if = dns.outbound_if.clone();
         Ok(Self {
-            port,
-            nodes,
-            dns,
-            tun,
-            outbound_if,
-            hy2: crate::hysteria2::Hy2Pool::default(),
-            grpc: crate::grpc::GrpcPool::default(),
-            fallback,
-            failover: FailoverMemory::default(),
-            node_peers,
             exact,
             suffix,
             ports,
@@ -449,40 +565,15 @@ impl Config {
             v6_nets,
             special,
             has_proc_rules,
-            active,
         })
     }
 
-    pub fn peers_of(&self, i: usize) -> &[usize] {
-        self.node_peers.get(i).map(|v| v.as_slice()).unwrap_or(&[])
-    }
-
-    pub fn has_process_rules(&self) -> bool {
-        self.has_proc_rules
-    }
-
-    pub fn select(&self, i: usize) -> bool {
-        if i >= self.nodes.len() {
-            return false;
-        }
-        self.active.store(i, Ordering::Relaxed);
-        true
-    }
-
-    pub fn route(&self, d: &Endpoint) -> (Exit, &'static str) {
-        self.route_full(d, false, None)
-    }
-
-    #[cfg(test)]
-    pub fn route_proto(&self, d: &Endpoint, is_udp: bool) -> (Exit, &'static str) {
-        self.route_full(d, is_udp, None)
-    }
-
-    pub fn route_full(
+    fn lookup(
         &self,
         d: &Endpoint,
         is_udp: bool,
         process: Option<&str>,
+        active: &AtomicUsize,
     ) -> (Exit, &'static str) {
         let mut best: (usize, Exit, &'static str) = (usize::MAX, Exit::Reject, "REJECT");
 
@@ -576,10 +667,10 @@ impl Config {
             }
         }
 
-        let exit = if best.1 == Exit::Group {
-            Exit::Node(self.active.load(Ordering::Relaxed))
-        } else {
-            best.1
+        let exit = match best.1 {
+            Exit::Group => Exit::Node(active.load(Ordering::Relaxed)),
+            Exit::Pinned(i) | Exit::Regional(i) if is_udp => Exit::Node(i),
+            exit => exit,
         };
         (exit, best.2)
     }
@@ -749,20 +840,27 @@ mod tests {
         assert!(c.fallback);
         // Same-region peer N2 comes right after primary N0
         assert_eq!(
-            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0)),
+            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0), false),
             vec![0, 2, 1, 3]
         );
         // Mark N0 bad for site-a.test: site-a skips N0 immediately, site-b still tries N0 first
         c.failover.mark_bad("site-a.test", 0);
         assert!(c.failover.is_cooling("site-a.test", 0));
         assert_eq!(
-            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0)),
+            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0), false),
             vec![2, 1, 3, 0]
         );
         assert_eq!(
-            c.failover.candidates("site-b.test", 0, 4, c.peers_of(0)),
+            c.failover.candidates("site-b.test", 0, 4, c.peers_of(0), false),
             vec![0, 2, 1, 3]
         );
+        assert_eq!(c.failover.candidates("site-a.test", 0, 4, c.peers_of(0), true), vec![2, 0]);
+        assert_eq!(c.failover.candidates("x", 1, 4, c.peers_of(1), true), vec![1]);
+        assert!(Arc::ptr_eq(&c.node_peers[0], &c.node_peers[2]));
+        c.failover.observe(3, Duration::from_millis(12), true);
+        assert_eq!(c.failover.candidates("x", 0, 4, c.peers_of(0), false), vec![0, 2, 3, 1]);
+        c.failover.observe(3, Duration::from_millis(10), false);
+        assert_eq!(c.failover.candidates("x", 0, 4, c.peers_of(0), false), vec![0, 2, 1, 3]);
         // Recovery clears cooldown
         c.failover.mark_good("site-a.test", 0);
         assert!(!c.failover.is_cooling("site-a.test", 0));

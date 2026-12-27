@@ -1,5 +1,6 @@
 """Dual-core dispatch. The Rust child accepts commands only over inherited pipes."""
 import asyncio
+from contextlib import nullcontext
 import base64
 import os
 import itertools
@@ -11,7 +12,7 @@ from pathlib import Path
 import bridge
 import geodata
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = bridge.ROOT
 DEFAULT_ENGINE = "rust" if bridge.RUST_ONLY else "mihomo"
 LABELS = {"rust": "HarborWing Core"} if bridge.RUST_ONLY else {"mihomo": "Mihomo", "rust": "HarborWing Core"}
 
@@ -207,9 +208,13 @@ def validate(engine, cfg):
     if not rust_binary():
         raise RuntimeError("未找到 HarborWing Core，请先编译")
     if "tun" in cfg:
-        if not bridge.WINDOWS:
-            raise ValueError("Linux 版 Rust TUN 暂未开放，请使用普通模式")
-        if not wintun_binary():
+        if bridge.MAC_APP:
+            import mac_tun
+            mac_tun.helper_path()
+            mac_tun.network()
+        elif not bridge.WINDOWS:
+            raise ValueError("当前平台暂未开放 Rust TUN")
+        elif not wintun_binary():
             raise ValueError("启用 Rust TUN 需要 wintun.dll（可用 HARBORWING_WINTUN 指定可信 DLL 的绝对路径）")
     validate_nodes(cfg["proxies"])
 
@@ -308,6 +313,8 @@ class RustCore:
     def __init__(self):
         self.proc = self.reader = self.job = None
         self.tun = False
+        self.mac_network = None
+        self.current_rules = None
         self.pending = {}
         self.ids = itertools.count(1)
 
@@ -319,20 +326,31 @@ class RustCore:
             env = os.environ.copy()
             for gk, gv in geodata.geo_env().items():
                 env.setdefault(gk, gv)
-            if self.tun:
+            options = {}
+            session = nullcontext(None)
+            if self.tun and bridge.WINDOWS:
                 env["HARBORWING_WINTUN"] = str(wintun_binary().resolve(strict=True))
-            self.proc = await asyncio.create_subprocess_exec(
-                str(rust_binary()), env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, limit=8 * 1024**2,
-                creationflags=subprocess.CREATE_NO_WINDOW if bridge.WINDOWS else 0)
-            if bridge.WINDOWS:
-                self.job = bridge.attach_job(self.proc.pid)
-            self.reader = asyncio.create_task(self._read())
-            result = await self._ask(0, cfg, 6)
-            if result.get("error") == "process_table_unavailable":
-                raise RuntimeError("当前环境无法读取进程表，已阻止启动以免进程分流规则失效。请检查系统权限或移除进程规则")
-            if not result.get("ready") or result["port"] != cfg.get("mixed-port",0):
-                raise RuntimeError("Rust 内核启动失败，请检查代理和 DNS 端口、节点及规则")
+            if self.tun and bridge.MAC_APP:
+                import mac_tun
+                session = mac_tun.authorize(cfg, env)
+            async with session as device:
+                if device:
+                    fd, self.mac_network = device
+                    options["pass_fds"] = (fd,)
+                self.proc = await asyncio.create_subprocess_exec(
+                    str(rust_binary()), env=env, **options, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, limit=8 * 1024**2,
+                    creationflags=subprocess.CREATE_NO_WINDOW if bridge.WINDOWS else 0)
+                if bridge.WINDOWS:
+                    self.job = bridge.attach_job(self.proc.pid)
+                self.reader = asyncio.create_task(self._read())
+                result = await self._ask(0, cfg, 6)
+                if result.get("ruleReload"):
+                    self.current_rules = cfg["rules"]
+                if result.get("error") == "process_table_unavailable":
+                    raise RuntimeError("当前环境无法读取进程表，已阻止启动以免进程分流规则失效。请检查系统权限或移除进程规则")
+                if not result.get("ready") or result["port"] != cfg.get("mixed-port",0):
+                    raise RuntimeError("Rust 内核启动失败，请检查代理和 DNS 端口、节点及规则")
         except BaseException:
             await self.stop()
             raise
@@ -384,6 +402,11 @@ class RustCore:
             return await self.request("delay",index=index,url=target)
         except OSError:
             return None
+
+    async def reload_rules(self, rules):
+        if not await self.request("reload_rules", rules=rules):
+            raise ValueError("内核拒绝了新规则，请检查规则格式、节点和进程权限")
+        self.current_rules = rules
 
     async def metrics(self):
         return await self.request("metrics")

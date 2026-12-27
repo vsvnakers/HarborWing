@@ -22,7 +22,7 @@ simple-dns = "0.11"
 shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead-cipher", "aead-cipher-2022"] }
 sha1 = "0.10"
 sha2 = "0.10"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 bytes = "1"
 h2 = "0.4"
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
