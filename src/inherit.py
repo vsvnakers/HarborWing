@@ -163,16 +163,48 @@ def bypass_to_user_lines(spec):
             lines.append(line)
     return lines
 
+def _win_port_in_table(port):
+    """Read-only Windows IP Helper check for 0.0.0.0/127.0.0.1 listeners without binding 0.0.0.0
+    (binding 0.0.0.0 triggers Windows Defender Firewall prompts for pythonw.exe)."""
+    if not b.WINDOWS:
+        return False
+    import ctypes as ct, struct
+    iphlp = ct.windll.iphlpapi
+    # Check IPv4 TCP listening sockets (MIB_TCPTABLE: DWORD dwNumEntries + 20-byte MIB_TCPROW[])
+    for fn, row_size, is_tcp in ((iphlp.GetTcpTable, 20, True), (iphlp.GetUdpTable, 8, False)):
+        size = ct.c_ulong(0)
+        if fn(None, ct.byref(size), False) not in (0, 122) or size.value < 4:
+            continue
+        buf = ct.create_string_buffer(size.value + 64)
+        size.value = len(buf)
+        if fn(buf, ct.byref(size), False) != 0:
+            continue
+        raw = buf.raw
+        count = struct.unpack_from("<I", raw, 0)[0]
+        off = 4
+        for _ in range(min(count, (len(raw) - 4) // row_size)):
+            if is_tcp:
+                state, addr, p_net = struct.unpack_from("<III", raw, off)
+                if state == 2 and addr in (0, 0x0100007F) and socket.ntohs(p_net & 0xFFFF) == port:
+                    return True
+            else:
+                addr, p_net = struct.unpack_from("<II", raw, off)
+                if addr in (0, 0x0100007F) and socket.ntohs(p_net & 0xFFFF) == port:
+                    return True
+            off += row_size
+    return False
+
+
 def _port_in_use(port):
-    addrs = ("0.0.0.0", "127.0.0.1") if hasattr(socket, "SO_EXCLUSIVEADDRUSE") else ("127.0.0.1",)
+    if _win_port_in_table(port):
+        return True
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-        for host in addrs:
-            with socket.socket(socket.AF_INET, kind) as sock:
-                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    try: sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    except OSError: pass
-                try: sock.bind((host, port))
-                except OSError: return True
+        with socket.socket(socket.AF_INET, kind) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try: sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError: pass
+            try: sock.bind(("127.0.0.1", port))
+            except OSError: return True
     return False
 
 

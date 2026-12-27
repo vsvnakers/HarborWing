@@ -21,7 +21,7 @@
 
 ## 下载与版本
 
-> [稳定版下载（Latest）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[体验版与全部发布记录（v0.6.0-beta.2）](https://github.com/vsvnakers/HarborWing/releases)
+> [稳定版下载（Latest）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[体验版与全部发布记录（v0.6.0-beta.3）](https://github.com/vsvnakers/HarborWing/releases)
 >
 > 项目是本地代理客户端，远程节点与订阅由你自行提供。所有 Windows x64 安装包均内置 Python 与代理内核，下载单个 EXE 即可直接运行，无需另装运行环境。
 

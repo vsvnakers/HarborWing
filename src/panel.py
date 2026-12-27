@@ -17,7 +17,7 @@ FILES["/"] = ROOT/"desktop/home.html"
 FILES["/harbor.png"] = ROOT/"docs/harbor.png"
 TYPES = {".html":"text/html; charset=utf-8", ".css":"text/css",
          ".js":"text/javascript; charset=utf-8", ".png":"image/png"}
-COMMANDS = set("importSystem geoUpdate ruleSource appHost diagnose rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme guide preview speed stop restore start import refresh source select rename remove rules settings".split())
+COMMANDS = set("scanClients importClient importSystem geoUpdate ruleSource appHost diagnose rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme guide preview speed stop restore start import refresh source select rename remove rules settings".split())
 
 
 class Panel:

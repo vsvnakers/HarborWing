@@ -298,9 +298,22 @@ function updateStatusVisuals(running,mode){
  }else{
    let link=document.querySelector('link[rel="icon"]');
    if(!link){link=document.createElement('link');link.rel='icon';document.head.appendChild(link);}
-   const c1=isTun?'%232563eb':(running?'%230f766e':'%23475569');
-   const c2=isTun?'%2338bdf8':(running?'%2334d399':'%2394a3b8');
-   link.href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="'+c1+'" stroke="'+c2+'" stroke-width="3"/><path d="M16 7v9M11 11a7 7 0 1 0 10 0" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"/></svg>';
+   const ring=isTun?'#38bdf8':(running?'#34d399':'#94a3b8');
+   const dot=isTun?'#38bdf8':(running?'#10b981':'#64748b');
+   const drawFav=img=>{
+     const c=document.createElement('canvas');c.width=64;c.height=64;
+     const g=c.getContext('2d');
+     g.strokeStyle=ring;g.lineWidth=4.6;g.beginPath();g.arc(32,32,28.5,0,Math.PI*2);g.stroke();
+     g.save();g.beginPath();g.arc(32,32,25,0,Math.PI*2);g.clip();
+     g.drawImage(img,7,7,50,50);
+     if(!running){g.fillStyle='rgba(15,23,42,0.45)';g.fillRect(0,0,64,64);}
+     g.restore();
+     g.fillStyle='#0a1628';g.beginPath();g.arc(51.5,51.5,10,0,Math.PI*2);g.fill();
+     g.fillStyle=dot;g.beginPath();g.arc(51.5,51.5,7.5,0,Math.PI*2);g.fill();
+     link.href=c.toDataURL('image/png');
+   };
+   if(!window._birdImg){const im=new Image();im.onload=()=>{window._birdImg=im;drawFav(im);};im.src='/harbor.png';}
+   else drawFav(window._birdImg);
  }
 }
 function render(){
@@ -622,6 +635,9 @@ function click(op,i){
    else send('web');
    break;
  case 'geoDat':send('geoUpdate',{format:'dat'});break;
+ case 'scanClients':$('clientScanList').innerHTML='<p class="small">正在扫描本机代理客户端配置…</p>';send('scanClients');break;
+ case 'importClientNodes':send('importClient',{id:i,saveUrl:false});break;
+ case 'importClientSub':send('importClient',{id:i,saveUrl:true});break;
  case 'guide':case 'restore':case 'speed':case 'importSystem':case 'geoUpdate':send(op);break;
  case 'addRuleSource':{
    modal('添加远程规则集（自动更新）',
@@ -849,8 +865,21 @@ host?.addEventListener('message',({data:m})=>{
  case 'preview':$('matched').textContent=m.text;break;
  case 'diagnose':showDiagnose(m);break;
  case 'appScan':scannedApps=m.items||[];$('appScanBox').hidden=false;drawAppScan();break;
+ case 'clientScan':drawClientScan(m.items||[]);break;
  }
 });
+function drawClientScan(items){
+ const box=$('clientScanList');if(!box)return;
+ if(!items.length){
+   box.innerHTML='<p class="small">未在本机常见代理软件（FlClash / Clash Verge / Mihomo Party / Clash for Windows）目录中发现可导入的节点配置。</p>';
+   return;
+ }
+ box.innerHTML=items.map(it=>{
+   const subBtn=it.hasUrl?'<button class="primary" data-do="importClientSub" data-arg="'+esc(it.id)+'">导入并自动更新</button>':'';
+   const meta=it.count+' 个节点'+(it.domain?' · 订阅源 '+it.domain:' · 本地配置');
+   return '<div class="item wrap"><span class="tag green">'+esc(it.app)+'</span><span><strong>'+esc(it.name)+'</strong><br><small>'+esc(meta)+'</small></span><button class="right" data-do="importClientNodes" data-arg="'+esc(it.id)+'">仅导入节点</button>'+subBtn+'</div>';
+ }).join('');
+}
 function showDiagnose(r){
  const rows=(r.items||[]).map(it=>{
    const fixBtn=it.fix?'<button class="primary" data-do="diagFix" data-arg="'+esc(it.fix.op)+'">'+esc(it.fix.label)+'</button>':'';

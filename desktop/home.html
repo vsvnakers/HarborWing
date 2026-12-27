@@ -48,6 +48,10 @@
 <p id="nodeCount"></p><div id="nodeGrid" class="grid"></div>
 </section>
 <section hidden id="subs">
+<article><div class="row wrap"><h3>从本机其他代理软件一键迁移</h3><button data-do="scanClients" class="right primary">扫描本机代理配置</button></div>
+<p>一键读取本机已有的 FlClash、Clash Verge、Mihomo Party、Clash for Windows 节点与订阅（仅在你点击扫描时读取本地配置，不上传任何信息）。</p>
+<div id="clientScanList"><p class="small">点击右上角「扫描本机代理配置」即可发现已有订阅，无需手动复制链接。</p></div>
+</article>
 <article><h3>导入订阅</h3><p>支持 HTTPS 订阅地址、节点链接、YAML、JSON 和 Base64。仅导入节点，不执行外部规则。</p>
 <div class="row wrap"><input type="password" id="url" autocomplete="off" placeholder="https://  订阅地址"><button data-do="fetch" class="primary">下载并合并</button></div>
 <label class="check"><input id="remember" type="checkbox">加密保存此链接，每 6 小时自动更新</label>

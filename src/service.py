@@ -19,6 +19,7 @@ import filters
 import geodata
 import health
 import inherit
+import migrate
 import nodes
 import processes
 
@@ -61,6 +62,7 @@ class Service:
             self.data["nodes"]=nodes.parse(self.data["server"])[0]
         self.data["port"]=int(self.data["port"])
         self._checked_nodes=None
+        self._client_candidates={}
         self.platform=cores.platform_status()
         self.management_port=None
         self.leases=[]
@@ -405,7 +407,9 @@ class Service:
         if msg["cmd"]=="refresh":
             src=d["sources"][msg["i"]]
             url=src["url"]
-        if url:
+        if msg.get("offlineText") is not None:
+            raw=msg["offlineText"]
+        elif url:
             if self.system: raise ValueError("请先退出系统代理模式再更新订阅，避免本机转发回环")
             try: raw=await aio.to_thread(nodes.fetch,url,inherit.subscription_proxy())
             except Exception: raise ValueError("订阅获取失败，请检查网络和 HTTPS 地址") from None
@@ -865,6 +869,23 @@ class Service:
                 d["lines"]="\n".join(merged_bypass+[ln for ln in existing if ln.strip()])
             await self.commit(d,reload=bool(self.core and self.mode!="follow"))
             self.log(f"已导入原机系统代理（新增 {added} 个节点，合并 {len(merged_bypass)} 条例外直连规则）")
+            return
+        elif op=="scanClients":
+            items,secret_map=await aio.to_thread(migrate.scan_clients)
+            self._client_candidates=secret_map
+            self.send(dict(event="clientScan",items=items))
+            if items:
+                self.log(f"发现本机 {len(items)} 份已有代理配置，可一键导入节点")
+            else:
+                self.log("未在本机常见代理软件目录中发现可导入的订阅配置")
+            return
+        elif op=="importClient":
+            cid=str(msg.get("id",""))
+            cand=self._client_candidates.get(cid)
+            if not cand: raise ValueError("迁移项已失效，请重新点击扫描")
+            raw,url=await aio.to_thread(migrate.read_candidate,cand)
+            save_url=bool(msg.get("saveUrl") and url)
+            await self.merge(d,dict(cmd="import",offlineText=raw,url=url if save_url else "",remember=save_url))
             return
         elif op=="geoUpdate":
             proxy={"https":f"http://127.0.0.1:{self.port}"} if (self.core and self.port) else (

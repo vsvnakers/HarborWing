@@ -531,3 +531,54 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(inherit._port_in_use(port))
         finally:
             s.close()
+
+    async def test_migrate_scan_and_import_other_clients(self):
+        import json, migrate
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Synthetic Clash Verge Rev directory
+            verge = root / "verge"
+            (verge / "profiles").mkdir(parents=True)
+            (verge / "profiles.yaml").write_text(
+                "items:\n  - uid: p1\n    name: MyVergeSub\n    file: p1.yaml\n    url: https://sub.example.org/api/v1?token=secret-token-xyz\n",
+                encoding="utf8",
+            )
+            (verge / "profiles" / "p1.yaml").write_text(
+                "proxies:\n  - {name: JP-Verge, type: http, server: jp.example.net, port: 8080}\n",
+                encoding="utf8",
+            )
+            # Synthetic FlClash directory
+            fl = root / "flclash"
+            (fl / "profiles").mkdir(parents=True)
+            (fl / "shared_preferences.json").write_text(
+                json.dumps({"flutter.config": json.dumps({"profiles": [{"id": "1001", "label": "MyFlSub", "url": "https://fl.example.org/sub?k=hidden"}]})}),
+                encoding="utf8",
+            )
+            (fl / "profiles" / "1001.yaml").write_text(
+                "proxies:\n  - {name: SG-Fl, type: socks5, server: sg.example.net, port: 1080}\n",
+                encoding="utf8",
+            )
+            items, secret_map = migrate.scan_clients([("Clash Verge Rev", verge, "verge"), ("FlClash", fl, "flclash")])
+            self.assertEqual(len(items), 2)
+            # Zero secret URLs or local paths may appear in public scan output
+            dumped = json.dumps(items, ensure_ascii=False)
+            self.assertNotIn("secret-token-xyz", dumped)
+            self.assertNotIn("hidden", dumped)
+            self.assertNotIn(str(root), dumped)
+            self.assertEqual({x["app"] for x in items}, {"Clash Verge Rev", "FlClash"})
+            self.assertEqual({x["domain"] for x in items}, {"sub.example.org", "fl.example.org"})
+
+            # End-to-end Service scanClients + importClient (offline + saveUrl)
+            events = []
+            with patch.object(b, "load", return_value={}), patch.object(b, "save"), \
+                 patch.object(b, "autostart_get", return_value=False), \
+                 patch.object(migrate, "scan_clients", return_value=(items, secret_map)):
+                svc = service.Service(events.append)
+                await svc.action({"cmd": "scanClients"})
+                scan_evt = [e for e in events if e.get("event") == "clientScan"][-1]
+                self.assertEqual(len(scan_evt["items"]), 2)
+                cid = items[0]["id"]
+                await svc.action({"cmd": "importClient", "id": cid, "saveUrl": True})
+                self.assertEqual(len(svc.data["nodes"]), 1)
+                self.assertEqual(len(svc.data["sources"]), 1)
+                self.assertTrue(svc.data["sources"][0]["url"].startswith("https://"))
