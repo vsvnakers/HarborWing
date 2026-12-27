@@ -1,6 +1,7 @@
 """Complete GeoIP/GeoSite text database updater and remote rule-set provider cache.
 All downloaded data stays inside the current user's isolated HarborWing home directory."""
 import hashlib
+import secrets
 import os
 from functools import lru_cache
 from ipaddress import ip_address, ip_network
@@ -312,7 +313,8 @@ def _ruleset_path(rid):
 
 
 def make_ruleset_id(name, url):
-    return "rs-" + hashlib.sha256(f"{name}|{url}|{time.time_ns()}".encode("utf8")).hexdigest()[:10]
+    # A create and refresh can share a Windows clock tick. Keep generations independent.
+    return "rs-" + secrets.token_hex(12)
 
 
 def save_ruleset_cache(rid, rule_lines):

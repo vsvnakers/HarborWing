@@ -126,6 +126,7 @@ class Phase6UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(filters.preview("BLOCK geosite:gfw", "www.baidu.com", "DIRECT")[1], "DIRECT")
 
     @patch.object(inherit, "read_system", lambda: ("", "", False, False))
+    @patch.object(time, "time_ns", lambda: 123456789)
     async def test_rule_source_24h_auto_refresh_schedule_and_execution(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -158,6 +159,7 @@ class Phase6UnitTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(geodata, "_fetch_text", return_value="payload:\n  - '+.fresh-rules.test'\n"):
                         await svc.execute(due[0])
                     cached = svc.data["ruleSources"][0]["cacheId"]
+                    self.assertNotEqual(cached, rid)
                     self.assertIn("fresh-rules.test", geodata.load_ruleset_cache(cached))
                     self.assertFalse(geodata.load_ruleset_cache(rid))
                     with patch.object(geodata, "_fetch_text", return_value="+.fresh-rules.test"), \
