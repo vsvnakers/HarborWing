@@ -6,7 +6,7 @@
 
 **把自研 Rust 内核、节点优选、应用代理托管与每一条连接放进同一个工作台。**
 
-[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载体验](#下载与版本)　·　[核心特性](#核心特性)　·　[快速开始](#快速开始)　·　[双内核能力](#自研-rust-内核与双内核架构)　·　[本地开发](#本地开发)　·　[架构与文档](#文档与交互实验)
+[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载体验版 v0.6.0-beta.4](https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.0-beta.4)　·　[核心特性](#核心特性)　·　[快速开始](#快速开始)　·　[双内核能力](#自研-rust-内核与双内核架构)　·　[本地开发](#本地开发)　·　[架构与文档](#文档与交互实验)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/night.png">
@@ -25,10 +25,10 @@
 >
 > 项目是本地代理客户端，远程节点与订阅由你自行提供。所有 Windows x64 安装包均内置 Python 与代理内核，下载单个 EXE 即可直接运行，无需另装运行环境。
 
-| 入口形态 | 双内核版（Mihomo + HarborWing Core） | 纯自研 Rust 单内核版（无 Mihomo） |
+| Windows x64 体验版直链 | 双内核版（Mihomo + HarborWing Core） | 纯自研 Rust 单内核版（无 Mihomo） |
 | --- | --- | --- |
-| **桌面窗口（WebView2）** | `HarborWing-Desktop.exe` | `HarborWing-Core-Desktop.exe` |
-| **浏览器控制台（后台常驻）** | `HarborWing-Web.exe` | `HarborWing-Core-Web.exe` |
+| **桌面窗口（WebView2）** | [HarborWing-Desktop.exe](https://github.com/vsvnakers/HarborWing/releases/download/v0.6.0-beta.4/HarborWing-Desktop.exe) | [HarborWing-Core-Desktop.exe](https://github.com/vsvnakers/HarborWing/releases/download/v0.6.0-beta.4/HarborWing-Core-Desktop.exe) |
+| **浏览器控制台（后台常驻）** | [HarborWing-Web.exe](https://github.com/vsvnakers/HarborWing/releases/download/v0.6.0-beta.4/HarborWing-Web.exe) | [HarborWing-Core-Web.exe](https://github.com/vsvnakers/HarborWing/releases/download/v0.6.0-beta.4/HarborWing-Core-Web.exe) |
 
 - 稳定版（`main` 分支）与体验版（`develop` 分支）使用独立配置目录（体验版位于独立的 `Preview` 目录），互不覆盖。
 - 普通代理与跟随模式**无需管理员权限**；Windows TUN 需要管理员权限与 Wintun 驱动，macOS TUN 使用系统自带的 utun。
@@ -75,7 +75,7 @@
 
 例如原代理监听 7897，可以保留它并使用「跟随系统」。HarborWing 会另开入口，继续使用原代理和例外规则。准备接手时，先选好自己的远程节点，切换到本地代理，再关闭原代理。「继承系统端口」每两秒检查一次，连续空闲约四秒后会增加一个回环 TCP 入口转发到当前内核，原有连接仍走备用端口。系统代理设置不会因此改写，TUN 模式或启用了进程分流规则时不做自动接手。新入口的连接在进程分析中可能显示为工作台进程。如果已经将 7897 导入为本地上游，需先移除该上游以免转发回自己。重新尝试会重启当前代理。PAC 脚本不会转换成固定节点。
 
-在「代理节点」选择地区，再输入 IP、主机名或关键词，即可只测当前筛选结果，也可点单个节点的「测速」。地区按节点名称识别，测速记录 HTTPS 请求延迟和历次成功率。局部测速不会自动更换出口。可以随时停止测速，切换出口或编辑规则。节点池、内核或测试目标发生变化时，旧任务自动取消。设置中的「自动测速范围」独立控制定时任务。
+在「代理节点」选择地区，再输入 IP、主机名或关键词，即可只测当前筛选结果，也可单独测试一个节点。地区按节点名称识别，测速记录 HTTPS 请求延迟和历次成功率。局部测速不会自动更换出口。可以随时停止测速，切换出口或编辑规则。节点池、内核或测试目标发生变化时，旧任务自动取消。设置中的「自动测速范围」独立控制定时任务。
 
 ## 自研 Rust 内核与双内核架构
 
@@ -91,7 +91,7 @@
 
 - Rust 内核遇上游失败时严格不静默回退直连；配置预检会在节点页清晰标出不兼容字段。
 - 详细内核设计与第六阶段 Hysteria2 / VMess / DoH / 弱网实测报告见 [内核设计文档](https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md) 与 [第六阶段验证报告](https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE6_RESULTS.md)。
-- [第七阶段实测与验证](docs/PHASE7_RESULTS.md) 包含共享拨号、规则热更新、故障恢复、大订阅内存及 macOS 双内核对照。
+- [第七阶段实测与验证](https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE7_RESULTS.md) 包含共享拨号、规则热更新、故障恢复、大订阅内存及 macOS 双内核对照。
 
 ---
 
@@ -127,6 +127,8 @@ PROXY proc:Code.exe
 ---
 
 ## 本地开发
+
+下方构建说明对应 [develop 分支](https://github.com/vsvnakers/HarborWing/tree/develop)。如需复现本次体验版，请使用 [v0.6.0-beta.4 源码](https://github.com/vsvnakers/HarborWing/tree/v0.6.0-beta.4)。
 
 Windows 完整构建需要 Python 3.12（x64）、Tk、PyYAML、Node.js、.NET Framework 编译器及 Rust / Cargo（MSVC 工具链）；双内核模式另需指定可信的 Mihomo 可执行文件路径。
 

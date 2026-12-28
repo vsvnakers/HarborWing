@@ -477,7 +477,7 @@ function regionChoices(){
 function delayClass(d){
  return 'delay-pill '+(d>0?(d<120?'fast':d<280?'mid':'slow'):d===-1?'slow':'');
 }
-function delayText(d){return d>0?d+' ms':d===-1?'超时':'未测速'}
+function delayText(d){return d>0?d+' ms':d===-1?'超时':''}
 function updateDelay(m){
  state.delays[m.index]=m.delay;
  state.speedDone=m.speedDone;
@@ -505,8 +505,12 @@ function nodeScore(n){
 function drawNodes(){
  const list=filtered();
  const scoped=$('speedArea').value||$('query').value.trim();
- $('speedButton').textContent=state.testing?'停止测速':scoped?'测速筛选结果 ('+list.length+')':'全部测速';
- $('speedButton').disabled=!state.testing&&!list.length;
+ const probe=$('speedButton');
+ const label=state.testing?'停止测速':!list.length?'暂无可测速节点':scoped?'测速筛选结果（'+list.length+' 个节点）':'全部测速（'+list.length+' 个节点）';
+ probe.setAttribute('aria-label',label);
+ probe.classList.toggle('is-running',state.testing);
+ probe.innerHTML=icon(state.testing?'probeStop':'bolt',21);
+ probe.disabled=!state.testing&&!list.length;
  $('nodeCount').textContent=state.testing?progressText():'显示 '+list.length+' / '+state.nodes.length+'　·　选择节点将启用 PROXY 默认出口，必要时会重连';
  $('nodeGrid').innerHTML=list.map(n=>{
     const selected=n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY';
@@ -517,7 +521,8 @@ function drawNodes(){
       const sTxt=h.loss===0?'稳定 100%':(h.loss<=30?'稳定 '+(100-h.loss)+'%':'丢包 '+h.loss+'%');
       stab='<span class="delay-pill '+sCls+'" title="最近 '+h.total+' 次探测成功 '+h.ok+' 次">'+sTxt+'</span>';
     }
-    return '<article class="node '+(selected?'selected':'')+'"><div class="row"><span class="tag">'+esc(n.type.toUpperCase())+'</span><span class="right row" style="gap:6px">'+stab+'<span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span></span></div><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3><span class="small">'+esc(n.server)+':'+n.port+'</span>'+(n.rustIssue?'<small class="rust-warning">Rust · '+esc(n.rustIssue)+'</small>':'')+'<div class="row wrap">'+btn('select',selected?'当前出口':'使用',selected?'primary':'',n.i)+(state.testing?'':btn('testOne','测速','bare',n.i))+btn('rename','改名','bare right',n.i)+btn('remove','移除','bare',n.i)+'</div></article>';
+    const testButton='<button type="button" class="probe" data-do="testOne" data-i="'+n.i+'" aria-label="测试此节点延迟"'+(state.testing?' disabled':'')+'>'+icon('bolt',17)+'</button>';
+    return '<article class="node '+(selected?'selected':'')+'"><div class="row"><span class="tag">'+esc(n.type.toUpperCase())+'</span><span class="right row probe-results">'+stab+'<span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3><span class="small">'+esc(n.server)+':'+n.port+'</span>'+(n.rustIssue?'<small class="rust-warning">Rust · '+esc(n.rustIssue)+'</small>':'')+'<div class="row wrap">'+btn('select',selected?'当前出口':'使用',selected?'primary':'',n.i)+btn('rename','改名','bare right',n.i)+btn('remove','移除','bare',n.i)+'</div></article>';
  }).join('')||empty('nodes',state.nodes.length?'无匹配节点':'尚未添加节点','支持订阅、链接或配置文件。跟随系统时无需导入节点。','<button data-page="subs" class="primary">前往导入</button>');
 }
 function connRuleTarget(r,group){
@@ -861,11 +866,13 @@ function checkView(){
  render();
  if($('autoRegion').value!=='JP'||!$('portHint').textContent.includes('18888'))throw Error('settings inheritance');
  go('nodes');$('speedArea').value='JP';$('query').value='192.0.2.2';drawNodes();
- if(filtered().length!==1||filtered()[0].i!==1||!$('speedButton').textContent.includes('(1)'))throw Error('scope');
+ if(filtered().length!==1||filtered()[0].i!==1||!$('speedButton').getAttribute('aria-label').includes('1 个节点')||!$('speedButton').querySelector('svg'))throw Error('scope');
+ const single=$('nodeGrid').querySelector('[data-do="testOne"]');
+ if(single.dataset.i!=='1'||!single.querySelector('svg')||single.disabled||!single.getAttribute('aria-label'))throw Error('single probe');
  state.testing=true;state.speedDone=0;state.speedTotal=1;render();
  const pill=$('nodeDelay1');updateDelay({index:1,delay:42,speedDone:1});
  if(!pill||pill!==$('nodeDelay1')||pill.textContent!=='42 ms')throw Error('live delay');
- if($('speedButton').textContent!=='停止测速'||$('dnsApply').disabled)throw Error('background probe');
+ if($('speedButton').getAttribute('aria-label')!=='停止测速'||!$('nodeGrid').querySelector('[data-do="testOne"]').disabled||$('dnsApply').disabled)throw Error('background probe');
  $('query').value='';$('speedArea').value='';
  state=original;render();
  const saved=$('raw').value;

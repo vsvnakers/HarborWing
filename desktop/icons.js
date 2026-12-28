@@ -1,4 +1,6 @@
 const glyphs={
+ bolt:'M13.5 2 4 13h7l-.5 9L20 10.5h-7z',
+ probeStop:'M4.5 4.5h15v15h-15z',
  home:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
  nodes:'M2 12h4m12 0h4M12 2v4m0 12v4M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M9 15l2-5 5-2-2 5z',
  subs:'M7 18H6a4 4 0 0 1-.5-8A7 7 0 0 1 19 9a4.6 4.6 0 0 1-1 9h-1M12 11v10m-3-3 3 3 3-3',
