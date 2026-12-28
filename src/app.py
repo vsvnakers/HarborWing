@@ -4,12 +4,11 @@ import os
 import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
-from pathlib import Path
 import bridge as b
 import cores
 import inherit
 from nodes import parse,fetch,LIMIT
-import filters, appearance, webbrowser
+import filters, appearance
 import monitor, health, rule_ui
 
 BLUE="#173455"
@@ -41,6 +40,8 @@ class Desk:
         self.nodes=data.get("nodes",[])
         if not self.nodes and data.get("server"): self.nodes=parse(data["server"])[0]
         self.selected=data.get("selected",0)
+        self.ports=inherit.PortHistory()
+        self.port_mode=tk.StringVar(value=inherit.PORT_MODES.get(data.get("portMode"),"自动避让"))
         self.port=tk.StringVar(value=data.get("port",7890))
         self.mode=tk.StringVar(value="跟随系统")
         self.default=tk.StringVar(value=data.get("default","DIRECT"))
@@ -70,7 +71,7 @@ class Desk:
         body=ttk.Frame(root,padding=(22,16))
         body.pack(fill="both",expand=True)
         row=self.row(body)
-        for title,var,values,w in [("入口",self.mode,(["跟随系统","本地代理","系统代理","TUN"] if b.WINDOWS else ["跟随系统","本地代理"]),11),("默认出口",self.default,["DIRECT","PROXY","BLOCK"],10),("本机端口",self.port,[],7)]:
+        for title,var,values,w in [("入口",self.mode,(["跟随系统","本地代理","系统代理","TUN"] if b.WINDOWS else ["跟随系统","本地代理"]),11),("默认出口",self.default,["DIRECT","PROXY","BLOCK"],10),("端口",self.port,[],6),("策略",self.port_mode,list(inherit.PORT_MODES.values()),11)]:
             ttk.Label(row,text=title).pack(side="left",padx=6)
             widget=ttk.Combobox(row,textvariable=var,values=values,width=w,state="readonly") if values else ttk.Entry(row,textvariable=var,width=w)
             if values: self.combos.append(widget)
@@ -81,8 +82,8 @@ class Desk:
         ttk.Label(body,textvariable=self.notice,style="Status.TLabel").pack(anchor="w",pady=10)
         tabs=ttk.Notebook(body)
         tabs.pack(fill="both",expand=True)
-        pool,imp,rules,log,guide=[ttk.Frame(tabs,padding=14) for _ in range(5)]
-        for frame,title in zip((pool,imp,rules,log,guide),("节点池","订阅导入","分流规则","运行日志","原理实验室")):
+        pool,imp,rules,log=[ttk.Frame(tabs,padding=14) for _ in range(4)]
+        for frame,title in zip((pool,imp,rules,log),("节点池","订阅导入","分流规则","运行日志")):
             tabs.add(frame,text=title)
         self.tabs=tabs
         traffic=ttk.Frame(tabs,padding=12)
@@ -108,7 +109,7 @@ class Desk:
         ttk.Label(search,textvariable=self.count,style="Hint.TLabel").pack(side="right",padx=10)
         ttk.Label(pool,text="按名称、主机、端口或协议搜索   ·   Ctrl+F   ·   仅筛选列表，拦截地址请到分流规则",style="Hint.TLabel").pack(anchor="w",pady=7)
         tools=self.row(pool)
-        for name,fn in [("＋ 添加",self.add),("设为出口",self.choose),("重命名",self.rename),("移除",self.remove),("全部测速",lambda:self.spawn(self.speed())),("选择最快",self.fastest)]:
+        for name,fn in [("＋ 添加",self.add),("设为出口",self.choose),("重命名",self.rename),("移除",self.remove),("测速当前列表",lambda:self.spawn(self.speed(list(self.visible)))),("选择最快",self.fastest)]:
             ttk.Button(tools,text=name,command=fn).pack(side="left",padx=3)
         ttk.Checkbutton(tools,text="每 5 分钟",variable=self.auto,command=self.schedule).pack(side="right")
         bottom=self.row(pool,"bottom")
@@ -158,23 +159,9 @@ class Desk:
         ttk.Label(rules,text="输入域名、网址或网段，点击动作可插入首行。网址仅取主机名。保存配置后重启生效。",style="Hint.TLabel").pack(anchor="w",pady=6)
         self.logs=tk.Text(log,height=8,bg=BLUE,fg=MINT,state="disabled",padx=14,pady=10)
         self.logs.pack(fill="both",expand=True)
-        ttk.Label(guide,wraplength=740,justify="left",text="""一次请求的旅程     /     应用 → 本地内核 → 远程节点 → 目标站点
-
-跟随系统    启动时读取 Windows 手动代理，提供本地转发，不修改原设置。
-本地代理    手动设置应用使用 127.0.0.1 和上方端口，支持 HTTP 与 SOCKS5。
-系统代理    启动时接管当前用户的手动代理，停止时尝试还原。部分程序会忽略它。
-TUN    管理员模式下创建虚拟网卡，接管 IPv4 路由与常规 DNS。请先退出其他 TUN。
-
-PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连接。
-选择节点时默认出口将变成 PROXY，已有域名规则仍优先。测速会向每个节点发送测试请求。""").pack(anchor="w",pady=16)
-        ttk.Button(guide,text="打开 HTML 交互专题  ↗",command=lambda:webbrowser.open((Path(__file__).resolve().parents[1]/"docs/lab.html").as_uri())).pack(anchor="w")
         self.query.trace_add("write",lambda *_:self.draw())
         self.protocol.trace_add("write",lambda *_:self.draw())
         appearance.apply(self)
-        if not b.WINDOWS:
-            for child in guide.winfo_children():
-                if isinstance(child,ttk.Label):
-                    child.configure(text="Linux · 普通用户模式\n\n跟随系统读取 http_proxy、https_proxy、all_proxy 和 no_proxy。\n本地代理支持节点、测速、地址过滤。当前不修改桌面代理或虚拟网卡。\n设置保存在用户私有文件中，内容未加密。")
         self.draw()
 
     def row(self,parent,side="top"):
@@ -210,8 +197,8 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
             self.tree.see(str(self.selected))
 
     def editable(self):
-        if (self.core and not self.following) or self.busy or self.testing:
-            self.log("请先停止内核并等待测速完成，再修改节点池。")
+        if (self.core and not self.following) or self.busy:
+            self.log("请先停止当前代理内核，再修改节点池。")
             return False
         return True
 
@@ -304,7 +291,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
         self.choose()
 
     def profile(self):
-        return dict(engine=self.engine.get(),automatic=self.automatic.get(),nodes=self.nodes,selected=self.selected,lines=self.rules.get("1.0","end-1c"),port=self.port.get(),default=self.default.get(),target=self.target.get(),auto=self.auto.get())
+        return dict(engine=self.engine.get(),automatic=self.automatic.get(),nodes=self.nodes,selected=self.selected,lines=self.rules.get("1.0","end-1c"),port=self.port.get(),portMode=next(k for k,v in inherit.PORT_MODES.items() if v==self.port_mode.get()),default=self.default.get(),target=self.target.get(),auto=self.auto.get())
 
     def save(self):
         try: b.save({**b.load(), **self.profile()})
@@ -326,29 +313,36 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
             self.log(f"草稿预览   {pattern}   →   {action}   ·   "+(f"第 {line} 行" if line else "默认出口"))
         except ValueError as exc: self.log(str(exc))
 
-    async def speed(self):
+    async def speed(self,indices=None):
         if self.testing: return
         self.next_test=time.monotonic()+300
         if not self.nodes: return self.log("请先添加节点")
         target=self.target.get().strip()
         if not target.startswith("https://"): return self.log("请输入 HTTPS 测速地址")
+        snapshot=[dict(n) for n in self.nodes]
+        if indices is None:
+            area=b.load().get("speedRegion")
+            indices=[i for i,n in enumerate(snapshot) if not area or (filters.node_region(n["name"]) or ("",))[0]==area]
+        if not indices: return self.log("当前没有匹配的节点")
+        completed=set()
         self.testing=True
-        self.delays.clear()
         self.draw()
         core=cores.create(self.engine.get())
         self.log("正在启动独立测速内核…")
         try:
-            await core.start(b.config(self.nodes,self.selected,0,"DIRECT",""))
+            await core.start(b.config([snapshot[i] for i in indices],0,0,"DIRECT",""))
             sem=aio.Semaphore(5)
-            async def one(i):
+            async def one(slot,i):
                 async with sem:
-                    d=await core.delay(i,target)
+                    d=await core.delay(slot,target)
+                    if self.nodes!=snapshot: return
+                    completed.add(i)
                     self.delays[i]=d if isinstance(d,int) and d>0 else "失败"
                     if self.tree.exists(str(i)): self.tree.set(str(i),"delay",self.delays[i])
-                    self.notice.set(f"测速进度   {len(self.delays)} / {len(self.nodes)}")
+                    self.notice.set(f"测速进度   {len(completed)} / {len(indices)}")
             async with aio.TaskGroup() as group:
-                for i in range(len(self.nodes)): group.create_task(one(i))
-            self.log(f"测速结束 · {sum(isinstance(x,int) for x in self.delays.values())} / {len(self.nodes)} 成功，单位 ms")
+                for slot,i in enumerate(indices): group.create_task(one(slot,i))
+            self.log(f"测速结束 · {sum(isinstance(self.delays.get(i),int) for i in completed)} / {len(indices)} 成功，单位 ms")
         finally:
             self.testing=False
             await core.stop()
@@ -408,13 +402,13 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
             try:
                 port=int(self.port.get())
                 if not 1<=port<=65535: raise ValueError("端口应在 1–65535 之间")
+                snap=inherit.read_system()
+                original=inherit.system_port(snap)
+                upstream=inherit.parse_servers(snap[0]).values() if mode=="跟随系统" else self.nodes
+                _,port=self.ports.choose(self.profile()["portMode"],port,inherit.local_ports(upstream),original=original)
                 if mode=="跟随系统":
-                    cfg,summary=inherit.follow(port,inherit.read_system())
-                    port=cfg["mixed-port"]
+                    cfg,summary=inherit.follow(port,snap,planned=True)
                 else:
-                    blocked={int(n["port"]) for n in self.nodes
-                             if str(n.get("server","")).lower() in ("localhost","127.0.0.1","::1")}
-                    port=inherit.available_port(port,blocked)
                     cfg=b.config(self.nodes,self.selected,port,self.default.get(),self.profile()["lines"],mode=="TUN")
                     summary=self.default.get()
                     if self.automatic.get():
@@ -429,6 +423,7 @@ PROXY 使用选中的节点。DIRECT 由本机连接。BLOCK 拒绝匹配的连�
             self.log("正在检查内核与监听端口…")
             self.monitor.names={} if self.following else {f"N{i}":node["name"] for i,node in enumerate(self.nodes)}
             await self.core.start(cfg)
+            self.ports.remember(original,port)
             if cfg.get("proxy-groups"):
                 self.guard=health.Guard(self.core,self.selected,len(self.nodes),self.target.get().strip())
                 self.draw()

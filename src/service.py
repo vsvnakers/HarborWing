@@ -6,11 +6,12 @@ import json
 import hashlib
 import os
 import re
+import socket
+from engine import pump
 import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
-import webbrowser
 import apphost
 import bridge as b
 import cores
@@ -49,7 +50,7 @@ def _validate_image_magic(mime,raw):
 class Service:
     def __init__(self,send):
         self.send=send
-        self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,default="DIRECT",lines="BLOCK ads.example.org",
+        self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
                        auto=False,automatic=False,autoFast=False,fallback=True,target=DEFAULT,sources=[],ruleSources=[],
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS])
         self.data.update(b.load())
@@ -63,6 +64,17 @@ class Service:
         self.data["port"]=int(self.data["port"])
         self._checked_nodes=None
         self._client_candidates={}
+        self.ports=inherit.PortHistory()
+        self.port_target=self.data["port"]
+        self.reclaimed=None
+        self.process_routes=False
+        self.relay_tasks=set()
+        self.free_since=None
+        self.next_reclaim=0
+        self.speed_done=self.speed_total=0
+        self.speed_task=None
+        self.speed_scope=""
+        self.takeover_owner=None
         self.platform=cores.platform_status()
         self.management_port=None
         self.leases=[]
@@ -141,6 +153,7 @@ class Service:
         task=aio.create_task(coro)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+        return task
 
     def log(self,msg,kind="info"):
         self.send(dict(event="notice",message=msg,kind=kind,time=time.strftime("%H:%M:%S")))
@@ -156,15 +169,22 @@ class Service:
         except OSError:
             return ""
 
+    def _public_proxy_owner(self):
+        owner=self._system_proxy_owner()
+        return "手动代理" if any(x in owner for x in ("@", "?", "#")) else owner
+
     def state(self):
         d=self.data
         if self._checked_nodes is not d["nodes"]:
             self._issues=[cores.node_issue(n) for n in d["nodes"]]
             self._checked_nodes=d["nodes"]
         self.send(dict(event="state",platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
-            port=self.port,upstream=self.upstream,bypassCount=self.bypass_count,
-            systemProxyOwner=self._system_proxy_owner(),
-            portShifted=bool(self.core and self.port!=int(d["port"])),
+            port=self.port_target if self.reclaimed else self.port,backupPort=self.port if self.reclaimed else None,upstream=self.upstream,bypassCount=self.bypass_count,
+            systemProxyOwner=self._public_proxy_owner(),
+            portMode=d["portMode"],inheritedPort=self.ports.original,portTarget=self.port_target,
+            autoReclaim=bool(d["portMode"]=="inherit" and not self.process_routes and self.mode!="tun" and self.ports.original==self.port_target),
+            portShifted=bool(self.core and not self.reclaimed and self.port!=self.port_target),
+            speedScope=self.speed_scope,speedRegion=d["speedRegion"],speedDone=self.speed_done,speedTotal=self.speed_total,
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
             preferred=d["selected"],active=self.guard.active if self.guard else d["selected"],
@@ -187,31 +207,32 @@ class Service:
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
 
-    def _effective_port(self,mode,d,port):
+    def _plan_port(self,mode,d,snap):
+        blocked={self.management_port}
+        if d["engine"]=="rust" and d["dnsMode"]!="off":
+            blocked.add(int(d["dnsPort"]))
         if mode=="follow":
-            return int(port)
-        blocked=set()
-        if self.management_port: blocked.add(int(self.management_port))
-        if d.get("engine")=="rust" and d.get("dnsMode","off")!="off":
-            blocked.add(int(d.get("dnsPort",0)))
-        for n in d.get("nodes",[]):
-            if str(n.get("server","")).lower() in ("127.0.0.1","localhost","::1"):
-                blocked.add(int(n.get("port",0)))
+            blocked.update(inherit.local_ports(inherit.parse_servers(snap[0]).values()))
+        else:
+            blocked.update(inherit.local_ports(d["nodes"]))
         owned={self.port} if self.core and self.port else set()
-        return inherit.available_port(port,blocked,owned)
+        if self.reclaimed: owned.add(self.port_target)
+        original=inherit.system_port(snap)
+        if original in owned: original=None
+        target,listen=self.ports.choose(d["portMode"],int(d["port"]),blocked,owned,original)
+        return target,listen,original
 
-    def config(self,mode,d,port=None):
+    def config(self,mode,d,port=None,snapshot=None):
         port=int(d["port"]) if port is None else int(port)
         if not 1<=port<=65535: raise ValueError("端口范围为 1–65535")
         if mode!="follow" and port==self.management_port: raise ValueError("代理端口不能与管理端口相同")
         if mode=="follow":
-            snap=inherit.read_system()
+            snap=snapshot if snapshot is not None else inherit.read_system()
             owned={self.port} if self.core and self.port else set()
-            cfg,_=inherit.follow(port,snap,owned)
+            cfg,_=inherit.follow(port,snap,owned,planned=snapshot is not None)
             servers=inherit.parse_servers(snap[0])
-            for n in servers.values():
-                if self.core and self.mode=="follow" and n["port"]==self.port and n["server"] in ("127.0.0.1","localhost"):
-                    raise ValueError("系统代理指向本工作台，已阻止转发回环")
+            if self.core and self.mode=="follow" and self.port in inherit.local_ports(servers.values()):
+                raise ValueError("系统代理指向本工作台，已阻止转发回环")
             label=" · ".join(("" if k=="all" else k.upper()+" ")+f'{v["server"]}:{v["port"]}' for k,v in servers.items())
             return cfg,snap,label or "系统直连"
         cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust")
@@ -219,7 +240,79 @@ class Service:
             health.enable(cfg,d["selected"],d["target"])
         return cfg,None,""
 
+    async def _relay(self,reader,writer):
+        # Keep the original core running, including live tunnels and DNS state.
+        upstream=None
+        try:
+            remote,upstream=await aio.open_connection("127.0.0.1",self.port)
+            async with aio.TaskGroup() as group:
+                group.create_task(pump(reader,upstream,lambda _:None))
+                group.create_task(pump(remote,writer,lambda _:None))
+        except* (OSError,RuntimeError):
+            pass
+        finally:
+            writer.close()
+            if upstream: upstream.close()
+
+    def _accept_reclaimed(self,reader,writer):
+        if (not self.reclaimed or self.closing or not self.core
+                or self.core.proc.returncode is not None or len(self.relay_tasks)>=1024):
+            writer.close()
+            return
+        task=aio.create_task(self._relay(reader,writer))
+        self.relay_tasks.add(task)
+        task.add_done_callback(self.relay_tasks.discard)
+
+    async def reclaim_port(self,now):
+        if (not self.core or self.reclaimed or self.process_routes or self.mode=="tun" or self.data["portMode"]!="inherit"
+                or self.port==self.port_target or self.port_target!=self.ports.original
+                or now<self.next_reclaim or self.lock.locked()):
+            return
+        self.next_reclaim=now+2
+        async with self.lock:
+            target=self.port_target
+            # Never forward into an upstream, a control endpoint or ourselves.
+            try:
+                snap=inherit.read_system() if not self.system else None
+                if self.mode=="follow" and snap!=self.snapshot:
+                    self.free_since=None
+                    return
+                upstream=inherit.parse_servers(snap[0]).values() if self.mode=="follow" else self.data["nodes"]
+                if (target==self.management_port or target in inherit.local_ports(upstream)
+                        or (self.data["dnsMode"]!="off" and target==self.data["dnsPort"])
+                        or inherit.system_port(snap) not in (None,target) or inherit._port_in_use(target)):
+                    self.free_since=None
+                    return
+                if self.free_since is None:
+                    self.free_since=now
+                    return
+                if now-self.free_since<4: return
+                sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+                try:
+                    if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
+                        sock.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+                    sock.bind(("127.0.0.1",target))
+                    sock.setblocking(False)
+                    self.reclaimed=await aio.start_server(self._accept_reclaimed,sock=sock)
+                except BaseException:
+                    sock.close()
+                    raise
+            except (OSError,ValueError):
+                self.free_since=None
+                self.next_reclaim=now+10
+                return
+            self.log(f"已自动接回 {target}，保留 {self.port} 上的连接")
+            self.state()
+
     async def stop(self):
+        self.free_since=None
+        self.next_reclaim=0
+        if self.reclaimed:
+            listener,self.reclaimed=self.reclaimed,None
+            listener.close()
+            for task in list(self.relay_tasks): task.cancel()
+            await aio.gather(*self.relay_tasks,return_exceptions=True)
+            await listener.wait_closed()
         if self.guard_task:
             self.guard_task.cancel()
             await aio.gather(self.guard_task,return_exceptions=True)
@@ -259,19 +352,24 @@ class Service:
             raise ValueError("Rust TUN 需要 wintun.dll（可用 HARBORWING_WINTUN 指定可信 DLL 的绝对路径）")
         if self.system and mode=="follow":
             await self.stop()
-        preferred=int(d["port"])
-        listen_port=self._effective_port(mode,d,preferred)
-        cfg,snap,label=self.config(mode,d,port=listen_port)
+        source=None
+        if not self.system:
+            try: source=inherit.read_system()
+            except OSError:
+                if mode=="follow": raise
+        preferred,listen_port,original=self._plan_port(mode,d,source)
+        cfg,snap,label=self.config(mode,d,port=listen_port,snapshot=source)
         cores.validate(d["engine"],cfg)
         if (d["engine"]=="rust" and any(rule.startswith("PROCESS-NAME,") for rule in cfg["rules"])
                 and not cores.process_tables_available()):
             raise RuntimeError("当前环境无法读取进程表，请检查权限或停用进程规则。配置尚未应用")
-        if mode=="follow" and self.core and self.port==int(d["port"]) and self.port not in [n["port"] for n in cfg["proxies"]]:
-            cfg["mixed-port"]=self.port
         dns=d["engine"]=="rust" and d["dnsMode"]!="off"
         if dns and d["dnsPort"] in (cfg["mixed-port"],self.management_port):
             raise ValueError("DNS 端口与代理或管理端口冲突")
+        # A confirmed takeover may be renewed only for the same restored owner.
+        previous_owner=self.takeover_owner if self.system and mode=="system" else None
         await self.stop()
+        self.takeover_owner=None
         if dns:
             cfg["dns"]={"enable":True,"listen":"127.0.0.1:"+str(d["dnsPort"]),"enhanced-mode":d["dnsMode"]}
         if d["engine"]=="rust" and d.get("doh") and "dns" in cfg:
@@ -288,8 +386,11 @@ class Service:
         core.fake_dns=fake_dns
         await core.start(cfg)
         self.core=core
+        self.process_routes=any(line.startswith("PROCESS-NAME,") for line in cfg["rules"])
         self.started=time.time()
         self.port=cfg["mixed-port"]
+        self.port_target=preferred
+        self.ports.remember(original,self.port)
         try: await aio.to_thread(apphost.sync_active_port,self.port)
         except Exception: pass
         self.names={f"N{i}":n["name"] for i,n in enumerate(d["nodes"])} if snap is None else {n["name"]:n["server"]+":"+str(n["port"]) for n in cfg["proxies"]}
@@ -297,8 +398,12 @@ class Service:
         self.bypass_count=len(inherit.bypass_rules(snap[1])) if snap and snap[1] else 0
         occupied_msg=""
         if mode=="system":
+            owner=self._system_proxy_owner()
+            renew=bool(previous_owner and previous_owner==owner)
             self.system=True
-            try: b.system_on(self.port,force=force)
+            try:
+                b.system_on(self.port,force=force or renew)
+                if force or renew: self.takeover_owner=owner
             except b.ProxyOccupied as exc:
                 self.system=False
                 self.mode="local"
@@ -309,7 +414,7 @@ class Service:
         if cfg.get("proxy-groups"):
             self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")))
         if self.port!=preferred:
-            self.log(f"端口 {preferred} 已被占用，已自动避让到 {self.port}")
+            self.log(f"端口 {preferred} 已被占用或用作上游，当前使用 {self.port}，下次优先复用")
         self.log(cores.LABELS[d["engine"]]+" 已启动 127.0.0.1:"+str(self.port)+(" → "+label if label else ""))
         if occupied_msg:
             self.log(occupied_msg,"error")
@@ -322,6 +427,7 @@ class Service:
         if any(data.get(k) != self.data.get(k) for k in data.keys() | self.data.keys() if k not in mutable):
             return False
         cfg, _, _ = self.config(self.mode, data, port=self.port)
+        if self.reclaimed and any(line.startswith("PROCESS-NAME,") for line in cfg["rules"]): return False
         if bool(cfg.get("proxy-groups")) != bool(self.guard):
             return False
         previous = core.current_rules
@@ -339,6 +445,7 @@ class Service:
                 await self.stop()
             raise
         self.data = data
+        self.process_routes=any(line.startswith("PROCESS-NAME,") for line in cfg["rules"])
         self.log("分流规则已热更新，现有连接继续运行")
         return True
 
@@ -358,48 +465,93 @@ class Service:
                 if was_running: await self.start(previous,old)
                 elif self.core: await self.stop()
             raise
+        if any(old[k]!=d[k] for k in ("engine","nodes","target")):
+            self.cancel_speed()
+            self.delays.clear()
+            self.node_stats.clear()
         self.data=d
         self._checked_nodes=None
 
-    async def speed(self):
+    def queue_speed(self,indices=None,region=""):
+        if self.speed_task and not self.speed_task.done(): return
+        # Reserve the slot synchronously, including the gap before the task starts.
+        self.speed_task=self.task(self.speed(indices,region))
+
+    def cancel_speed(self):
+        if self.speed_task and not self.speed_task.done() and not self.speed_task.cancelling():
+            self.speed_task.cancel()
+
+    def test_indices(self, region="", indices=None):
+        pool=self.data["nodes"]
+        if region and region not in filters.REGION_LABELS:
+            raise ValueError("未知测速地区")
+        if indices is None: indices=list(range(len(pool)))
+        if not isinstance(indices,list) or any(type(i)!=int or not 0<=i<len(pool) for i in indices):
+            raise ValueError("节点列表已更新，请重新筛选")
+        return [i for i in dict.fromkeys(indices)
+                if not region or (filters.node_region(pool[i]["name"]) or ("",))[0]==region]
+
+    async def speed(self, indices=None, region=""):
         if self.testing or not self.data["nodes"]: return
-        self.testing=True
         self.next_test=time.monotonic()+300
-        self.delays={}
-        self.state()
-        runner=cores.create(self.data["engine"])
+        chosen=self.test_indices(region,indices)
+        if not chosen: return
+        self.testing=True
+        self.speed_task=aio.current_task()
+        self.speed_done=0
+        self.speed_total=len(chosen)
+        self.speed_scope=filters.REGION_LABELS.get(region,"全部" if indices is None else "筛选")
+        d=self.data
+        guard=self.guard
+        runner=None
         try:
-            d=self.data
-            await runner.start(b.config(d["nodes"],d["selected"],0,"DIRECT",""))
+            self.state()
+            runner=cores.create(d["engine"])
+            pool=[d["nodes"][i] for i in chosen]
+            await runner.start(b.config(pool,0,0,"DIRECT",""))
             sem=aio.Semaphore(5)
-            async def one(i):
+            async def one(slot,i):
                 async with sem:
-                    val=await runner.delay(i,d["target"])
+                    try: val=await runner.delay(slot,d["target"])
+                    except (OSError,ValueError,RuntimeError): val=None
+                    if self.speed_task.cancelling(): return
                     self.node_stats.record(i,val)
                     self.delays[i]=val or -1
-                    self.send(dict(event="delay",index=i,delay=self.delays[i]))
-            await aio.gather(*(one(i) for i in range(len(d["nodes"]))))
-            self.log(f"测速完成，{sum(x>0 for x in self.delays.values())} / {len(self.delays)} 可用")
-            if self.guard and d.get("autoFast") and not self.guard.busy and self.mode!="follow" and d["default"]=="PROXY":
-                valid=[(self.node_stats.score(i,ms),ms,i) for i,ms in self.delays.items() if ms>0]
-                if valid:
-                    best_score,best_ms,best_i=min(valid)
-                    cur_ms=self.delays.get(self.guard.active,-1)
-                    cur_score=self.node_stats.score(self.guard.active,cur_ms) if cur_ms>0 else 10**9
-                    if best_i!=self.guard.active and best_score+35<cur_score:
-                        try:
-                            await aio.to_thread(health.select,self.core,best_i)
-                            self.guard.active=best_i
-                            self.guard.failed=0
-                            self.guard.cooldown=time.monotonic()+90
-                            self.health_msg=f"测速自动优选 · {best_ms} ms · 仅影响新连接"
-                            self.log(f"测速后自动优选 · {d['nodes'][best_i]['name']} ({best_ms} ms)")
-                        except Exception: pass
+                    self.speed_done+=1
+                    self.send(dict(event="delay",index=i,delay=self.delays[i],speedDone=self.speed_done))
+            async with aio.TaskGroup() as group:
+                for slot,i in enumerate(chosen):
+                    group.create_task(one(slot,i))
+            ok=sum(self.delays.get(i,-1)>0 for i in chosen)
+            self.log(f"{self.speed_scope}测速完成，{ok} / {len(chosen)} 可用")
+            # A scoped probe never changes the active route. Manual selection wins.
+            if d.get("autoFast") and indices is None and not region and guard:
+                async with self.lock:
+                    if (self.data is not d or self.guard is not guard or guard.busy
+                            or self.mode=="follow" or d["default"]!="PROXY"): return
+                    valid=[(self.node_stats.score(i,self.delays[i]),self.delays[i],i)
+                           for i in chosen if self.delays.get(i,-1)>0]
+                    if not valid: return
+                    score,ms,best=min(valid)
+                    current=self.delays.get(guard.active,-1)
+                    if best!=guard.active and (current<=0 or score+35<self.node_stats.score(guard.active,current)):
+                        await aio.to_thread(health.select,self.core,best)
+                        guard.active=best
+                        guard.failed=0
+                        guard.cooldown=time.monotonic()+90
+                        self.health_msg=f"测速自动优选 · {ms} ms · 仅影响新连接"
+                        self.log(f"测速后自动优选 · {d['nodes'][best]['name']} ({ms} ms)")
+        except aio.CancelledError:
+            if not self.closing: self.log("已停止本轮测速，代理继续使用当前配置")
+            raise
         except Exception: self.log("测速失败，请检查节点参数和内核","error")
         finally:
-            await runner.stop()
-            self.testing=False
-            self.state()
+            try:
+                if runner: await runner.stop()
+            finally:
+                self.speed_task=None
+                self.testing=False
+                self.state()
 
     async def merge(self,d,msg):
         url=msg.get("url","").strip()
@@ -517,9 +669,6 @@ class Service:
                     self.appearance[k]=max(lo,min(hi,int(msg[k])))
             self._save_appearance()
             return
-        if op=="guide":
-            webbrowser.open((ROOT/"docs/lab.html").as_uri())
-            return
         if op=="ruleSet":
             lines=await aio.to_thread(filters.import_ruleset,msg["text"],msg["action"])
             self.send(dict(event="ruleSet",lines=lines))
@@ -534,8 +683,15 @@ class Service:
             self.send(dict(event="preview",text=text))
             return
         if op=="speed":
+            if msg.get("cancel"):
+                self.cancel_speed()
+                return
             if not self.data["nodes"]: raise ValueError("请先导入节点")
-            self.task(self.speed())
+            if self.testing: return
+            region=msg.get("region","")
+            indices=msg.get("indices")
+            if not self.test_indices(region,indices): raise ValueError("没有匹配的节点")
+            self.queue_speed(indices,region)
             return
         if op=="stop":
             await self.stop()
@@ -634,7 +790,6 @@ class Service:
                     await self.start(previous,d)
                 raise
             return
-        if self.testing and op!="rules": raise ValueError("请等待本轮测速结束")
         if op=="resolver":
             port=int(msg["port"])
             if d["engine"]!="rust" or msg["mode"] not in ("off","redir-host","fake-ip"):
@@ -842,32 +997,39 @@ class Service:
             filters.parse_rules(msg["lines"])
             d.update(lines=msg["lines"],default=msg["default"])
         elif op=="importSystem":
+            if self.system: raise ValueError("请先恢复原系统代理，避免将自己的监听端口导入为上游")
             snap=inherit.read_system()
+            if snap[2]: raise ValueError("PAC 为动态选路，无法作为固定节点导入")
             servers=inherit.parse_servers(snap[0])
             if not servers: raise ValueError("当前未检测到可导入的系统手动代理，请确认原机代理已开启")
             added=0
-            last_idx=d["selected"]
+            mapped={}
             for k,srv in servers.items():
                 tag="" if k=="all" else f"{k.upper()} "
                 node=dict(type=srv["type"],server=srv["server"],port=srv["port"],
                           tls=bool(srv.get("tls",False)),name=f"系统继承 · {tag}{srv['server']}:{srv['port']}")
                 found=next((idx for idx,n in enumerate(d["nodes"])
-                            if n["type"]==node["type"] and n["server"]==node["server"] and n["port"]==node["port"]),None)
+                            if n["type"]==node["type"] and n["server"]==node["server"] and n["port"]==node["port"]
+                            and bool(n.get("tls"))==node["tls"] and not n.get("username")),None)
                 if found is None:
                     d["nodes"].append(node)
                     last_idx=len(d["nodes"])-1
                     added+=1
                 else:
                     last_idx=found
-            d["selected"]=last_idx
-            d["default"]="PROXY"
+                mapped[k]=last_idx
+            fallback=mapped.get("all",mapped.get("socks"))
+            d["selected"]=fallback if fallback is not None else next(iter(mapped.values()))
+            d["default"]="PROXY" if fallback is not None else "DIRECT"
             bypass_lines=inherit.bypass_to_user_lines(snap[1])
+            routes=[f"N{mapped[key]} port:{port}" for key,port in (("http",80),("https",443)) if key in mapped]
             existing=d.get("lines","").splitlines()
             existing_set={ln.strip() for ln in existing if ln.strip()}
             merged_bypass=[ln for ln in bypass_lines if ln not in existing_set]
-            if merged_bypass:
-                d["lines"]="\n".join(merged_bypass+[ln for ln in existing if ln.strip()])
+            prefix=list(dict.fromkeys(bypass_lines+routes))
+            d["lines"]="\n".join(prefix+[ln for ln in existing if ln.strip() and ln.strip() not in prefix])
             await self.commit(d,reload=bool(self.core and self.mode!="follow"))
+            self.ports.remember(inherit.system_port(snap))
             self.log(f"已导入原机系统代理（新增 {added} 个节点，合并 {len(merged_bypass)} 条例外直连规则）")
             return
         elif op=="scanClients":
@@ -970,7 +1132,13 @@ class Service:
             if d["engine"]=="rust" and d["dnsMode"]!="off" and port==d["dnsPort"]:
                 raise ValueError("代理端口不能与 DNS 端口相同")
             d.update(target=msg["target"],auto=msg["auto"],automatic=msg["automatic"],autoFast=auto_fast,fallback=fallback,port=port)
-            changed=int(self.data["port"])!=port
+            policy=msg.get("portMode",d["portMode"])
+            if policy not in inherit.PORT_MODES: raise ValueError("未知端口策略")
+            region=msg.get("speedRegion",d["speedRegion"])
+            if region and region not in filters.REGION_LABELS: raise ValueError("未知测速地区")
+            if region!=self.data["speedRegion"]: self.next_test=0
+            d.update(portMode=policy,speedRegion=region)
+            changed=int(self.data["port"])!=port or policy!=self.data["portMode"] or bool(msg.get("retryPort"))
             reload=changed or d["automatic"]!=self.data["automatic"] or d["autoFast"]!=self.data.get("autoFast",False) or d["fallback"]!=self.data.get("fallback",True) or bool(self.guard and d["target"]!=self.data["target"])
             await self.commit(d,mode=self.mode if self.core and changed else None,reload=reload)
             self.log("设置已保存")
@@ -1038,9 +1206,10 @@ class Service:
                             self.log("检测到系统代理变更，正在刷新")
                             await self.execute(dict(cmd="start",mode="follow",changed=True))
                     except OSError: self.log("暂时无法读取系统代理","error")
+                await self.reclaim_port(now)
                 if self.data["auto"] and not self.testing and now>=self.next_test and self.data["nodes"]:
-                    self.task(self.speed())
-                if now>=self.next_refresh and not self.testing:
+                    self.queue_speed(region=self.data["speedRegion"])
+                if now>=self.next_refresh:
                     self.next_refresh=now+900
                     for msg in self.refresh_due():
                         if self.system and msg["cmd"]!="ruleSource": continue

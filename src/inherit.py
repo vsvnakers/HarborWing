@@ -1,6 +1,7 @@
 """Read platform proxy preferences without changing them."""
 import ctypes as ct
 import ipaddress
+import json
 import socket
 from urllib.parse import urlsplit
 import bridge as b
@@ -157,6 +158,11 @@ def bypass_to_user_lines(spec):
         line=None
         if kind=="DOMAIN": line=f"DIRECT ={val}"
         elif kind=="DOMAIN-SUFFIX": line=f"DIRECT {val}"
+        elif kind=="DOMAIN-REGEX" and val=="^[^.]+$": line="DIRECT <local>"
+        elif kind=="DOMAIN-KEYWORD":
+            from filters import normalize
+            try: line="DIRECT "+normalize("keyword:"+val)
+            except ValueError: continue
         elif kind in ("IP-CIDR","IP-CIDR6"): line=f"DIRECT {val}"
         if line and line not in seen:
             seen.add(line)
@@ -164,20 +170,22 @@ def bypass_to_user_lines(spec):
     return lines
 
 def _win_port_in_table(port):
-    """Read-only Windows IP Helper check for 0.0.0.0/127.0.0.1 listeners without binding 0.0.0.0
-    (binding 0.0.0.0 triggers Windows Defender Firewall prompts for pythonw.exe)."""
+    """True if occupied, None if either Windows port table is unavailable."""
     if not b.WINDOWS:
         return False
+    complete = True
     import ctypes as ct, struct
     iphlp = ct.windll.iphlpapi
     # Check IPv4 TCP listening sockets (MIB_TCPTABLE: DWORD dwNumEntries + 20-byte MIB_TCPROW[])
     for fn, row_size, is_tcp in ((iphlp.GetTcpTable, 20, True), (iphlp.GetUdpTable, 8, False)):
         size = ct.c_ulong(0)
         if fn(None, ct.byref(size), False) not in (0, 122) or size.value < 4:
+            complete = False
             continue
         buf = ct.create_string_buffer(size.value + 64)
         size.value = len(buf)
         if fn(buf, ct.byref(size), False) != 0:
+            complete = False
             continue
         raw = buf.raw
         count = struct.unpack_from("<I", raw, 0)[0]
@@ -192,20 +200,92 @@ def _win_port_in_table(port):
                 if addr in (0, 0x0100007F) and socket.ntohs(p_net & 0xFFFF) == port:
                     return True
             off += row_size
-    return False
+    return False if complete else None
 
 
 def _port_in_use(port):
-    if _win_port_in_table(port):
+    occupied = _win_port_in_table(port)
+    if occupied:
         return True
+    # A reusable wildcard socket can coexist with a loopback bind on Windows.
+    # Only when IP Helper failed, check the wildcard exclusively. Never listen
+    # or exchange packets here. Actual proxy listeners remain loopback-only.
+    address = "0.0.0.0" if occupied is None else "127.0.0.1"
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
         with socket.socket(socket.AF_INET, kind) as sock:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 try: sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 except OSError: pass
-            try: sock.bind(("127.0.0.1", port))
+            try: sock.bind((address, port))
             except OSError: return True
     return False
+
+
+PORT_MODES = {"auto": "自动避让", "inherit": "继承系统端口", "fixed": "固定端口"}
+
+
+def local_ports(servers):
+    return {int(n["port"]) for n in servers
+            if str(n.get("server", "")).strip("[]").lower() in ("localhost", "::1", "127.0.0.1", "0.0.0.0")}
+
+
+def system_port(snapshot):
+    if not snapshot or snapshot[2]:
+        return None
+    try:
+        servers = parse_servers(snapshot[0])
+        for key in ("all", "https", "http", "socks"):
+            if key in servers and local_ports([servers[key]]):
+                return int(servers[key]["port"])
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+class PortHistory:
+    """Keep only numeric preferences. Never persist upstream addresses or credentials."""
+    def __init__(self):
+        self.path = b.HOME / ("ports-rust.json" if b.RUST_ONLY else "ports.json")
+        self.original = self.last = None
+        try:
+            data = json.loads(self.path.read_text("ascii"))
+            for key in ("original", "last"):
+                value = data.get(key) if isinstance(data, dict) else None
+                if type(value) is int and 1 <= value <= 65535:
+                    setattr(self, key, value)
+        except (OSError, ValueError):
+            pass
+
+    def remember(self, original=None, last=None):
+        pair = original or self.original, last or self.last
+        if pair == (self.original, self.last):
+            return
+        self.original, self.last = pair
+        try:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(original=self.original, last=self.last)), "ascii")
+            tmp.replace(self.path)
+        except OSError:
+            pass  # Keep the session usable with a read-only profile.
+
+    def choose(self, policy, configured, blocked, owned=(), original=None):
+        if policy not in PORT_MODES or not 1 <= configured <= 65535:
+            raise ValueError("请选择有效的端口策略，端口范围 1–65535")
+        target = (original or self.original or configured) if policy == "inherit" else configured
+        for candidate in dict.fromkeys((target, self.last, configured)):
+            if candidate and candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
+                return target, candidate
+            if policy == "fixed":
+                raise ValueError(f"固定端口 {target} 已被占用或与上游冲突，请释放端口或选择自动避让")
+        # A predictable neighbour makes the first conflict easy to understand.
+        # Avoid guessing the next ephemeral port while a core is starting.
+        for offset in range(1, 17) if target < 49152 else ():
+            candidate = target + offset
+            if candidate > 65535:
+                break
+            if candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
+                return target, candidate
+        return target, available_port(b.freeport(), blocked, owned)
 
 
 def available_port(port,blocked=(),owned=()):
@@ -220,14 +300,14 @@ def available_port(port,blocked=(),owned=()):
     raise OSError("无法分配可用的本地代理端口")
 
 
-def follow(port,settings,owned=()):
+def follow(port,settings,owned=(), *, planned=False):
     raw,bypass,pac,auto=settings
     if pac: raise RuntimeError("检测到 PAC，保留系统自动选路，不启动固定转发。")
     servers=parse_servers(raw)
     if not servers and auto: raise RuntimeError("系统正在自动检测代理，保留系统选路，不启动固定转发。")
     pool=list(servers.values())
     if not 1<=port<=65535: raise ValueError("端口范围 1–65535")
-    port=available_port(port,{n["port"] for n in pool},owned)
+    if not planned: port=available_port(port,local_ports(pool),owned)
     cfg=b.config(pool,0,port,"DIRECT","")
     rules=bypass_rules(bypass)
     fallback=servers.get("all") or servers.get("socks")

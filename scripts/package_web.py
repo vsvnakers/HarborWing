@@ -3,7 +3,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 # Only allow public static assets. Never include profiles, logs or executables.
 ROOT=Path(__file__).resolve().parents[1]
-FILES=("mobile.html","mobile.js","theme.js","index.html","lab.html","lab.js","harbor.png","dashboard.png","night.png")
+FILES=(".nojekyll","mobile.html","mobile.js","theme.js","index.html","lab.html","lab.js","harbor.png","dashboard.png","night.png")
 
 if __name__=="__main__":
     out=ROOT/"dist"/"HarborWing-Web.zip"

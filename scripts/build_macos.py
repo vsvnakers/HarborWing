@@ -59,7 +59,7 @@ def build():
         "--specpath", BUILD, "--workpath", BUILD / "work", "--distpath", DIST,
         "--paths", ROOT / "src", "--icon", BUILD / "HarborWing.icns",
         "--add-data", f"{desktop}:desktop", "--add-data", f"{licenses}:licenses",
-        "--add-data", f"{ROOT}/docs:docs", "--add-binary", f"{target}/release/harborwing-core:.",
+        "--add-data", f"{ROOT}/docs/harbor.png:docs", "--add-binary", f"{target}/release/harborwing-core:.",
         "--add-binary", f"{BUILD}/harborwing-utun:.",
         ROOT / "native/macos/main.py")
     # Keep only the macOS bundle in the distribution directory.

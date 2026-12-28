@@ -6,7 +6,7 @@
 
 **把自研 Rust 内核、节点优选、应用代理托管与每一条连接放进同一个工作台。**
 
-[下载体验](#下载与版本)　·　[核心特性](#核心特性)　·　[快速开始](#快速开始)　·　[双内核能力](#自研-rust-内核与双内核架构)　·　[本地开发](#本地开发)　·　[架构与文档](#文档与交互实验)
+[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载体验](#下载与版本)　·　[核心特性](#核心特性)　·　[快速开始](#快速开始)　·　[双内核能力](#自研-rust-内核与双内核架构)　·　[本地开发](#本地开发)　·　[架构与文档](#文档与交互实验)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/night.png">
@@ -21,7 +21,7 @@
 
 ## 下载与版本
 
-> [稳定版下载（Latest）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[体验版与全部发布记录（v0.6.0-beta.3）](https://github.com/vsvnakers/HarborWing/releases)
+> [稳定版下载（Latest）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[体验版 v0.6.0-beta.4](https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.0-beta.4)　·　[全部发布记录](https://github.com/vsvnakers/HarborWing/releases)
 >
 > 项目是本地代理客户端，远程节点与订阅由你自行提供。所有 Windows x64 安装包均内置 Python 与代理内核，下载单个 EXE 即可直接运行，无需另装运行环境。
 
@@ -36,9 +36,15 @@
 
 ---
 
+## v0.6.0-beta.4 更新
+
+- **共用一台电脑上的多个代理**　可选自动避让、继承系统端口或固定端口。继承模式可在原代理退出后自动接回空闲端口，保留备用入口的现有连接。[查看适用条件](#与已有代理共用一台电脑)
+- **按需测速**　可单测一个节点，或先按地区和地址筛选再批量测速。支持取消任务，测速时仍可切换出口和修改设置。
+- **独立官网**　[请求路径与内核原理](https://vsvnakers.github.io/HarborWing/lab.html)和[移动端规则演示](https://vsvnakers.github.io/HarborWing/mobile.html)可直接在线使用，客户端不再附带教学页面。
+
 ## 核心特性
 
-- **双内核与自研 HarborWing Core（Rust）**：体验版内置约 **4.3 MiB** 的纯 Rust 代理内核，支持在「设置 → 代理内核」中随时与 Mihomo 切换，也提供完全不依赖 Mihomo 的独立单内核版。
+- **双内核与自研 HarborWing Core（Rust）**：体验版内置自研 Rust 代理内核，支持在「设置 → 代理内核」中随时与 Mihomo 切换，也提供完全不依赖 Mihomo 的独立单内核版。
 - **主流现代协议全覆盖**：Rust 内核原生实现 HTTP/SOCKS5、Shadowsocks（AEAD / 2022）、VMess AEAD、VLESS（含 Reality uTLS / Vision）、Trojan、Hysteria2（含 Salamander 混淆、端口跳跃、Brutal 拥塞控制与 QUIC GSO/GRO 优化），支持 TCP/UDP 转发、Fake-IP 与 DoH HTTP/2 连接池。
 - **多代理友好共存**：默认「跟随系统」模式只读继承本机代理及通配绕过规则，端口被占用时自动避让；开启/关闭系统代理具备所有权保护与冲突保留，不覆盖其他代理软件的配置。
 - **可视化分流与完整 Geo 数据库**：支持专属服务频道（如 Gemini / ChatGPT / Claude / 开发者服务）、按地区（`REGION:JP`）或指定节点（`N0`）路由、进程名分流（`proc:`）、远程规则集 24 小时自动刷新，以及可选完整 `geoip.dat` / `geosite.dat`（支持 SHA-256 校验安装）。
@@ -56,6 +62,20 @@
 4. **核对连接与托管应用**　在「流量与进程」实时查看每条连接的命中规则、出口节点与速率；需要让特定工具或 IDE 自动走代理时，在「应用托管」一键配置；需要接管全系统时，在概览单独开启系统代理或 TUN。
 
 ---
+
+### 与已有代理共用一台电脑
+
+设置中的「端口策略」决定 HarborWing 在本机监听哪个端口。「跟随系统」决定流量发往哪个上游。两个选项可以分别设置。
+
+| 端口策略 | 运行行为 |
+| --- | --- |
+| 自动避让（默认） | 优先使用填入的端口，默认 7890。遇到冲突先尝试上次成功的监听端口。 |
+| 继承系统端口 | 优先读取本机手动代理的回环端口，其次使用上次检测值。没有记录时使用填写的端口。 |
+| 固定端口 | 只使用指定端口。遇到占用或上游回环风险时提示冲突。 |
+
+例如原代理监听 7897，可以保留它并使用「跟随系统」。HarborWing 会另开入口，继续使用原代理和例外规则。准备接手时，先选好自己的远程节点，切换到本地代理，再关闭原代理。「继承系统端口」每两秒检查一次，连续空闲约四秒后会增加一个回环 TCP 入口转发到当前内核，原有连接仍走备用端口。系统代理设置不会因此改写，TUN 模式或启用了进程分流规则时不做自动接手。新入口的连接在进程分析中可能显示为工作台进程。如果已经将 7897 导入为本地上游，需先移除该上游以免转发回自己。重新尝试会重启当前代理。PAC 脚本不会转换成固定节点。
+
+在「代理节点」选择地区，再输入 IP、主机名或关键词，即可只测当前筛选结果，也可点单个节点的「测速」。地区按节点名称识别，测速记录 HTTPS 请求延迟和历次成功率。局部测速不会自动更换出口。可以随时停止测速，切换出口或编辑规则。节点池、内核或测试目标发生变化时，旧任务自动取消。设置中的「自动测速范围」独立控制定时任务。
 
 ## 自研 Rust 内核与双内核架构
 
@@ -126,7 +146,7 @@ python scripts/build_native.py
 | **Windows x64** | 完整桌面工作台（WebView2）、浏览器控制台、双内核与纯 Rust 单内核独立打包 |
 | **macOS Apple 芯片** | AppKit + WKWebView 桌面版，内置 HarborWing Core，支持菜单栏、跟随系统、本地代理、系统代理和实验性 utun 双栈接管，见下方构建说明 |
 | **Linux** | 安装 Python 3.11+、Tk、PyYAML 及对应内核后运行 `python3 HarborWing.pyw`（支持 `--web`） |
-| **移动端浏览器** | [移动端预览工具](docs/mobile.html) 支持规则匹配测试与请求流程演示（不接管设备流量） |
+| **移动端浏览器** | [移动端预览工具](https://vsvnakers.github.io/HarborWing/mobile.html) 支持规则匹配测试与请求流程演示（不接管设备流量） |
 
 ### macOS 桌面版
 
@@ -153,5 +173,5 @@ TUN 默认用当前网络的 DNS 地址处理进入隧道的常规 DNS 请求。
 
 ## 文档与交互实验
 
-- [交互实验与项目介绍页](docs/index.html)　·　[请求逐步讲解](docs/GUIDE.md)　·　[模块与架构说明](docs/ARCHITECTURE.md)
+- [官网与交互实验室](https://vsvnakers.github.io/HarborWing/)　·　[请求逐步讲解](docs/GUIDE.md)　·　[模块与架构说明](docs/ARCHITECTURE.md)
 - [自研内核设计与协议支持](https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md)　·　[第六阶段实测与验证](https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE6_RESULTS.md)　·　[Windows 发行流程](https://github.com/vsvnakers/HarborWing/blob/develop/docs/RELEASING.md)　·　[第三方组件与许可](THIRD_PARTY.md)

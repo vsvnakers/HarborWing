@@ -63,15 +63,17 @@ function init(){
  }
  $('settingsLink').innerHTML=icon('settings')+'设置';
  $('settingsLink').title='设置';
- $('guide').innerHTML=icon('book')+'原理实验室';$('guide').title='原理实验室';
+
  drawPowerDial(false);
  $('waves').innerHTML=Array.from({length:18},(_,i)=>'<path d="M -10 '+(225+i*5)+' C 150 '+(148+i*3)+' 240 '+(300-i*6)+' 380 '+(136+i*4)+' S 555 '+(30-i*5)+' 630 '+(48+i*5)+'" fill="none" stroke="currentColor" stroke-width="1" opacity="'+(.06+i*.003)+'"/>').join('');
- for(const field of ['port','target','automatic','auto','autoFast','fallback'])$(field).oninput=()=>settingsDirty=true;
+ for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback'])$(field).oninput=()=>{settingsDirty=true;portHint()};
  $('autostart').onchange=()=>send('autostart',{enabled:$('autostart').checked});
  $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules()};
  $('default').onchange=()=>{ruleDirty=true;$('matched').textContent=''};
  $('pattern').oninput=()=>$('matched').textContent='';
- $('query').oninput=$('sort').onchange=drawNodes;
+ for(const [code,label] of Object.entries(regionNames))$('autoRegion').add(new Option(label,code));
+ $('portMode').onchange=portHint;
+ $('speedArea').onchange=$('query').oninput=$('sort').onchange=drawNodes;
  $('filter').oninput=$('group').onchange=drawConnections;
  $('appScanQuery').oninput=drawAppScan;
  $('envAutoClear').onchange=()=>{
@@ -318,7 +320,7 @@ function updateStatusVisuals(running,mode){
 }
 function render(){
  if(state.lines===$('raw').value&&state.default===$('default').value)ruleDirty=false;
- if(state.target===$('target').value&&state.preferredPort===Number($('port').value)&&state.auto===$('auto').checked&&state.automatic===$('automatic').checked&&!!state.autoFast===$('autoFast').checked&&(state.fallback??true)===$('fallback').checked)settingsDirty=false;
+ if((state.portMode||'auto')===$('portMode').value&&(state.speedRegion||'')===$('autoRegion').value&&state.target===$('target').value&&state.preferredPort===Number($('port').value)&&state.auto===$('auto').checked&&state.automatic===$('automatic').checked&&!!state.autoFast===$('autoFast').checked&&(state.fallback??true)===$('fallback').checked)settingsDirty=false;
  const s=state,follow=s.mode==='follow';
  const node=s.nodes[s.active];
  const rust=s.engine==='rust';
@@ -330,7 +332,7 @@ function render(){
    $('dnsPort').value=s.dnsPort||1053;
    $('dnsDoh').value=s.doh||'';
  }
- $('dnsApply').disabled=s.busy||s.testing;
+ $('dnsApply').disabled=s.busy;
  $('engineStatus').textContent=(s.running?'运行中 · ':'已选择 · ')+(rust?'HarborWing Core':'Mihomo');
  $('engineM').setAttribute('aria-pressed',String(!rust));
  $('engineR').setAttribute('aria-pressed',String(rust));
@@ -340,8 +342,8 @@ function render(){
    (caps.windows?' ｜ Wintun '+(caps.driver?'已找到':'未找到')+' ｜ '+(caps.admin?'管理员会话':'普通会话，TUN 需管理员权限'):macDesktop?' ｜ macOS utun · 启用时授权':' ｜ 当前平台未启用 TUN');
  $('engineM').hidden=!!s.rustOnly;
  $('engineR').style.gridColumn=s.rustOnly?'1 / -1':'';
- $('engineM').disabled=s.rustOnly||s.busy||s.testing||!rust;
- $('engineR').disabled=s.busy||s.testing||rust||!s.rustAvailable;
+ $('engineM').disabled=s.rustOnly||s.busy||!rust;
+ $('engineR').disabled=s.busy||rust||!s.rustAvailable;
  $('engineNote').textContent=s.rustOnly?'独立版仅使用 HarborWing Core。未支持的节点会被拒绝，不会切换至其他内核。'+(macDesktop?'':'Windows TUN 需要管理员权限和 Wintun。'):s.rustAvailable?'切换内核会断开已有连接。Rust 已支持 SS/2022、VMess、VLESS（含 Reality uTLS / Vision）、Trojan、Hysteria2（含 Salamander / 端口跳跃 / Brutal）、进程与 GeoIP/GeoSite 分流。Windows 双栈 TUN 需管理员权限和 Wintun 驱动。':'当前安装缺少 Rust 内核，请先构建原生组件。';
  if(s.nodes.length){
    const failed=s.nodes.filter(n=>n.rustIssue).length;
@@ -356,7 +358,7 @@ function render(){
  $('online').textContent=(s.running?'转发已开启':'转发已关闭')+' · '+(rust?'Rust':'Mihomo');
  $('home').classList.toggle('off',!s.running);
  $('active').textContent=follow?'跟随系统':s.default==='PROXY'?(node?.name||'请选择节点'):actions[s.default];
- $('route').textContent=follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):'启动时自动读取系统代理'):modes[s.mode][0]+'   /   '+(s.health||'按规则分流')+(s.portShifted?' · 自动避让端口 '+s.port:'');
+ $('route').textContent=s.backupPort?'已自动接回 '+s.port+' · 保留备用入口 '+s.backupPort:follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):'启动时自动读取系统代理'):modes[s.mode][0]+'   /   '+(s.health||'按规则分流')+(s.portShifted?' · 自动避让端口 '+s.port:'');
  $('route').title=$('route').textContent;
  $('local').innerHTML=icon('copy',15)+'127.0.0.1:'+(s.port||s.preferredPort);
  $('local').disabled=!s.running;
@@ -376,7 +378,7 @@ function render(){
  $('recovery').hidden=!s.recovery;
  $('systemInfo').textContent=(s.upstream?'上游 · '+s.upstream+'   /   ':'')+(macDesktop?'菜单栏已就绪':tray?'托盘已注册':'当前使用任务栏')+'   /   '+(s.health||'代理变化每 4 秒检测一次');
  if(!ruleDirty){$('raw').value=s.lines||'';$('default').value=s.default;drawRules()}
- if(!settingsDirty){$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true}
+ if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true}
  $('autostart').checked=!!s.autostart;
  if(previousStart!==s.started){
     frozen=null;pause=false;$('pause').textContent='暂停刷新';oldSample=null;history=[];previousStart=s.started;
@@ -388,6 +390,7 @@ function render(){
  if(gs)gs.innerHTML=(s.geoStatus||[]).map(g=>'<span class="tag '+(g.installed?'green':'')+'">'+esc(g.label)+' · '+(g.installed?(g.count.toLocaleString('zh-CN')+' 条'):'内置精简版')+'</span>').join('');
  const rsl=$('ruleSourceList');
  if(rsl)rsl.innerHTML=(s.ruleSources||[]).map(r=>'<div class="item wrap"><span class="'+(r.enabled?'tag green':'tag')+'">'+esc(actionLabel(r.action)||r.action)+'</span><span><strong>'+esc(r.name)+'</strong><br><small>'+esc(r.domain)+' · '+r.count+' 条'+(r.updated?' · '+new Date(r.updated*1000).toLocaleString():'')+'</small></span><button class="right" data-do="rsToggle" data-arg="'+esc(r.id)+'">'+(r.enabled?'已启用':'已停用')+'</button><button data-do="rsAuto" data-arg="'+esc(r.id)+'">'+(r.auto?'24h自动更新':'手动')+'</button><button data-do="rsRefresh" data-arg="'+esc(r.id)+'">更新</button><button class="bare" data-do="rsRemove" data-arg="'+esc(r.id)+'">删除</button></div>').join('')||'<p class="small">暂无远程规则集订阅。点击右上角「＋ 添加远程规则集」即可添加自动更新规则源。</p>';
+ portHint();regionChoices();
  paintTheme();applyAppearance();fillActionSelect();clock();drawChannels();drawNodes();drawApps();drawLogs();
 }
 const channelGlyphs={gemini:'spark',openai:'chat',claude:'brain',ai:'layers'};
@@ -451,9 +454,46 @@ function drawChannels(){
    sel.onchange=()=>send('channel',{action:'update',id:sel.dataset.chExit,exit:sel.value});
  });
 }
+function portHint(){
+ const mode=$('portMode').value;
+ const live=state.running?'当前监听 '+state.port+' · ':'';
+ const detail=mode==='inherit'?'原端口 '+(state.inheritedPort||'尚未检测到')+(state.autoReclaim?'，空闲约 4 秒后自动接回，仍作为上游时保持避让。':'，优先使用检测到的本机代理端口。TUN 或进程分流下需手动重试。'):
+   mode==='fixed'?'端口冲突时提示并保留原配置。':'优先使用指定端口，冲突时复用上次可用端口。';
+ $('portHint').textContent=live+(state.backupPort?'已自动接回，原有连接继续使用 '+state.backupPort+'。':detail+(state.portShifted?' 目标端口 '+state.portTarget+'。':''));
+ $('retryPort').hidden=!state.running||!!state.backupPort||(!state.portShifted&&mode!=='inherit');
+ $('retryPort').disabled=state.busy||settingsDirty;
+ $('retryPort').title=settingsDirty?'请先保存设置':'重新读取可用端口并重启当前代理';
+}
+function regionChoices(){
+ const el=$('speedArea'), value=el.value;
+ const choices=(state.regions||[]).map(r=>[r.code,r.label+' ('+r.indices.length+')']);
+ if(value&&!choices.some(([code])=>code===value))choices.push([value,(regionNames[value]||value)+' (0)']);
+ const key=JSON.stringify(choices);
+ if(el.dataset.key===key)return;
+ el.dataset.key=key;
+ el.replaceChildren(new Option('全部地区',''),...choices.map(([code,label])=>new Option(label,code)));
+ el.value=value;
+}
+function delayClass(d){
+ return 'delay-pill '+(d>0?(d<120?'fast':d<280?'mid':'slow'):d===-1?'slow':'');
+}
+function delayText(d){return d>0?d+' ms':d===-1?'超时':'未测速'}
+function updateDelay(m){
+ state.delays[m.index]=m.delay;
+ state.speedDone=m.speedDone;
+ if(page!=='nodes')return;
+ const pill=$('nodeDelay'+m.index);
+ if(pill){pill.textContent=delayText(m.delay);pill.className=delayClass(m.delay)}
+ $('nodeCount').textContent=progressText();
+}
+function progressText(){
+ return (state.speedScope||'')+'测速中 '+state.speedDone+' / '+state.speedTotal+'　·　可继续切换节点和修改设置';
+}
 function filtered(){
+ const area=$('speedArea').value;
+ const members=new Set((state.regions||[]).find(r=>r.code===area)?.indices||[]);
  const terms=$('query').value.trim().toLowerCase().split(/\s+/);
- const list=state.nodes.map((n,i)=>({...n,i,d:state.delays[i]})).filter(n=>terms.every(q=>(n.name+' '+n.type+' '+n.server+':'+n.port).toLowerCase().includes(q)));
+ const list=state.nodes.map((n,i)=>({...n,i,d:state.delays[i]})).filter(n=>(!area||members.has(n.i))&&terms.every(q=>(n.name+' '+n.type+' '+n.server+':'+n.port).toLowerCase().includes(q)));
  if($('sort').selectedIndex===1)list.sort((a,b)=>(a.d>0?a.d:Infinity)-(b.d>0?b.d:Infinity));
  if($('sort').selectedIndex===2)list.sort((a,b)=>a.name.localeCompare(b.name));
  return list;
@@ -464,11 +504,12 @@ function nodeScore(n){
 }
 function drawNodes(){
  const list=filtered();
- $('nodeCount').textContent=(state.testing?'测速中 '+Object.keys(state.delays).length+' / '+state.nodes.length:'显示 '+list.length+' / '+state.nodes.length)+'　·　选择节点将启用 PROXY 默认出口，必要时会重连';
+ const scoped=$('speedArea').value||$('query').value.trim();
+ $('speedButton').textContent=state.testing?'停止测速':scoped?'测速筛选结果 ('+list.length+')':'全部测速';
+ $('speedButton').disabled=!state.testing&&!list.length;
+ $('nodeCount').textContent=state.testing?progressText():'显示 '+list.length+' / '+state.nodes.length+'　·　选择节点将启用 PROXY 默认出口，必要时会重连';
  $('nodeGrid').innerHTML=list.map(n=>{
     const selected=n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY';
-    const dCls=n.d>0?(n.d<120?'fast':(n.d<280?'mid':'slow')):(n.d===-1?'slow':'');
-    const dTxt=n.d>0?n.d+' ms':n.d===-1?'超时':'未测速';
     const h=(state.nodeHealth||{})[String(n.i)];
     let stab='';
     if(h&&h.total>0){
@@ -476,7 +517,7 @@ function drawNodes(){
       const sTxt=h.loss===0?'稳定 100%':(h.loss<=30?'稳定 '+(100-h.loss)+'%':'丢包 '+h.loss+'%');
       stab='<span class="delay-pill '+sCls+'" title="最近 '+h.total+' 次探测成功 '+h.ok+' 次">'+sTxt+'</span>';
     }
-    return '<article class="node '+(selected?'selected':'')+'"><div class="row"><span class="tag">'+esc(n.type.toUpperCase())+'</span><span class="right row" style="gap:6px">'+stab+'<span class="delay-pill '+dCls+'">'+dTxt+'</span></span></div><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3><span class="small">'+esc(n.server)+':'+n.port+'</span>'+(n.rustIssue?'<small class="rust-warning">Rust · '+esc(n.rustIssue)+'</small>':'')+'<div class="row">'+btn('select',selected?'当前出口':'使用',selected?'primary':'',n.i)+btn('rename','改名','bare right',n.i)+btn('remove','移除','bare',n.i)+'</div></article>';
+    return '<article class="node '+(selected?'selected':'')+'"><div class="row"><span class="tag">'+esc(n.type.toUpperCase())+'</span><span class="right row" style="gap:6px">'+stab+'<span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span></span></div><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3><span class="small">'+esc(n.server)+':'+n.port+'</span>'+(n.rustIssue?'<small class="rust-warning">Rust · '+esc(n.rustIssue)+'</small>':'')+'<div class="row wrap">'+btn('select',selected?'当前出口':'使用',selected?'primary':'',n.i)+(state.testing?'':btn('testOne','测速','bare',n.i))+btn('rename','改名','bare right',n.i)+btn('remove','移除','bare',n.i)+'</div></article>';
  }).join('')||empty('nodes',state.nodes.length?'无匹配节点':'尚未添加节点','支持订阅、链接或配置文件。跟随系统时无需导入节点。','<button data-page="subs" class="primary">前往导入</button>');
 }
 function connRuleTarget(r,group){
@@ -638,7 +679,14 @@ function click(op,i){
  case 'scanClients':$('clientScanList').innerHTML='<p class="small">正在扫描本机代理客户端配置…</p>';send('scanClients');break;
  case 'importClientNodes':send('importClient',{id:i,saveUrl:false});break;
  case 'importClientSub':send('importClient',{id:i,saveUrl:true});break;
- case 'guide':case 'restore':case 'speed':case 'importSystem':case 'geoUpdate':send(op);break;
+ case 'testOne':send('speed',{indices:[Number(i)]});break;
+ case 'speed':{
+   if(state.testing){send('speed',{cancel:true});break}
+   const region=$('speedArea').value;
+   send('speed',region||$('query').value.trim()?{region,indices:filtered().map(n=>n.i)}:{});
+   break;
+ }
+ case 'restore':case 'importSystem':case 'geoUpdate':send(op);break;
  case 'addRuleSource':{
    modal('添加远程规则集（自动更新）',
      '<label class="small">规则集名称</label><input id="rsName" maxlength="40" placeholder="例如：国内直连补充 / 广告拦截">'
@@ -662,7 +710,7 @@ function click(op,i){
    if(i==='start')choose(state.mode);
    else if(i==='restore')send('restore');
    else if(i==='rotate')send('rotate',{scope:'main'});
-   else if(i==='speed')send('speed');
+   else if(i==='speed')click('speed');
    else if(i==='preset_cn')send('rulePreset',{preset:'cn_smart'});
    else if(i==='go_subs')go('subs');
    break;
@@ -683,7 +731,7 @@ function click(op,i){
  case 'addAppModal':{
    const routeOpts='<option value="NONE">不单独添加规则（跟随全局分流）</option>'+exitOptionsHtml('',false);
    modal('手动添加托管软件',
-     '<label class="small">软件路径（支持 .exe 程序或 .lnk 快捷方式，直接粘贴路径即可）</label><input id="ahPath" placeholder="例如：C:\\...\\Antigravity.exe 或桌面 .lnk 路径">'
+     '<label class="small">软件路径（支持 .exe 程序或 .lnk 快捷方式，直接粘贴路径即可）</label><input id="ahPath" placeholder="粘贴应用程序或桌面快捷方式的路径">'
      +'<label class="small">显示名称（留空自动取文件名）</label><input id="ahName" maxlength="60" placeholder="例如：Antigravity">'
      +'<label class="check"><input type="checkbox" id="ahEnv" checked>自动注入代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）</label>'
      +'<label class="check"><input type="checkbox" id="ahChrome" checked>同时附加 Chromium / Electron 的 --proxy-server 参数</label>'
@@ -750,7 +798,7 @@ function click(op,i){
  case 'delete':lines.splice(i,1);updateRules(lines);break;
  case 'ruleSet':send('ruleSet',{text:$('ruleSetInput').value,action:$('action').value});break;
  case 'saveRules':send('rules',rules());break;
- case 'saveSettings':send('settings',{port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked});break;
+ case 'retryPort':case 'saveSettings':send('settings',{retryPort:op==='retryPort',portMode:$('portMode').value,speedRegion:$('autoRegion').value,port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked});break;
  case 'quickRule':
    if(i&&i.action&&i.target)send('quickRule',{action:i.action,target:i.target});break;
  case 'pickRuleExit':
@@ -807,6 +855,18 @@ function checkView(){
  if($('dnsSettings').hidden||$('nativeMetrics').children.length!==8||$('dnsMode').value!=='fake-ip')throw Error('Rust metrics');
  $('dnsPort').value='5300';$('dnsDoh').value='https://dns.example/dns-query';render();
  if($('dnsDoh').value!=='https://dns.example/dns-query'||$('dnsPort').value!=='5300'||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('DNS layout');
+ state={...state,delays:{},portMode:'inherit',inheritedPort:18888,portShifted:true,portTarget:18888,speedRegion:'JP',
+   nodes:['香港','日本'].map((name,i)=>({name,type:'http',server:'192.0.2.'+(i+1),port:8181})),
+   regions:[{code:'JP',label:'日本',indices:[1]}]};
+ render();
+ if($('autoRegion').value!=='JP'||!$('portHint').textContent.includes('18888'))throw Error('settings inheritance');
+ go('nodes');$('speedArea').value='JP';$('query').value='192.0.2.2';drawNodes();
+ if(filtered().length!==1||filtered()[0].i!==1||!$('speedButton').textContent.includes('(1)'))throw Error('scope');
+ state.testing=true;state.speedDone=0;state.speedTotal=1;render();
+ const pill=$('nodeDelay1');updateDelay({index:1,delay:42,speedDone:1});
+ if(!pill||pill!==$('nodeDelay1')||pill.textContent!=='42 ms')throw Error('live delay');
+ if($('speedButton').textContent!=='停止测速'||$('dnsApply').disabled)throw Error('background probe');
+ $('query').value='';$('speedArea').value='';
  state=original;render();
  const saved=$('raw').value;
  $('pattern').value='test.example.org';click('addRule');
@@ -848,7 +908,7 @@ host?.addEventListener('message',({data:m})=>{
    break;
  case 'stats':stats(m);break;
  case 'wallpaper':wallpaperUri=m.data||'';applyAppearance();break;
- case 'delay':state.delays[m.index]=m.delay;if(page==='nodes')drawNodes();break;
+ case 'delay':updateDelay(m);break;
  case 'notice':
    logs.unshift(m);logs.length=Math.min(logs.length,300);drawLogs();
    if(!testing&&(m.kind==='error'||logs.length>1))toast(m.message,m.kind==='error');break;

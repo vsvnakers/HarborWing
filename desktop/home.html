@@ -11,7 +11,7 @@
 <div class="brand-text"><strong>HarborWing</strong><small id="brandState">准备就绪</small></div>
 </div>
 <nav id="nav"></nav>
-<div class="foot"><button data-do="guide" id="guide"></button><button data-page="settings" id="settingsLink"></button><div id="trayInfo"></div></div>
+<div class="foot"><button data-page="settings" id="settingsLink"></button><div id="trayInfo"></div></div>
 </aside>
 <main>
 <header><h1 id="title">概览</h1><span id="status">正在读取</span><div class="right" id="tools"></div></header>
@@ -43,8 +43,8 @@
 <div class="row wrap"><h3>专用分流频道</h3><span class="small">为 Gemini、ChatGPT、Claude 或自定义网站单独指定地区或具体节点（双内核通用）</span><button data-do="addChannel" class="right">＋ 自定义频道</button></div>
 <div id="channelGrid" class="channel-grid"></div>
 </article>
-<div class="row wrap"><input id="query" placeholder="搜索节点、地址或协议    Ctrl + F" type="search"><select id="sort"><option>默认顺序</option><option>延迟优先</option><option>按名称</option></select>
-<button data-do="speed" class="right">全部测速</button><button data-do="fast">选最快</button><button class="primary" data-page="subs">＋ 添加节点</button></div>
+<div class="row wrap"><input id="query" placeholder="搜索节点、地址或协议    Ctrl + F" type="search"><select id="speedArea" aria-label="按节点名称识别地区" title="根据节点名称识别地区，可结合地址搜索"><option value="">全部地区</option></select><select id="sort"><option>默认顺序</option><option>延迟优先</option><option>按名称</option></select>
+<button id="speedButton" data-do="speed" class="right">全部测速</button><button data-do="fast">选最快</button><button class="primary" data-page="subs">＋ 添加节点</button></div>
 <p id="nodeCount"></p><div id="nodeGrid" class="grid"></div>
 </section>
 <section hidden id="subs">
@@ -110,8 +110,11 @@
 <p>留空使用系统解析。仅用于真实查询，Fake-IP 合成记录不访问上游。解析器域名首次连接需系统解析。</p>
 <p>此开关仅控制本机 TCP / UDP 监听。TUN 内部仍会处理 DNS。请在应用中单独指定此解析器。Fake-IP 需配合本内核转发，普通模式会向系统解析器查询域名。</p>
 </section></article><article><h3>网络与自动化</h3><p>设置保存在当前用户账户下。运行中修改网络参数可能重连。</p>
-<div class="field"><label for="port">本地端口</label><input id="port" type="number" min="1" max="65535"></div>
+<div class="field"><label for="portMode">端口策略</label><select id="portMode"><option value="auto">自动避让</option><option value="inherit">继承系统端口</option><option value="fixed">固定端口</option></select></div>
+<div class="row wrap"><span class="small" id="portHint"></span><button class="bare" data-do="retryPort" id="retryPort">重新尝试</button></div>
+<div class="field"><label for="port">首选 / 备用端口</label><input id="port" type="number" min="1" max="65535"></div>
 <div class="field"><label for="target">HTTPS 测速地址</label><input id="target" type="url"></div>
+<div class="field"><label for="autoRegion">自动测速范围</label><select id="autoRegion"><option value="">全部地区</option></select></div>
 <label class="check"><input type="checkbox" id="auto">每 5 分钟自动测速，最多同时测试 5 个节点</label>
 <label class="check"><input type="checkbox" id="automatic">连续两次探测失败后自动切换备用节点</label>
 <label class="check"><input type="checkbox" id="autoFast">定期自动优选最快最稳节点（稳定度加权，类似 url-test）</label>

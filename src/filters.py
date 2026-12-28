@@ -198,6 +198,7 @@ def normalize(value):
             if not name or any(c in name for c in ",/\\:\t\r\n") or len(name) > 128:
                 raise ValueError("请输入不含路径和逗号的进程文件名，例如 proc:chrome.exe")
             return f"proc:{name}"
+    if low=="<local>": return low
     if low.startswith("keyword:") and re.fullmatch(r"[a-z0-9._-]{1,128}",low[8:]):
         return low
     if low in ("network:tcp","network:udp"): return low
@@ -346,7 +347,8 @@ def preview(text,raw,default):
         return None,default,target
     host=host_of(raw)
     for line,action,pattern in parse_rules(text):
-        if pattern.startswith("keyword:"): hit=pattern[8:] in host
+        if pattern=="<local>": hit="." not in host and ":" not in host
+        elif pattern.startswith("keyword:"): hit=pattern[8:] in host
         elif pattern.startswith(("proc:", "geoip:", "geosite:", "port:", "network:")):
             hit = False
             if pattern.startswith("geoip:"):
@@ -377,7 +379,9 @@ def compile_rules(lines, actions, nodes=(), delays=None, stats=None):
     result=[]
     for _,action,pattern in parse_rules(lines):
         target=resolve_exit(action, actions, nodes, delays=delays, stats=stats, strict=True)
-        if pattern.startswith(("keyword:","port:","network:")):
+        if pattern=="<local>":
+            result.append(f"DOMAIN-REGEX,^[^.]+$,{target}")
+        elif pattern.startswith(("keyword:","port:","network:")):
             prefix,value=pattern.split(":",1)
             kind={"keyword":"DOMAIN-KEYWORD","port":"DST-PORT","network":"NETWORK"}[prefix]
             result.append(f"{kind},{value},{target}")

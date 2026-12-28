@@ -130,18 +130,18 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
   <!-- HERO -->
   <section class="hero">
     <div class="badge"><i></i>开源 Windows 双内核代理工作台 · Rust 自研内核 + Mihomo 兼容模式</div>
-    <h1>轻巧、透明、可控的现代网络代理工作台</h1>
-    <p>HarborWing 专为 Windows 设计，内置自研 <strong>HarborWing Core（Rust）</strong> 与 <strong>Mihomo</strong> 双内核：支持 VLESS Reality / Vision、Hysteria2（跳端口 / Brutal / Salamander）、AI 专用分流频道、双栈 TUN 虚拟网卡，以及 6 套预设 UI 风格与自定义毛玻璃背景壁纸。</p>
+    <h1>管理代理，也看懂每一次请求</h1>
+    <p>在桌面或本机浏览器中选择节点、配置分流并观察实时连接。想知道流量去了哪里？打开交互实验室，沿着一条请求查看 DNS、规则匹配、内核转发和远端连接。</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">⬇ 下载 Windows 独立版</a>
-      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener">⭐ 查看 GitHub 仓库</a>
-      <a class="btn btn-ghost" href="lab.html">🧪 打开在线原理实验室</a>
+      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">下载正式版</a>
+      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing/releases" target="_blank" rel="noopener">查看双内核体验版</a>
+      <a class="btn btn-ghost" href="lab.html">打开原理实验室 →</a>
     </div>
     <div class="hero-metrics">
-      <div class="hm"><b>4.20 MiB</b><span>自研 Rust 内核体积（仅为 Mihomo 约 1/8）</span></div>
-      <div class="hm"><b>~1.6 MiB</b><span>空闲私有内存占用，全天挂机零负担</span></div>
-      <div class="hm"><b>1.19×</b><span>VLESS Reality + Vision 吞吐领先表现</span></div>
-      <div class="hm"><b>0 泄漏</b><span>15 分钟高压混合测试结束连接严格归零</span></div>
+      <div class="hm"><b>01</b><span>应用发起请求</span></div>
+      <div class="hm"><b>02</b><span>本机入口与 DNS</span></div>
+      <div class="hm"><b>03</b><span>内核匹配分流规则</span></div>
+      <div class="hm"><b>04</b><span>直连、代理或拦截</span></div>
     </div>
   </section>
 
@@ -170,14 +170,14 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
     <div class="sec-title">
       <div>
         <h2>核心特性</h2>
-        <p>从底层自研 Rust 协议栈到桌面细节体验，兼顾强悍性能与小白友好度。</p>
+        <p>以下功能以双内核体验版为例，各平台与发行版本的功能有所不同。</p>
       </div>
     </div>
     <div class="grid">
       <article class="card">
         <div class="card-ico">⚡</div>
-        <h3>双内核无缝切换</h3>
-        <p>默认保留 Mihomo 保证全面兼容，同时内置纯 Rust 编写的 <strong>HarborWing Core</strong>，体积仅 4.2 MiB、冷启动 57 ms，设置页一键切换。</p>
+        <h3>按需切换内核</h3>
+        <p>默认保留 Mihomo 保证全面兼容，同时内置纯 Rust 编写的 <strong>HarborWing Core</strong>，可在设置页切换。</p>
       </article>
       <article class="card">
         <div class="card-ico">🔐</div>
@@ -191,8 +191,8 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
       </article>
       <article class="card">
         <div class="card-ico">🛡️</div>
-        <h3>双栈 TUN + Fake-IP + 防断网</h3>
-        <p>纯 Rust <code>smoltcp</code> IPv4/IPv6 虚拟网卡协议栈、Fake-IP 读写锁并发加速、SNI 嗅探兜底、物理网卡防回环与退出自动清理路由，异常退出不搞断本机网络。</p>
+        <h3>双栈 TUN 与 Fake-IP</h3>
+        <p>纯 Rust <code>smoltcp</code> IPv4/IPv6 虚拟网卡协议栈、Fake-IP 读写锁并发加速、SNI 嗅探兜底、物理网卡防回环与退出自动清理路由。启用 TUN 需要管理员权限，会改变路由和 DNS。</p>
       </article>
       <article class="card">
         <div class="card-ico">🧭</div>
@@ -211,8 +211,8 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
   <section id="bench">
     <div class="sec-title">
       <div>
-        <h2>HarborWing Core (Rust) vs Mihomo 本机对照</h2>
-        <p>Windows 同机配对交替测试结果（详尽方法与原始报告见仓库内 <code>docs/PHASE2~4_RESULTS.md</code>）。</p>
+        <h2>早期版本的本机测试</h2>
+        <p>下表记录了 Windows 回环测试，数据随版本、硬件和负载变化。详见<a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE4_RESULTS.md">实验报告</a>。</p>
       </div>
     </div>
     <div class="table-card">
@@ -222,10 +222,10 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
         </thead>
         <tbody>
           <tr><td>内核二进制体积</td><td><strong>4.20 MiB</strong></td><td>33.02 MiB</td><td>轻量约 8 倍，零外部运行时依赖</td></tr>
-          <tr><td>冷启动耗时</td><td><strong>56.6 ms</strong></td><td>742.9 ms</td><td>切换节点、改规则几乎瞬间生效</td></tr>
-          <tr><td>空闲私有内存</td><td><strong>1.58 MiB</strong></td><td>22.22 MiB</td><td>无 GC 内存驻留，笔记本省电不卡顿</td></tr>
+          <tr><td>冷启动耗时</td><td><strong>56.6 ms</strong></td><td>742.9 ms</td><td>内核冷启动时间</td></tr>
+          <tr><td>空闲私有内存</td><td><strong>1.58 MiB</strong></td><td>22.22 MiB</td><td>仅统计内核进程</td></tr>
           <tr><td>VLESS Reality + Vision 吞吐</td><td><strong>80.68 MiB/s</strong></td><td>75.94 MiB/s</td><td>配对比值 1.19×，零双重加密直通</td></tr>
-          <tr><td>15 分钟混合压测残留连接</td><td><strong>0 条泄漏</strong></td><td>10 条残留</td><td>Rust RAII 自动回收，长跑更耐用</td></tr>
+          <tr><td>15 分钟混合压测残留连接</td><td><strong>0 条残留</strong></td><td>10 条残留</td><td>测试结束时的连接快照</td></tr>
         </tbody>
       </table>
     </div>
@@ -269,8 +269,8 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
       <a href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">最新发布版本</a>
       <a href="lab.html">在线原理实验室</a>
       <a href="mobile.html">随身规则台</a>
-      <a href="ARCHITECTURE.md">架构文档</a>
-      <a href="CORE.md">自研内核设计</a>
+      <a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/ARCHITECTURE.md">架构文档</a>
+      <a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md">自研内核设计</a>
     </div>
     <div>HarborWing · 仅用于合法合规的网络学习、开发调试与代理管理</div>
   </footer>

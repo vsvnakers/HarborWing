@@ -532,6 +532,21 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
         finally:
             s.close()
 
+    @unittest.skipUnless(b.WINDOWS, "Windows exclusive bind")
+    def test_port_selection_without_windows_tables(self):
+        import socket
+        with patch.object(inherit, "_win_port_in_table", return_value=None):
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                with self.subTest(kind=kind), socket.socket(socket.AF_INET, kind) as other:
+                    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    other.bind(("0.0.0.0", 0))
+                    if kind == socket.SOCK_STREAM:
+                        other.listen(1)
+                    port = other.getsockname()[1]
+                    self.assertNotEqual(inherit.available_port(port), port)
+                    self.assertEqual(inherit.available_port(port, owned={port}), port)
+                self.assertEqual(inherit.available_port(port), port)
+
     async def test_migrate_scan_and_import_other_clients(self):
         import json, migrate
         with tempfile.TemporaryDirectory() as td:
@@ -540,7 +555,7 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
             verge = root / "verge"
             (verge / "profiles").mkdir(parents=True)
             (verge / "profiles.yaml").write_text(
-                "items:\n  - uid: p1\n    name: MyVergeSub\n    file: p1.yaml\n    url: https://sub.example.org/api/v1?token=secret-token-xyz\n",
+                "items:\n  - uid: p1\n    name: MyVergeSub\n    file: p1.yaml\n    url: https://sub.example.org/api/v1?token=mock-xyz\n",
                 encoding="utf8",
             )
             (verge / "profiles" / "p1.yaml").write_text(
@@ -562,7 +577,7 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(items), 2)
             # Zero secret URLs or local paths may appear in public scan output
             dumped = json.dumps(items, ensure_ascii=False)
-            self.assertNotIn("secret-token-xyz", dumped)
+            self.assertNotIn("mock-xyz", dumped)
             self.assertNotIn("hidden", dumped)
             self.assertNotIn(str(root), dumped)
             self.assertEqual({x["app"] for x in items}, {"Clash Verge Rev", "FlClash"})

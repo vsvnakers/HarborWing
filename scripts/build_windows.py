@@ -17,9 +17,9 @@ RUST_ONLY="--rust-only" in sys.argv
 FLAVOR="rust-only" if RUST_ONLY else ""
 BUILD=ROOT/"build"/FLAVOR
 DIST=ROOT/"dist"/FLAVOR
-FILES=["HarborWing.pyw","native/windows/HarborWing.ico","README.md","THIRD_PARTY.md"]
+FILES=["HarborWing.pyw","native/windows/HarborWing.ico","THIRD_PARTY.md"]
 FILES+=["src/"+f+".py" for f in "wing panel app service cores diagnose apphost geodata migrate ranking processes bridge appearance engine filters monitor nodes rule_ui health inherit tray".split()]
-FILES+=["docs/"+f for f in "GUIDE.md CORE.md PHASE2_RESULTS.md ARCHITECTURE.md harbor.png dashboard.png night.png mobile.html mobile.js index.html lab.html theme.js lab.js".split()]
+FILES+=["docs/harbor.png"]
 FILES+=["desktop/"+f for f in "home.html shell.css shell.js browser.js icons.js".split()]
 def build():
     if sys.platform!="win32" or sys.version_info[:2]!=(3,12) or sys.maxsize<2**32:

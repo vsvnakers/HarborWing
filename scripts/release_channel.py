@@ -77,6 +77,14 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
+    if tag == "v0.6.0-beta.4":
+        notes += """
+### 本次更新
+
+- 设置中可选自动避让、继承系统端口或固定端口。继承模式下，原端口空闲约 4 秒后自动接回 TCP 入口，保留备用端口的现有连接。原端口仍用作上游、启用 TUN 或进程规则时不自动接手。
+- 保留系统代理的分协议配置与更多绕过规则。新增按地区、搜索结果和单节点测速，支持取消，测速时可继续切换出口。
+- 教学页面移至[官方网站](https://vsvnakers.github.io/HarborWing/)和[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)，不再随客户端打包。
+"""
     if beta:
         notes += """
 ### 体验版说明
@@ -109,6 +117,14 @@ TUN 需要管理员权限和可信 Wintun 驱动。反馈时请移除订阅、�
         current = api(url)
         if current["tag_name"] == old["tag_name"] and list(eligible([current], tag)):
             api(url, "-X", "DELETE")
+    published = [r for r in api("releases?per_page=100") if not r["draft"]]
+    for r in published:
+        print("Published:", r["tag_name"], "preview" if r["prerelease"] else "stable")
+        if r["tag_name"] == tag:
+            for asset in r["assets"]:
+                print(asset["browser_download_url"], asset["size"])
+    if not any(r["tag_name"] == tag for r in published) or list(eligible(published, tag)):
+        raise RuntimeError("Release channel verification failed")
     print(result["html_url"])
 
 

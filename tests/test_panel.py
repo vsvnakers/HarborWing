@@ -24,6 +24,16 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         await self.web.listen(0)
         self.web.service.state()
 
+    async def test_probe_delta_and_fresh_tab(self):
+        since = self.web.serial
+        self.web.publish(dict(event="delay", index=1, delay=57, speedDone=1))
+        _, raw = await self.request(dict(cmd="poll", since=since))
+        self.assertEqual([e["event"] for e in json.loads(raw)["events"]], ["delay"])
+        _, raw = await self.request(dict(cmd="poll", since=0))
+        state = next(e for e in json.loads(raw)["events"] if e["event"] == "state")
+        self.assertEqual(state["speedDone"], 1)
+        self.assertEqual(state["delays"]["1"], 57)
+
     async def request(self, msg=None, path="/api", **headers):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.web.port)
         data = json.dumps(msg).encode()
