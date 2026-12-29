@@ -82,3 +82,309 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         w.close()
         await w.wait_closed()
         self.assertIn(b"/after",hits[-1])
+
+    async def test_node_stats_and_autofast(self):
+        stats=health.NodeStats(window=4)
+        for d in (60,None,60,None): stats.record(1,d)
+        for d in (110,115,105,110): stats.record(2,d)
+        s1=stats.summary(1)
+        s2=stats.summary(2)
+        self.assertEqual(s1["loss"],50)
+        self.assertEqual(s2["loss"],0)
+        # Flaky node 1 (60ms + 50% loss penalty) must score worse than stable node 2 (110ms).
+        self.assertGreater(stats.score(1,60),stats.score(2,110))
+
+        class Core:
+            async def delay(self,index,target): return [220,60,110][index]
+        guard=health.Guard(Core(),0,3,"https://example.org",stats=stats,auto_fast=True)
+        guard.next_fast=0
+        with patch.object(health,"select") as switch:
+            msg=await guard.check(1000)
+            self.assertIn("自动优选",msg)
+            self.assertEqual(guard.active,2)
+            switch.assert_called_once_with(guard.core,2)
+
+    async def test_quick_rule_and_autostart_mocked(self):
+        import service
+        events=[]
+        with patch.object(bridge,"load",return_value={}),patch.object(bridge,"save") as saved,patch.object(bridge,"autostart_get",return_value=False):
+            svc=service.Service(events.append)
+            await svc.action(dict(cmd="quickRule",action="DIRECT",target="proc:WeChat.exe"))
+            self.assertTrue(svc.data["lines"].startswith("DIRECT proc:WeChat.exe"))
+            saved.assert_called()
+            # Duplicate quickRule stays single at top
+            await svc.action(dict(cmd="quickRule",action="DIRECT",target="proc:WeChat.exe"))
+            self.assertEqual(svc.data["lines"].splitlines().count("DIRECT proc:WeChat.exe"),1)
+            with self.assertRaises(ValueError):
+                await svc.action(dict(cmd="quickRule",action="INVALID",target="example.com"))
+
+        fake_reg={}
+        class FakeKey:
+            def __enter__(self): return self
+            def __exit__(self,*a): return False
+        def fake_read(k,name): return fake_reg.get(name)
+        def fake_write(k,name,val):
+            if val is None: fake_reg.pop(name,None)
+            else: fake_reg[name]=val
+        if bridge.WINDOWS:
+            with patch.object(bridge.winreg,"OpenKey",return_value=FakeKey()),\
+                 patch.object(bridge,"read",side_effect=fake_read),\
+                 patch.object(bridge,"write",side_effect=fake_write):
+                self.assertFalse(bridge.autostart_get())
+                self.assertTrue(bridge.autostart_set(True))
+                self.assertTrue(bridge.autostart_get())
+                self.assertFalse(bridge.autostart_set(False))
+                self.assertFalse(bridge.autostart_get())
+
+    async def test_appearance_presets_and_custom_wallpaper(self):
+        import pathlib, tempfile, service
+        tiny_png="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            pref=root/"appearance.txt"
+            app_file=root/"appearance.json"
+            wp_file=root/"wallpaper.img"
+            events=[]
+            with patch.object(service,"PREF",pref),\
+                 patch.object(service,"APPEARANCE_FILE",app_file),\
+                 patch.object(service,"WALLPAPER_FILE",wp_file),\
+                 patch.object(bridge,"load",return_value={}),\
+                 patch.object(bridge,"autostart_get",return_value=False):
+                svc=service.Service(events.append)
+                await svc.action(dict(cmd="appearance",style="aurora",bgPreset="mesh",radius="round",bgOpacity=72,bgBlur=12,cardOpacity=78))
+                self.assertEqual(svc.appearance["style"],"aurora")
+                self.assertEqual(svc.appearance["bgPreset"],"mesh")
+                self.assertEqual(svc.appearance["radius"],"round")
+                self.assertEqual(svc.appearance["bgOpacity"],72)
+
+                # Valid PNG wallpaper upload
+                await svc.action(dict(cmd="appearance",bgData=tiny_png))
+                self.assertTrue(wp_file.is_file())
+                self.assertTrue(svc.appearance["hasBg"])
+                self.assertEqual(svc.appearance["bgPreset"],"custom")
+                self.assertTrue(any(e.get("event")=="wallpaper" and e.get("data")==tiny_png for e in events))
+
+                # Reload into a new Service instance preserves style & wallpaper
+                events2=[]
+                svc2=service.Service(events2.append)
+                self.assertEqual(svc2.appearance["style"],"aurora")
+                self.assertTrue(svc2.appearance["hasBg"])
+                self.assertEqual(svc2.wallpaper_uri,tiny_png)
+
+                # Reject spoofed magic bytes and disallowed SVG data URI
+                with self.assertRaises(ValueError):
+                    await svc2.action(dict(cmd="appearance",bgData="data:image/png;base64,aGVsbG8="))
+                with self.assertRaises(ValueError):
+                    await svc2.action(dict(cmd="appearance",bgData="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="))
+                with self.assertRaises(ValueError):
+                    await svc2.action(dict(cmd="appearance",style="nonexistent"))
+
+                # Clear and reset remove wallpaper cleanly
+                await svc2.action(dict(cmd="appearance",clearBg=True))
+                self.assertFalse(wp_file.exists())
+                self.assertFalse(svc2.appearance["hasBg"])
+                self.assertEqual(svc2.appearance["bgPreset"],"none")
+                await svc2.action(dict(cmd="appearance",reset=True))
+                self.assertEqual(svc2.appearance["style"],"harbor")
+
+    async def test_multi_node_and_region_routing(self):
+        import filters, service, cores
+        sample_nodes=[
+            {"name":"🇭🇰 香港-01","type":"http","server":"127.0.0.1","port":10001},
+            {"name":"🇯🇵 日本-东京-01","type":"http","server":"127.0.0.1","port":10002},
+            {"name":"🇯🇵 日本-大阪-02","type":"http","server":"127.0.0.1","port":10003},
+            {"name":"🇺🇸 美国-洛杉矶","type":"http","server":"127.0.0.1","port":10004},
+            {"name":"Focus-Desktop-Test","type":"http","server":"127.0.0.1","port":10005},
+        ]
+        # Verify region detection and word-boundary protection (Focus != US, Desktop != DE)
+        regs={r["code"]:r["indices"] for r in filters.available_regions(sample_nodes)}
+        self.assertEqual(regs,{"HK":[0],"JP":[1,2],"US":[3]})
+        self.assertIsNone(filters.node_region("Focus-Desktop-Test"))
+
+        # Verify stability-weighted region selection picks Osaka (95ms, 0% loss) over Tokyo (50ms, 50% loss)
+        stats=health.NodeStats(window=4)
+        for d in (50,None,50,None): stats.record(1,d)
+        for d in (95,95,95,95): stats.record(2,d)
+        delays={0:30,1:50,2:95,3:160}
+        self.assertEqual(filters.resolve_region("JP",sample_nodes,delays=delays,stats=stats),2)
+
+        # Verify config compilation for N<idx>, REGION:<CODE>, and channels
+        chs=[{"id":"gemini","name":"Gemini","preset":"gemini","domains":"","exit":"REGION:US","enabled":True}]
+        lines="REGION:JP youtube.com\nN0 bilibili.com\nREGION:US proc:Discord.exe"
+        cfg=bridge.config(sample_nodes,0,bridge.freeport(),"DIRECT",lines,channels=chs,delays=delays,stats=stats)
+        self.assertIn("DOMAIN-SUFFIX,gemini.google.com,N3",cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,youtube.com,N2",cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,bilibili.com,N0",cfg["rules"])
+        self.assertIn("PROCESS-NAME,Discord.exe,N3",cfg["rules"])
+
+        # Verify human-readable preview_detail
+        p_ch=filters.preview_detail(lines,"https://gemini.google.com/app","DIRECT",channels=chs,nodes=sample_nodes,delays=delays,stats=stats)
+        self.assertIn("美国-洛杉矶",p_ch)
+        self.assertIn("Gemini 频道",p_ch)
+        p_reg=filters.preview_detail(lines,"https://www.youtube.com/watch","DIRECT",channels=chs,nodes=sample_nodes,delays=delays,stats=stats)
+        self.assertIn("日本-大阪-02",p_reg)
+
+        # Verify Service quickRule & node removal re-indexing
+        with patch.object(bridge,"load",return_value={}),patch.object(bridge,"save"),patch.object(bridge,"autostart_get",return_value=False):
+            svc=service.Service(lambda *_:None)
+            svc.data["nodes"]=[dict(n) for n in sample_nodes]
+            svc.data["lines"]="N0 first.test\nN2 third.test\nREGION:JP yt.test"
+            await svc.action(dict(cmd="quickRule",action="REGION:US",target="openai.com"))
+            self.assertTrue(svc.data["lines"].startswith("REGION:US openai.com"))
+            await svc.action(dict(cmd="remove",i=0))
+            self.assertIn("PROXY first.test",svc.data["lines"])
+            self.assertIn("N1 third.test",svc.data["lines"])
+            self.assertIn("REGION:JP yt.test",svc.data["lines"])
+
+        # Real RustCore E2E: two domains simultaneously route to two DIFFERENT upstream proxy servers!
+        if cores.rust_binary():
+            seen={"jp":0,"us":0}
+            async def make_proxy(tag):
+                async def handler(r,w):
+                    try:
+                        await r.readuntil(b"\r\n\r\n")
+                        seen[tag]+=1
+                        body=f"FROM-{tag}".encode()
+                        w.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()+body)
+                        await w.drain()
+                    finally: w.close()
+                srv=await asyncio.start_server(handler,"127.0.0.1",0)
+                self.addAsyncCleanup(srv.wait_closed)
+                self.addCleanup(srv.close)
+                return srv.sockets[0].getsockname()[1]
+            p_jp=await make_proxy("jp")
+            p_us=await make_proxy("us")
+            e2e_nodes=[
+                {"name":"🇯🇵 日本节点","type":"http","server":"127.0.0.1","port":p_jp},
+                {"name":"🇺🇸 美国节点","type":"http","server":"127.0.0.1","port":p_us},
+            ]
+            mix=bridge.freeport()
+            e2e_cfg=bridge.config(e2e_nodes,0,mix,"DIRECT","REGION:JP alpha.test\nN1 beta.test")
+            core=cores.RustCore()
+            self.addAsyncCleanup(core.stop)
+            await core.start(e2e_cfg)
+            async def fetch(host):
+                r,w=await asyncio.open_connection("127.0.0.1",mix)
+                w.write(f"GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                await w.drain()
+                data=await asyncio.wait_for(r.read(2048),5)
+                w.close(); await w.wait_closed()
+                return data
+            r1=await fetch("alpha.test")
+            r2=await fetch("beta.test")
+            self.assertIn(b"FROM-jp",r1)
+            self.assertIn(b"FROM-us",r2)
+            self.assertEqual((seen["jp"],seen["us"]),(1,1))
+
+    async def test_rust_per_request_fallback_and_host_cooldown(self):
+        import cores
+        if not cores.rust_binary():
+            self.skipTest("Rust core not built")
+        counts={"us1_blocked":0,"us1_ok":0,"us2":0,"jp":0}
+
+        async def make_connect_proxy(tag, fail_host=None):
+            async def handler(r,w):
+                try:
+                    head=await r.readuntil(b"\r\n\r\n")
+                    first=head.splitlines()[0].decode("ascii","ignore")
+                    if fail_host and fail_host in first:
+                        counts["us1_blocked"]+=1
+                        w.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        await w.drain()
+                        return
+                    if tag=="us1": counts["us1_ok"]+=1
+                    else: counts[tag]+=1
+                    w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    await w.drain()
+                    ping=await asyncio.wait_for(r.read(64),3)
+                    w.write(f"VIA-{tag}:".encode()+ping)
+                    await w.drain()
+                finally: w.close()
+            srv=await asyncio.start_server(handler,"127.0.0.1",0)
+            self.addAsyncCleanup(srv.wait_closed)
+            self.addCleanup(srv.close)
+            return srv.sockets[0].getsockname()[1]
+
+        p_us1=await make_connect_proxy("us1",fail_host="blocked.test")
+        p_jp=await make_connect_proxy("jp")
+        p_us2=await make_connect_proxy("us2")
+        pool=[
+            {"name":"🇺🇸 美国-01","type":"http","server":"127.0.0.1","port":p_us1},
+            {"name":"🇯🇵 日本-01","type":"http","server":"127.0.0.1","port":p_jp},
+            {"name":"🇺🇸 美国-02","type":"http","server":"127.0.0.1","port":p_us2},
+        ]
+        mix=bridge.freeport()
+        cfg=bridge.config(pool,0,mix,"PROXY","")
+        cfg["fallback"]=True
+        cfg["node-regions"]=["US","JP","US"]
+        core=cores.RustCore()
+        self.addAsyncCleanup(core.stop)
+        await core.start(cfg)
+
+        async def tunnel(host):
+            r,w=await asyncio.open_connection("127.0.0.1",mix)
+            w.write(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+            await w.drain()
+            resp=await asyncio.wait_for(r.readuntil(b"\r\n\r\n"),5)
+            self.assertIn(b"200",resp)
+            w.write(b"HI")
+            await w.drain()
+            body=await asyncio.wait_for(r.read(128),5)
+            w.close(); await w.wait_closed()
+            return body
+
+        # 1st call to blocked.test: fails on us1 -> transparently recovers on same-region peer us2!
+        b1=await tunnel("blocked.test")
+        self.assertEqual(b1,b"VIA-us2:HI")
+        self.assertEqual(counts["us1_blocked"],1)
+        self.assertEqual(counts["us2"],1)
+        self.assertEqual(counts["jp"],0)
+
+        # 2nd call to blocked.test: skips cooling us1 immediately (0 new hits on us1!)
+        b2=await tunnel("blocked.test")
+        self.assertEqual(b2,b"VIA-us2:HI")
+        self.assertEqual(counts["us1_blocked"],1)
+        self.assertEqual(counts["us2"],2)
+
+        # Other host (ok.test) still uses primary us1 normally!
+        b3=await tunnel("ok.test")
+        self.assertEqual(b3,b"VIA-us1:HI")
+        self.assertEqual(counts["us1_ok"],1)
+
+        m=await core.metrics()
+        self.assertGreaterEqual(m["fallbackAttempts"],1)
+        self.assertGreaterEqual(m["fallbackRecovered"],1)
+
+    async def test_rotate_ip_diagnose_and_rule_presets(self):
+        import diagnose, service
+        sample_nodes=[
+            {"name":"🇺🇸 美国-01","type":"http","server":"127.0.0.1","port":10001},
+            {"name":"🇯🇵 日本-01","type":"http","server":"127.0.0.1","port":10002},
+            {"name":"🇺🇸 美国-02","type":"http","server":"127.0.0.1","port":10003},
+        ]
+        # Same-region peer preferred over closer non-US index
+        nxt,same=diagnose.pick_next_node(sample_nodes,0,{0:180,1:50,2:140})
+        self.assertEqual((nxt,same),(2,True))
+
+        events=[]
+        with patch.object(bridge,"load",return_value={}),patch.object(bridge,"save"),patch.object(bridge,"autostart_get",return_value=False):
+            svc=service.Service(events.append)
+            svc.data["nodes"]=[dict(n) for n in sample_nodes]
+            # Rule preset
+            await svc.action(dict(cmd="rulePreset",preset="cn_smart"))
+            self.assertIn("DIRECT geoip:cn",svc.data["lines"])
+            self.assertEqual(svc.data["default"],"PROXY")
+            await svc.action(dict(cmd="rulePreset",preset="ai_light"))
+            self.assertEqual(svc.data["default"],"DIRECT")
+            self.assertIn("PROXY geosite:gemini",svc.data["lines"])
+            # Rotate channel
+            await svc.action(dict(cmd="rotate",scope="channel",id="gemini"))
+            gem=next(c for c in svc.data["channels"] if c["id"]=="gemini")
+            self.assertTrue(gem["enabled"])
+            self.assertEqual(gem["exit"],"N2")
+            # Diagnose while stopped returns 5 structured checks with start fix
+            await svc.action(dict(cmd="diagnose"))
+            diag=next(e for e in events if e.get("event")=="diagnose")
+            self.assertEqual(len(diag["items"]),5)
+            self.assertEqual(diag["overall"],"error")
+            self.assertEqual(diag["items"][0]["fix"]["op"],"start")

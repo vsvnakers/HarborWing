@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -10,6 +11,7 @@ using Microsoft.Web.WebView2.Core;
 
 class WingView : Form {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle,int key,ref int value,int size);
     WebView2 view=new WebView2();
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
@@ -32,11 +34,80 @@ class WingView : Form {
     TrayData tray;
     int taskbar=RegisterWindowMessage("TaskbarCreated");
     ContextMenuStrip menu=new ContextMenuStrip();
-    bool trayLive;
+    bool trayLive, quitting;
     EventWaitHandle restore;
+    Icon iconOn, iconTun, iconOff;
+    string trayState="off";
+    static Icon BuildCircularStatusIcon(Image bird, Color ring, Color dotColor, Color fillTop, Color fillBot, bool active){
+        const int S=64;
+        using(var bmp=new Bitmap(S,S)){
+            using(var g=Graphics.FromImage(bmp)){
+                g.SmoothingMode=SmoothingMode.AntiAlias;
+                g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+                if(bird!=null){
+                    // Outer status ring matching the in-app circular brand orb
+                    using(var pen=new Pen(ring,active?4.6f:3.4f)){
+                        g.DrawEllipse(pen,3.5f,3.5f,S-7f,S-7f);
+                    }
+                    // Circular clipped HarborWing bird emblem in the center
+                    var inner=new RectangleF(7f,7f,S-14f,S-14f);
+                    var state=g.Save();
+                    using(var clip=new GraphicsPath()){
+                        clip.AddEllipse(inner);
+                        g.SetClip(clip);
+                        g.DrawImage(bird,inner);
+                        if(!active){
+                            using(var dim=new SolidBrush(Color.FromArgb(115,15,23,42))){
+                                g.FillEllipse(dim,inner);
+                            }
+                        }
+                    }
+                    g.Restore(state);
+                }else{
+                    using(var bg=new LinearGradientBrush(new Rectangle(4,4,S-8,S-8),fillTop,fillBot,LinearGradientMode.ForwardDiagonal)){
+                        g.FillEllipse(bg,4,4,S-8,S-8);
+                    }
+                    using(var pen=new Pen(ring,active?4.6f:3.6f)){
+                        g.DrawEllipse(pen,5f,5f,S-10f,S-10f);
+                    }
+                    using(var p=new Pen(active?Color.White:Color.FromArgb(205,216,230),4.6f)){
+                        p.StartCap=LineCap.Round; p.EndCap=LineCap.Round;
+                        g.DrawArc(p,19f,19f,26f,26f,-55f,290f);
+                        g.DrawLine(p,32f,15f,32f,30f);
+                    }
+                }
+                // Bottom-right status indicator dot
+                var dotRect=new RectangleF(S-20f,S-20f,15f,15f);
+                using(var rim=new SolidBrush(Color.FromArgb(10,22,40))){
+                    g.FillEllipse(rim,dotRect.X-2.5f,dotRect.Y-2.5f,dotRect.Width+5f,dotRect.Height+5f);
+                }
+                using(var dot=new SolidBrush(dotColor)){
+                    g.FillEllipse(dot,dotRect);
+                }
+            }
+            IntPtr h=bmp.GetHicon();
+            try{return (Icon)Icon.FromHandle(h).Clone();}
+            finally{DestroyIcon(h);}
+        }
+    }
+    void ApplyStatusIcon(string st){
+        trayState=st;
+        Icon chosen=st=="tun"?iconTun:(st=="on"?iconOn:iconOff);
+        if(chosen==null)return;
+        Icon=chosen;
+        if(trayLive){
+            tray.icon=chosen.Handle;
+            tray.tip=st=="tun"?"HarborWing · TUN 运行中":(st=="on"?"HarborWing · 代理运行中":"HarborWing · 已停止");
+            Shell_NotifyIcon(1,ref tray);
+        }
+    }
     void RegisterTray(){
+        Icon chosen=trayState=="tun"?iconTun:(trayState=="on"?iconOn:iconOff);
         tray.size=Marshal.SizeOf(typeof(TrayData));tray.hwnd=Handle;tray.id=1;tray.flags=7;
-        tray.callback=0x8001;tray.icon=Icon.Handle;tray.tip="HarborWing · 双击打开，右键菜单";
+        tray.callback=0x8001;tray.icon=(chosen??Icon).Handle;
+        tray.tip=trayState=="on"?"HarborWing · 代理运行中":"HarborWing · 双击打开，右键菜单";
         trayLive=Shell_NotifyIcon(0,ref tray);
         if(!trayLive && !Visible)RestoreView();
         Post(trayLive?"{\"tray\":true}":"{\"tray\":false}");
@@ -70,7 +141,17 @@ class WingView : Form {
     }
     WingView(bool testing){
         test=testing;
-        Text="HarborWing"; Icon=new Icon(Path.Combine(dir,"native/windows/HarborWing.ico"));
+        Image bird=null;
+        string birdPath=Path.Combine(dir,"docs","harbor.png");
+        if(File.Exists(birdPath)){
+            try{using(var fs=File.OpenRead(birdPath))bird=Image.FromStream(fs);}catch{}
+        }
+        try{
+            iconOn=BuildCircularStatusIcon(bird,Color.FromArgb(52,211,153),Color.FromArgb(16,185,129),Color.FromArgb(14,116,144),Color.FromArgb(5,150,105),true);
+            iconTun=BuildCircularStatusIcon(bird,Color.FromArgb(56,189,248),Color.FromArgb(56,189,248),Color.FromArgb(29,78,216),Color.FromArgb(14,165,233),true);
+            iconOff=BuildCircularStatusIcon(bird,Color.FromArgb(148,163,184),Color.FromArgb(100,116,139),Color.FromArgb(51,65,85),Color.FromArgb(30,41,59),false);
+        }finally{if(bird!=null)bird.Dispose();}
+        Text="HarborWing"; Icon=iconOff;
         StartPosition=FormStartPosition.CenterScreen;
         var area=Screen.PrimaryScreen.WorkingArea;
         MinimumSize=new Size(Math.Min(860,area.Width),Math.Min(600,area.Height));
@@ -83,10 +164,19 @@ class WingView : Form {
         menu.Items.Add("打开工作台",null,(s,e)=>RestoreView());
         menu.Items.Add("流量与进程",null,(s,e)=>{RestoreView();Post("{\"page\":\"connections\"}");});
         menu.Items.Add("启动 / 停止",null,(s,e)=>{RestoreView();Post("{\"trigger\":\"toggle\"}");});
-        menu.Items.Add("退出 HarborWing",null,(s,e)=>Close());
+        menu.Items.Add("退出 HarborWing",null,(s,e)=>{quitting=true;Close();});
+        FormClosing+=(s,e)=>{
+            if(!test && !quitting && trayLive && e.CloseReason==CloseReason.UserClosing){
+                e.Cancel=true;
+                Hide();
+            }
+        };
         FormClosed+=(s,e)=>{
             if(trayLive)Shell_NotifyIcon(2,ref tray);
             if(restore!=null)restore.Dispose();
+            if(iconOn!=null)iconOn.Dispose();
+            if(iconTun!=null)iconTun.Dispose();
+            if(iconOff!=null)iconOff.Dispose();
             menu.Dispose();view.Dispose();
         };
         Shown+=async(s,e)=>{
@@ -119,6 +209,8 @@ class WingView : Form {
                     }else if(msg=="night"||msg=="day"){
                         int dark=msg=="night"?1:0;
                         DwmSetWindowAttribute(Handle,20,ref dark,4);
+                    }else if(msg=="status:on"||msg=="status:tun"||msg=="status:off"){
+                        ApplyStatusIcon(msg.Substring(7));
                     }else if(msg=="minimize"){WindowState=FormWindowState.Minimized;}
                     else if(msg=="hide"){if(trayLive)Hide();else WindowState=FormWindowState.Minimized;}
                     else if((msg=="passed"||msg=="captureDark") && test){
@@ -149,7 +241,7 @@ class WingView : Form {
                 string line=data;
                 BeginInvoke(new Action(()=>Post(line)));
             }
-            BeginInvoke(new Action(Close));
+            BeginInvoke(new Action(()=>{quitting=true;Close();}));
         }catch(Exception){}
     }
 }

@@ -1,0 +1,140 @@
+"""Publish a verified draft. Never delete tags, drafts, foreign versions or the other channel."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+def gh(*args):
+    return subprocess.check_output(["gh", *args])
+
+
+def api(route, *args):
+    raw = gh("api", "repos/{owner}/{repo}/" + route, *args)
+    return json.loads(raw) if raw.strip() else None
+
+
+def version(tag):
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?", tag)
+    return tuple(int(x or 0) for x in match.groups()) if match else None
+
+
+def eligible(releases, tag):
+    beta = "-beta." in tag
+    for item in releases:
+        old = item["tag_name"]
+        if (not item["draft"] and item["prerelease"] == beta and version(old)
+                and ("-beta." in old) == beta and version(old) < version(tag)):
+            yield item
+
+
+def verify(release, files):
+    if {a["name"] for a in release["assets"]} != set(files):
+        raise RuntimeError("Unexpected assets")
+    for asset in release["assets"]:
+        data = gh("api", "-H", "Accept: application/octet-stream", asset["url"])
+        if hashlib.sha256(data).digest() != files[asset["name"]]:
+            raise RuntimeError("Asset mismatch: " + asset["name"])
+
+
+def main():
+    tag = os.environ["VERSION"]
+    sha = os.environ["GITHUB_SHA"]
+    beta = "-beta." in tag
+    branch = "develop" if beta else "main"
+    if not version(tag) or os.environ["GITHUB_REF_NAME"] != branch:
+        raise RuntimeError("Invalid release target")
+    if api("commits/" + branch)["sha"] != sha:
+        raise RuntimeError("Branch changed during the build")
+    paths = sorted(Path("artifacts").iterdir())
+    expected = {"HarborWing-" + prefix + mode + ".exe"
+                for mode in ("Desktop", "Web") for prefix in ("", "Core-")}
+    expected.update({"SHA256SUMS.txt", "mihomo-v1.19.20-source.zip", "Mihomo-LICENSE.txt",
+                     "THIRD_PARTY.md", "WebView2-LICENSE.txt", "Rust-NOTICES.txt"})
+    if {p.name for p in paths} != expected:
+        raise RuntimeError("Incomplete package")
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS.txt"], cwd="artifacts", check=True)
+    files = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in paths}
+    releases = api("releases?per_page=100")
+    if any(r["tag_name"] == tag or (
+            not r["draft"] and r["prerelease"] == beta and version(r["tag_name"])
+            and version(r["tag_name"]) >= version(tag)) for r in releases):
+        raise RuntimeError("Existing tag, draft or newer version. Inspect before retrying.")
+    if any(ref["ref"] == "refs/tags/" + tag for ref in api("git/matching-refs/tags/" + tag)):
+        raise RuntimeError("Tag already exists")
+    previous = api("releases/latest")["tag_name"] if beta else None
+    notes = """### Windows x64 · 下载一个 EXE 即可
+
+| 入口 | 双内核 | 仅自研 Rust 内核 |
+| --- | --- | --- |
+| 桌面版 | HarborWing-Desktop.exe | HarborWing-Core-Desktop.exe |
+| 网页版 | HarborWing-Web.exe | HarborWing-Core-Web.exe |
+
+无需安装 Python 或另配内核。双内核默认使用 Mihomo，可切换 HarborWing Core。
+支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
+文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
+"""
+    if tag == "v0.6.1":
+        notes += """
+### v0.6.1 更新
+
+- **界面与交互升级**：概览新增默认出口三段快捷切换、平滑贝塞尔实时流量曲线、活跃延迟徽章与侧边栏实时速率卡；节点页新增地区快筛药丸、协议分色标签、三格信号强度条、紧凑网格视图切换、整卡点击切节点与流光测速进度条；连接页新增 KPI 统计栏与单行防折行优化。
+- **转发吞吐与稳定性优化**：优化 Shadowsocks AEAD / SS-2022 读写分片合并与 64 KiB 边界对齐，消除 1–4 字节尾帧拆包；合并 VMess UDP 请求头与首包写出并加固边界裁剪。
+- **多代理共存与实用体验**：包含自动避让 / 继承系统端口与空闲接回、按地区/单节点按需测速、本机代理配置一键迁移、关闭窗口最小化到托盘以及应用原图标无感托管。
+"""
+    elif tag == "v0.6.0-beta.4":
+        notes += """
+### 本次更新
+
+- 设置中可选自动避让、继承系统端口或固定端口。继承模式下，原端口空闲约 4 秒后自动接回 TCP 入口，保留备用端口的现有连接。原端口仍用作上游、启用 TUN 或进程规则时不自动接手。
+- 保留系统代理的分协议配置与更多绕过规则。新增按地区、搜索结果和单节点测速，支持取消，测速时可继续切换出口。
+- 教学页面移至[官方网站](https://vsvnakers.github.io/HarborWing/)和[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)，不再随客户端打包。
+"""
+    if beta:
+        notes += """
+### 体验版说明
+
+使用独立的 Preview 配置目录。推荐先用本地代理模式。
+Hysteria2 持续吞吐仍有波动，Windows 进程分流和 TUN 仍需更多真机验证。
+TUN 需要管理员权限和可信 Wintun 驱动。反馈时请移除订阅、令牌和个人路径。
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        note = Path(folder) / "notes.md"
+        note.write_text(notes, encoding="utf8")
+        gh("release", "create", tag, *map(str, paths), "--draft", "--target", sha,
+           "--title", "HarborWing " + tag + " · Windows x64", "--notes-file", str(note),
+           *(["--prerelease"] if beta else []))
+    draft = next(r for r in api("releases?per_page=100") if r["tag_name"] == tag and r["draft"])
+    if draft["target_commitish"] != sha or draft["prerelease"] != beta:
+        raise RuntimeError("Unexpected draft target")
+    verify(draft, files)
+    route = "releases/" + str(draft["id"])
+    if api("commits/" + branch)["sha"] != sha:
+        raise RuntimeError("Branch moved before publication")
+    result = api(route, "-X", "PATCH", "-F", "draft=false", "-F", "prerelease=" + str(beta).lower(),
+                 "-f", "make_latest=" + str(not beta).lower())
+    if result["draft"] or result["prerelease"] != beta or api("commits/" + tag)["sha"] != sha:
+        raise RuntimeError("Release verification failed")
+    if api("releases/latest")["tag_name"] != (previous if beta else tag):
+        raise RuntimeError("Latest check failed")
+    for old in eligible(releases, tag):
+        url = "releases/" + str(old["id"])
+        current = api(url)
+        if current["tag_name"] == old["tag_name"] and list(eligible([current], tag)):
+            api(url, "-X", "DELETE")
+    published = [r for r in api("releases?per_page=100") if not r["draft"]]
+    for r in published:
+        print("Published:", r["tag_name"], "preview" if r["prerelease"] else "stable")
+        if r["tag_name"] == tag:
+            for asset in r["assets"]:
+                print(asset["browser_download_url"], asset["size"])
+    if not any(r["tag_name"] == tag for r in published) or list(eligible(published, tag)):
+        raise RuntimeError("Release channel verification failed")
+    print(result["html_url"])
+
+
+if __name__ == "__main__":
+    main()

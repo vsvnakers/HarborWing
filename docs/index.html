@@ -1,55 +1,294 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="harbor.png"><link rel="apple-touch-icon" href="harbor.png"><title>一次请求的旅程 · HarborWing</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="HarborWing — 双内核轻量 Windows 网络代理工作台：自研 Rust 高性能内核 + Mihomo 兼容模式，支持 VLESS Reality/Vision、Hysteria2、AI 专用分流频道与自定义外观壁纸。">
+<link rel="icon" href="harbor.png">
+<link rel="apple-touch-icon" href="harbor.png">
+<title>HarborWing · 双内核轻量网络代理工作台</title>
 <style>
-*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.8 "Segoe UI","Microsoft YaHei",sans-serif;--bg:#f2f5fa;--paper:#fff;--ink:#182c46;--dim:#526782;--line:#d4deea;--sea:#00786c;--blue:#395cc8;--orange:#b5521c}
-body.night{--bg:#0d1725;--paper:#152439;--ink:#ecf3ff;--dim:#aec0d6;--line:#36475c;--sea:#57dfc4;--blue:#9cbaff;--orange:#ffb37d}
-nav,aside{position:fixed;top:0;height:100vh;overflow:auto;width:200px;padding:34px 20px;background:var(--paper);border-right:1px solid var(--line)}aside{right:0;width:222px;border-left:1px solid var(--line);font-size:13px;color:var(--dim)}nav a{display:block;padding:9px 0;font-size:14px}a,small{color:var(--sea);text-decoration:none;font-weight:650}small{letter-spacing:2px}nav strong{display:block;font-size:21px;margin-bottom:32px}aside b{display:block;color:var(--ink);margin-top:16px}main{margin:0 222px 0 200px;padding:40px clamp(16px,3vw,55px) 90px}article{max-width:1120px;margin:auto}h1{font-size:clamp(30px,3.4vw,52px);letter-spacing:-1px;line-height:1.2;margin:12px 0}h2{margin:42px 0 14px;line-height:1.4}p{margin:10px 0 16px}header p,.dim{color:var(--dim)}section,.card{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:20px;margin:14px 0}button,select,input{font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);padding:6px 12px;border-radius:8px;cursor:pointer;accent-color:var(--sea)}button:hover,select:hover{border-color:var(--sea)}.primary{background:var(--sea);color:var(--paper)}.bar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.bar label{font-size:13px;color:var(--dim)}.scroll{overflow:auto}svg{display:block;width:100%;min-width:660px;font:14px "Microsoft YaHei",sans-serif}svg text{fill:var(--ink)}.node rect{fill:var(--bg);stroke:var(--line)}.node.on rect{stroke:var(--sea);stroke-width:2.5}.node.on text{fill:var(--sea);font-weight:bold}.node{cursor:pointer}.path{fill:none;stroke:var(--line);stroke-width:2.5}.flow{stroke:var(--sea);stroke-width:3;stroke-dasharray:7 5;animation:flow .8s linear infinite}.paused .flow{animation-play-state:paused}@keyframes flow{to{stroke-dashoffset:-24}}.return{stroke:var(--blue)}.deny{stroke:var(--orange)}.desc{padding:14px 18px;border-left:4px solid var(--sea);background:var(--bg);min-height:112px;margin:14px 0}.desc b{color:var(--sea)}#seek{flex:1;min-width:100px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.grid .card{margin:0}code,pre{font:14px/1.65 Consolas,monospace;color:var(--blue);overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}td,th{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:10px}th{color:var(--sea)}#time{font-size:22px;color:var(--sea)}footer{margin-top:36px;color:var(--dim)}@media(max-width:1150px){nav{position:static;width:auto;height:auto;display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:12px}nav strong{margin:0}main{margin-left:0}}@media(max-width:840px){#scene svg,#dns,#layers,#timeline,#followMap{min-width:540px}nav strong img{display:none!important}nav{gap:8px 14px}nav a{padding:3px 0}nav strong{font-size:17px}input,select,button{min-height:42px;font-size:16px}aside{position:static;width:auto;height:auto;columns:2}main{margin:0;padding-top:20px}.grid{grid-template-columns:1fr}section{padding:12px}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.flow{animation:none}}
-</style></head><body>
-<nav><strong><img alt="" src="harbor.png" width="38" style="display:block;border-radius:10px;margin-bottom:8px">HarborWing</strong><a href="#route">01　请求路径</a><a href="#wire">02　逐层拆包</a><a href="#tun">03　虚拟网卡</a><a href="#delay">04　延迟实验</a><a href="#debug">05　实测与排错</a><a href="mobile.html">随身规则台 ↗</a><select id="theme" aria-label="外观"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></nav>
-<main><article>
-<header><small>NETWORK LAB　 /　 01　 /　 路径与时序</small><h1>一次请求的旅程</h1><p>从浏览器访问 <code>https://store.example.org/cart</code> 开始。跟着一个请求，观察谁解析域名、谁建立连接、哪些信息能被中间节点看到。全页离线模拟，不会发送网络请求。</p></header>
-<section><small>默认启动　/　跟随系统</small><p>假设 Windows 已把请求交给 127.0.0.1:9321。打开工作台时，它读取这条设置，把 9321 作为上游，自己监听 7890。原有应用仍连接 9321。只有显式选择工作台端口的应用才会多经过一层。切换下方按钮，观察哪一段能被工作台统计。</p>
-<div class="bar"><button id="oldPath">沿用原应用设置</button><button id="newPath">应用指定 7890</button></div>
-<div class="scroll"><svg id="followMap" viewBox="0 0 820 164" aria-label="跟随系统模式与原应用路径对比"></svg></div><div id="followText" class="dim"></div></section>
-<h2 id="route">01　请求在哪一步改变方向？</h2>
-<section id="scene" class="paused">
-<div class="bar"><label>入口 <select id="mode"><option>本地代理</option><option>系统代理</option><option>TUN</option></select></label><label>规则结果 <select id="routeMode"><option>PROXY</option><option>DIRECT</option><option>BLOCK</option></select></label><label>远程协议 <select id="protocol"><option>HTTP CONNECT</option><option>SOCKS5</option><option>Trojan + TLS</option></select></label></div>
-<div class="scroll"><svg id="map" viewBox="0 0 850 330" role="img" aria-label="从应用到远程节点与目标网站的动态路径"><g id="links"></g><g id="stations"></g><circle id="packet" r="6" fill="var(--sea)" stroke="var(--paper)" stroke-width="2"/></svg></div>
-<div class="bar"><button id="play" class="primary">播放</button><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重置</button><input id="seek" aria-label="定位步骤" type="range" min="0" value="0"><select id="rate" aria-label="速度"><option value="1">1×</option><option value=".5">0.5×</option><option value="2">2×</option></select></div>
-<div class="desc" aria-live="polite"><b id="step"></b><div id="explain"></div></div>
-<div class="dim">青色为正向，蓝色为返回，橙色为拒绝。点图中方框可跳到相关步骤。聚焦图后用 ← → 单步，空格播放或暂停。每步时长仅为了便于阅读。</div></section>
-<div class="grid"><div class="card"><small>控制面</small><h3>启动前就完成的工作</h3>订阅下载 → 解析节点字段 → 去重 → 保存加密配置。启动时将所选行映射成 N0、N1 等内部名称，按顺序生成 DOMAIN-SUFFIX，最后追加 MATCH。普通网页请求不必经过订阅服务器。</div><div class="card"><small>数据面</small><h3>每条连接都要做的工作</h3>入口取得目标 → 规则选择出口 → 出口拨号 → 双向转发。工作台通过本地管理接口读统计，网页正文无需交给 Python 界面。测速使用独立内核，对节点逐个发起请求。</div></div>
-<h2 id="wire">02　同一个请求，三段连接</h2>
-<section><p>下面以明文 HTTP 上游、全新的 TCP 连接为例。图中端口和地址只用于教学。每段 TCP 有自己的序列号、拥塞窗口和重传状态。</p>
-<div class="scroll"><table><thead><tr><th>位置</th><th>连接与首批字节</th><th>这一层知道什么</th></tr></thead><tbody>
-<tr><td>应用 → 本地</td><td><code>127.0.0.1:51000 → 127.0.0.1:7890</code><br>CONNECT store.example.org:443</td><td>应用知道完整 URL。本地内核看到域名和端口。</td></tr>
-<tr><td>本地 → 节点</td><td><code>192.0.2.8:51001 → 198.51.100.7:8080</code><br>重新构造 CONNECT</td><td>上游获知目标。明文 HTTP 代理不会为这一段额外加密，不能把敏感认证头暴露给不可信链路。</td></tr>
-<tr><td>节点 → 网站</td><td><code>198.51.100.7:53002 → 203.0.113.9:443</code><br>TCP 建连后传递 TLS 字节</td><td>网站通常看到最后一跳的公网出口。NAT 还可能改写源地址和端口。</td></tr></tbody></table></div>
-<p>点击下面的层，查看这一层在何处终止。这里切换到外层也加密的 Trojan 示例。</p>
-<div class="scroll"><svg id="layers" viewBox="0 0 820 180" aria-label="外层 TLS、节点协议、网站 TLS 和 HTTP 的嵌套关系"></svg></div><div id="layerInfo" class="desc"></div>
-<p>一个 <code>200 Connection Established</code> 只说明代理接受了隧道。浏览器接着发送 TLS ClientHello，验证服务器证书，协商密钥。完成后才在加密通道内发送 <code>GET /cart</code>。目标仍可能返回 404。普通转发模式无须给浏览器安装本地根证书。</p>
-<p>Python 教学内核的 <code>pump</code> 每次最多读取 64 KiB。若读取 100 MiB/s 而写出只有 10 MiB/s，忽略背压就会每秒积压约 90 MiB。<code>await drain()</code> 让写缓冲有机会下降。回程独立执行，不能先等整个请求流关闭才开始读响应。桌面版的实际搬运由外部内核负责。</p></section>
-<h2 id="tun">03　虚拟网卡从哪里拿到域名？</h2>
-<section><p>显式代理能从 CONNECT 里读到主机名。TUN 接到的是三层 IP 包，IP 头里只有地址。以下模拟 DNS Fake-IP 映射，点击切换“映射缺失”观察同一条域名规则的结果。</p>
-<div class="bar"><label><input type="checkbox" id="miss"> 绕过内核 DNS，映射缺失</label><button id="walk">重新演示</button></div>
-<div class="scroll"><svg id="dns" viewBox="0 0 820 150" aria-label="DNS 映射命中和缺失"></svg></div><div id="dnsInfo" class="desc"></div>
-<p>正常路径中，内核接收常规 53 端口查询，分配示例地址 <code>198.18.0.17</code>，在表中保存域名。应用向该地址建连时，TUN 取回原始域名，再做规则匹配。此地址仅为本机映射占位，远程节点不应向它拨号。应用自带的加密 DNS、硬编码 IP 或缓存都可能改变这条路径。</p>
-<p><b>如何避免回环？</b> TUN 将符合路由条件的包送进内核。内核新建的节点连接必须经物理网卡发出，否则会再次进入 TUN。当前配置启用自动路由和出口网卡检测，多网卡、VPN 叠加时需要核对路由。虚拟网卡能接收 UDP，能否转发还取决于节点协议和配置。普通 HTTP CONNECT 无法承载一般 UDP。</p></section>
-<h2 id="delay">04　为什么节点延迟低，打开网页仍然慢？</h2>
-<section><div class="bar"><label>本机 ↔ 节点 <input id="a" type="range" min="1" max="250" value="35"><output id="av"></output></label><label>节点 ↔ 网站 <input id="b" type="range" min="1" max="250" value="65"><output id="bv"></output></label><label><input type="checkbox" id="reuse"> 复用网站 TLS 连接</label></div>
-<div class="scroll"><svg id="timeline" viewBox="0 0 840 240" aria-label="从拨号到首字节的分段时间线"></svg></div><b id="time"></b><p id="formula"></p>
-<p>假设 HTTP CONNECT、无丢包、TLS 1.3 完整握手、无并行、无本机开销，节点 DNS 取 15 ms，网站处理取 40 ms。A 和 B 分别为两段往返时延。首行本机到代理建连花 A，第二行 CONNECT 往返加上远端解析和 TCP 建连花 A + 15 + B。其后网站 TLS 与首字节各跨越两段。复用已建好的连接只剩请求响应。</p>
-<p>工作台的测速列采用内核对指定 URL 的响应时延，包含哪些开销取决于请求、协议与缓存。它不能推导带宽。下载 32 MiB 用 4 s 才能计算出 8 MiB/s，约 67.11 Mbit/s。若目标限速或返回重定向，排名也会改变。</p></section>
-<h2 id="debug">05　怎样验证走的是哪个出口？</h2>
-<section><ol><li>暂时停用其他接管程序，先选本地代理。给一个测试域名添加 BLOCK 规则，预览后重新启动，确认新连接被拒绝。</li><li>切换为 PROXY，选择有权使用的节点，检查规则顺序。让应用显式使用工作台端口，再比较自有测试站的访问日志。仅看到本地端口开放无法证明远端可用。</li><li>系统代理模式检查应用是否读取系统设置。TUN 模式检查虚拟网卡、DNS 与路由。下列 PowerShell 命令只读取状态。</li></ol>
-<pre>Get-NetAdapter -Name HarborWing
-Get-NetRoute -AddressFamily IPv4 | Sort-Object RouteMetric
-Get-NetTCPConnection -LocalPort 7890
-Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' |
-  Select-Object ProxyEnable,ProxyServer</pre>
-<p>节点超时优先查地址与网络。出现代理认证错误时先检查上游凭据。证书错误应核对域名与时间。测试地址本身不可达也会导致测速失败。订阅中的敏感链接、域名日志和真实出口 IP 不应出现在公开截图中。</p></section>
-<footer>继续阅读　<a href="GUIDE.md">Python 教学内核</a>　·　<a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6">CONNECT 规范</a>　·　<a href="https://wiki.metacubex.one/config/inbound/tun/">TUN 配置</a>　·　<a href="https://www.rfc-editor.org/rfc/rfc8446.html">TLS 1.3</a></footer>
-</article></main>
-<aside><small>术语速查</small><b>TUN · Network Tunnel</b>三层虚拟网络接口，收发 IP 包。<b>DNS · Domain Name System</b>域名系统，将名称映射到地址等记录。<b>TCP · Transmission Control Protocol</b>可靠、有序的字节流传输协议。<b>TLS · Transport Layer Security</b>传输层安全协议，提供身份验证、机密性与完整性。<b>SNI · Server Name Indication</b>客户端在握手中指明目标服务名。<b>RTT · Round Trip Time</b>一次往返需要的时间。<b>TTFB · Time to First Byte</b>收到首个响应字节前的等待时间。<b>NAT · Network Address Translation</b>网络地址转换。<b>UDP · User Datagram Protocol</b>用户数据报协议。</aside>
-<script src="theme.js"></script><script src="lab.js"></script></body></html>
+:root{
+  --bg:#f4f7fb;--paper:#ffffff;--soft:#edf2f8;--ink:#0f172a;--sub:#475569;--line:#dbe4f0;
+  --brand:#0f766e;--brand2:#06b6d4;--accent:#2563eb;--green:#059669;--tint:#e6f7f5;
+  --shadow:0 6px 24px rgba(15,23,42,.07);--radius:18px;
+}
+body.night{
+  --bg:#09101d;--paper:#101c30;--soft:#16243d;--ink:#f1f5f9;--sub:#94a3b8;--line:#1f3250;
+  --brand:#2dd4bf;--brand2:#38bdf8;--accent:#60a5fa;--green:#34d399;--tint:#0d2f33;
+  --shadow:0 10px 32px rgba(2,6,23,.45);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:15.5px/1.75 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
+a{color:var(--brand);text-decoration:none}
+code{font:13.5px/1.5 Consolas,monospace;background:var(--soft);padding:2px 7px;border-radius:6px;color:var(--brand)}
+
+/* Top Navigation */
+.nav{position:sticky;top:0;z-index:30;backdrop-filter:blur(12px);background:color-mix(in srgb,var(--paper) 86%,transparent);border-bottom:1px solid var(--line)}
+.nav-in{max-width:1160px;margin:auto;padding:12px 22px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:18px;color:var(--ink);letter-spacing:-.4px}
+.brand img{width:34px;height:34px;border-radius:50%;box-shadow:0 2px 10px rgba(15,118,110,.28)}
+.links{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto;align-items:center}
+.links a{padding:6px 12px;border-radius:999px;font-size:13.5px;font-weight:600;color:var(--sub);transition:.15s}
+.links a:hover{background:var(--tint);color:var(--brand)}
+.theme-sel{border:1px solid var(--line);background:var(--paper);color:var(--ink);padding:6px 11px;border-radius:999px;font:600 13px inherit;cursor:pointer}
+
+/* Layout */
+.wrap{max-width:1160px;margin:auto;padding:28px 22px 84px;display:grid;gap:34px}
+
+/* Hero */
+.hero{
+  position:relative;overflow:hidden;border-radius:26px;padding:46px 42px;color:#f8fafc;
+  background:radial-gradient(circle at 86% 24%,rgba(52,211,153,.32),transparent 42%),
+             radial-gradient(circle at 12% 110%,rgba(56,189,248,.28),transparent 48%),
+             linear-gradient(128deg,#081d33 0%,#0c4a58 54%,#0f766e 100%);
+  box-shadow:0 18px 46px rgba(15,118,110,.22);
+}
+.badge{display:inline-flex;align-items:center;gap:8px;padding:5px 13px;border-radius:999px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);font-size:12.5px;font-weight:600;margin-bottom:16px}
+.badge i{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 8px #34d399}
+.hero h1{margin:0 0 12px;font-size:clamp(30px,4.2vw,48px);line-height:1.18;letter-spacing:-1px}
+.hero p{margin:0;max-width:740px;font-size:16.5px;opacity:.92}
+.cta-row{display:flex;flex-wrap:wrap;gap:12px;margin-top:26px}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:12px;font-weight:700;font-size:14.5px;transition:.18s;cursor:pointer;border:1px solid transparent}
+.btn-primary{background:#ffffff;color:#0a2e36;box-shadow:0 6px 18px rgba(4,47,46,.3)}
+.btn-primary:hover{transform:translateY(-1px);background:#ecfdf5}
+.btn-ghost{background:rgba(255,255,255,.13);color:#ffffff;border-color:rgba(255,255,255,.28)}
+.btn-ghost:hover{background:rgba(255,255,255,.24)}
+.hero-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:32px;padding-top:24px;border-top:1px solid rgba(255,255,255,.18)}
+.hm{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:12px 16px}
+.hm b{display:block;font-size:22px;letter-spacing:-.5px;color:#5eead4}
+.hm span{font-size:12.5px;opacity:.86}
+
+/* Section Titles */
+.sec-title{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.sec-title h2{margin:0;font-size:24px;letter-spacing:-.4px}
+.sec-title p{margin:4px 0 0;color:var(--sub);font-size:14.5px}
+
+/* Preview Showcase */
+.preview-card{background:var(--paper);border:1px solid var(--line);border-radius:22px;padding:22px;box-shadow:var(--shadow)}
+.shot-bar{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;align-items:center}
+.pill{border:1px solid var(--line);background:var(--soft);color:var(--ink);padding:7px 14px;border-radius:10px;font:600 13px inherit;cursor:pointer;transition:.15s}
+.pill.active{background:var(--brand);color:#fff;border-color:var(--brand)}
+body.night .pill.active{color:#042022}
+.shot-frame{border-radius:14px;overflow:hidden;border:1px solid var(--line);background:var(--soft)}
+.shot-frame img{display:block;width:100%;height:auto}
+
+/* Feature Grid */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.card{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:22px 24px;box-shadow:var(--shadow);transition:.18s}
+.card:hover{border-color:color-mix(in srgb,var(--brand) 48%,var(--line));transform:translateY(-2px)}
+.card-ico{width:42px;height:42px;border-radius:50%;background:var(--tint);color:var(--brand);display:grid;place-content:center;font-size:20px;margin-bottom:12px}
+.card h3{margin:0 0 8px;font-size:17px}
+.card p{margin:0;color:var(--sub);font-size:14px}
+
+/* Benchmark Table */
+.table-card{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:22px 24px;box-shadow:var(--shadow);overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:14.5px}
+th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--sub);font-weight:700}
+td strong{color:var(--brand)}
+tr:last-child td{border-bottom:0}
+
+/* Editions & Quick Links */
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.ed-tag{display:inline-block;font-size:12px;font-weight:700;padding:3px 9px;border-radius:999px;background:var(--tint);color:var(--brand);margin-bottom:10px}
+.steps{margin:12px 0 0;padding-left:20px;color:var(--sub);font-size:14px}
+.steps li{margin:6px 0}
+
+footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;border-top:1px solid var(--line);display:grid;gap:8px}
+.foot-links{display:flex;justify-content:center;gap:16px;flex-wrap:wrap}
+
+@media(max-width:720px){
+  .hero{padding:30px 22px}
+  .nav-in{padding:10px 14px}
+  .wrap{padding:18px 14px 60px}
+}
+</style>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-in">
+    <a class="brand" href="#"><img src="harbor.png" alt="HarborWing Logo">HarborWing</a>
+    <div class="links">
+      <a href="#features">核心特性</a>
+      <a href="#bench">性能对比</a>
+      <a href="#editions">下载与使用</a>
+      <a href="lab.html">原理实验室 ↗</a>
+      <a href="mobile.html">随身规则台 ↗</a>
+      <a href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener">GitHub</a>
+      <select class="theme-sel" id="theme" aria-label="外观模式">
+        <option value="auto">跟随系统</option>
+        <option value="light">浅色</option>
+        <option value="dark">深色</option>
+      </select>
+    </div>
+  </div>
+</nav>
+
+<main class="wrap">
+  <!-- HERO -->
+  <section class="hero">
+    <div class="badge"><i></i>开源 Windows 双内核代理工作台 · Rust 自研内核 + Mihomo 兼容模式</div>
+    <h1>管理代理，也看懂每一次请求</h1>
+    <p>在桌面或本机浏览器中选择节点、配置分流并观察实时连接。想知道流量去了哪里？打开交互实验室，沿着一条请求查看 DNS、规则匹配、内核转发和远端连接。</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">下载正式版</a>
+      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing/releases" target="_blank" rel="noopener">查看双内核体验版</a>
+      <a class="btn btn-ghost" href="lab.html">打开原理实验室 →</a>
+    </div>
+    <div class="hero-metrics">
+      <div class="hm"><b>01</b><span>应用发起请求</span></div>
+      <div class="hm"><b>02</b><span>本机入口与 DNS</span></div>
+      <div class="hm"><b>03</b><span>内核匹配分流规则</span></div>
+      <div class="hm"><b>04</b><span>直连、代理或拦截</span></div>
+    </div>
+  </section>
+
+  <!-- SCREENSHOT PREVIEW -->
+  <section>
+    <div class="sec-title">
+      <div>
+        <h2>界面预览</h2>
+        <p>圆形状态指示开关、实时流量曲线、AI 专用频道卡片与深浅主题自适应（界面使用模拟演示数据）。</p>
+      </div>
+    </div>
+    <div class="preview-card">
+      <div class="shot-bar">
+        <button class="pill active" id="shotLight">☀️ 浅色工作台</button>
+        <button class="pill" id="shotDark">🌙 深色工作台</button>
+        <span style="margin-left:auto;font-size:13px;color:var(--sub)">支持 6 套预设配色风格 + 自定义本地背景图与毛玻璃调节</span>
+      </div>
+      <div class="shot-frame">
+        <img id="shotImg" src="dashboard.png" alt="HarborWing 工作台界面截图">
+      </div>
+    </div>
+  </section>
+
+  <!-- FEATURES -->
+  <section id="features">
+    <div class="sec-title">
+      <div>
+        <h2>核心特性</h2>
+        <p>以下功能以双内核体验版为例，各平台与发行版本的功能有所不同。</p>
+      </div>
+    </div>
+    <div class="grid">
+      <article class="card">
+        <div class="card-ico">⚡</div>
+        <h3>按需切换内核</h3>
+        <p>默认保留 Mihomo 保证全面兼容，同时内置纯 Rust 编写的 <strong>HarborWing Core</strong>，可在设置页切换。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">🔐</div>
+        <h3>现代协议全栈支持</h3>
+        <p>覆盖 VLESS Reality（5 种 uTLS 浏览器指纹 + XTLS-Vision 零双重加密）、Hysteria2（Salamander 混淆 / 端口跳跃 / Brutal 拥塞控制）、VMess、Trojan、SS/SS-2022 与 gRPC HTTP/2 连接池。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">✨</div>
+        <h3>AI 专用分流频道 &amp; 智能分流</h3>
+        <p>内置 Gemini、ChatGPT、Claude、AI 综合与自定义分流频道，独立绑定专属节点；支持进程名（<code>proc:</code>）、离线 GeoIP/GeoSite，及流量表一键添加规则。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">🛡️</div>
+        <h3>双栈 TUN 与 Fake-IP</h3>
+        <p>纯 Rust <code>smoltcp</code> IPv4/IPv6 虚拟网卡协议栈、Fake-IP 读写锁并发加速、SNI 嗅探兜底、物理网卡防回环与退出自动清理路由。启用 TUN 需要管理员权限，会改变路由和 DNS。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">🧭</div>
+        <h3>稳定度加权自动优选</h3>
+        <p>滚动统计每个节点近 10 次探测成功率并展示丢包率徽标，按「延迟 + 丢包惩罚」综合评分自动挑选又快又稳的节点，避开“低延迟高丢包”线路。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">🎨</div>
+        <h3>预设风格与自定义毛玻璃背景</h3>
+        <p>内置海港青、极光紫、樱粉霞、森系翠、赛博霓虹、极简墨白 6 套预设风格 + 5 种艺术背景 + 本地壁纸上传，实时调节模糊度与卡片毛玻璃通透度。</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- BENCHMARK -->
+  <section id="bench">
+    <div class="sec-title">
+      <div>
+        <h2>早期版本的本机测试</h2>
+        <p>下表记录了 Windows 回环测试，数据随版本、硬件和负载变化。详见<a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE4_RESULTS.md">实验报告</a>。</p>
+      </div>
+    </div>
+    <div class="table-card">
+      <table>
+        <thead>
+          <tr><th>测试维度</th><th>HarborWing Core (Rust)</th><th>Mihomo (Go v1.19.20)</th><th>说明</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>内核二进制体积</td><td><strong>4.20 MiB</strong></td><td>33.02 MiB</td><td>轻量约 8 倍，零外部运行时依赖</td></tr>
+          <tr><td>冷启动耗时</td><td><strong>56.6 ms</strong></td><td>742.9 ms</td><td>内核冷启动时间</td></tr>
+          <tr><td>空闲私有内存</td><td><strong>1.58 MiB</strong></td><td>22.22 MiB</td><td>仅统计内核进程</td></tr>
+          <tr><td>VLESS Reality + Vision 吞吐</td><td><strong>80.68 MiB/s</strong></td><td>75.94 MiB/s</td><td>配对比值 1.19×，零双重加密直通</td></tr>
+          <tr><td>15 分钟混合压测残留连接</td><td><strong>0 条残留</strong></td><td>10 条残留</td><td>测试结束时的连接快照</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- EDITIONS -->
+  <section id="editions">
+    <div class="sec-title">
+      <div>
+        <h2>双版本发行与快速开始</h2>
+        <p>两种形态均已打包独立运行时，无需预先安装 Python，配置文件采用当前 Windows 账户 DPAPI 加密保护。</p>
+      </div>
+    </div>
+    <div class="two">
+      <article class="card">
+        <span class="ed-tag">推荐 · 原生桌面</span>
+        <h3>HarborWing-Desktop.exe（桌面版）</h3>
+        <p>基于原生 Windows WebView2 窗口与圆形动态系统托盘图标，支持开机自启、系统代理安全回滚与一键切换浏览器控制台。</p>
+        <ol class="steps">
+          <li>前往 GitHub Releases 下载并双击运行。</li>
+          <li>默认以「跟随系统」无侵入模式启动，不擅自修改系统设置。</li>
+          <li>导入节点后即可选择「本地代理 / 系统代理 / TUN 模式」。</li>
+        </ol>
+      </article>
+      <article class="card">
+        <span class="ed-tag">轻量 · 浏览器管理</span>
+        <h3>HarborWing-Web.exe（浏览器版）</h3>
+        <p>通过仅限本机 <code>127.0.0.1</code> 的令牌鉴权管理页控制后台内核，关闭标签页后服务继续静默运行，兼容全部功能与自定义壁纸。</p>
+        <ol class="steps">
+          <li>双击后自动使用默认浏览器打开一次性会话管理页。</li>
+          <li>支持在任意现代浏览器中管理节点、AI 频道、规则与实时流量。</li>
+          <li>凭据不写入 URL 查询串，不生成明文临时密钥文件。</li>
+        </ol>
+      </article>
+    </div>
+  </section>
+
+  <footer>
+    <div class="foot-links">
+      <a href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener">GitHub 项目主页</a>
+      <a href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">最新发布版本</a>
+      <a href="lab.html">在线原理实验室</a>
+      <a href="mobile.html">随身规则台</a>
+      <a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/ARCHITECTURE.md">架构文档</a>
+      <a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md">自研内核设计</a>
+    </div>
+    <div>HarborWing · 仅用于合法合规的网络学习、开发调试与代理管理</div>
+  </footer>
+</main>
+
+<script src="theme.js"></script>
+<script>
+"use strict";
+const shotLight=document.getElementById('shotLight');
+const shotDark=document.getElementById('shotDark');
+const shotImg=document.getElementById('shotImg');
+function setShot(dark){
+  shotImg.src=dark?'night.png':'dashboard.png';
+  shotLight.classList.toggle('active',!dark);
+  shotDark.classList.toggle('active',dark);
+}
+shotLight.onclick=()=>setShot(false);
+shotDark.onclick=()=>setShot(true);
+</script>
+</body>
+</html>

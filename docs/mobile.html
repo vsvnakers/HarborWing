@@ -7,7 +7,7 @@
 body.dark{--bg:#091321;--ink:#ecf4ff;--card:#14243a;--muted:#b2c7db;--accent:#60e3c8;--line:#2c4460;color-scheme:dark}
 main{max-width:720px;margin:auto;padding:max(18px,env(safe-area-inset-top)) 16px 40px}
 header,.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
-header{justify-content:space-between}img{border-radius:14px;vertical-align:middle;margin-right:8px}h1{font-size:28px;margin:28px 0 4px}h2{font-size:17px;margin:0 0 12px}
+header{justify-content:space-between}img{border-radius:50%;vertical-align:middle;margin-right:8px}h1{font-size:28px;margin:28px 0 4px}h2{font-size:17px;margin:0 0 12px}
 p,small{font-size:14px;color:var(--muted);margin:6px 0 12px}section{padding:18px;background:var(--card);border:1px solid var(--line);border-radius:18px;margin-top:16px}
 input,textarea,select,button{font:inherit;min-height:44px;border-radius:10px;padding:10px;color:inherit;background:var(--card);border:1px solid var(--line);max-width:100%}input,textarea{width:100%;background:var(--bg);margin:6px 0 10px}textarea{font:15px/1.7 ui-monospace,monospace;resize:vertical}
 button{flex:1;cursor:pointer}button.primary{background:#08776b;color:white;border:0}
@@ -26,5 +26,6 @@ DIRECT =example.org
 DIRECT 192.168.0.0/16</textarea>
 <div class="row"><label>默认出口 <select id="fallback"><option>DIRECT</option><option>BLOCK</option><option>PROXY</option></select></label><button id="copy">复制规则</button></div>
 <p id="hint">复制到桌面端的分流规则，保存后重新启动。页面刷新后草稿会重置。</p></section>
-<a href="index.html">进入交互专题　一次请求的旅程 →</a>
+<a href="lab.html">进入交互专题　一次请求的旅程 →</a>
+<a href="index.html">← 返回 HarborWing 项目主页</a>
 </main><script src="theme.js"></script><script src="mobile.js"></script></body></html>

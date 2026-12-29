@@ -1,6 +1,7 @@
-"""Read Windows proxy preferences without changing them."""
+"""Read platform proxy preferences without changing them."""
 import ctypes as ct
 import ipaddress
+import json
 import socket
 from urllib.parse import urlsplit
 import bridge as b
@@ -9,25 +10,40 @@ from engine import endpoint
 class Settings(ct.Structure):
     _fields_=[("auto",ct.c_int),("pac",ct.c_void_p),("proxy",ct.c_void_p),("bypass",ct.c_void_p)]
 
+def _read_env_proxy():
+    from urllib.request import getproxies_environment
+    env=getproxies_environment()
+    parts=[key+"="+env[key] for key in ("http","https") if env.get(key)]
+    if env.get("all"): parts.append(env["all"])
+    bypass=";".join("*"+x if x.startswith(".") else x for x in env.get("no","").split(",") if x.strip())
+    return ";".join(parts),bypass
+
+
 def read_system():
+    if b.MAC_APP: return b.mac_platform.read_system()
     if not b.WINDOWS:
-        from urllib.request import getproxies_environment
-        env=getproxies_environment()
-        parts=[key+"="+env[key] for key in ("http","https") if env.get(key)]
-        if env.get("all"): parts.append(env["all"])
-        bypass=";".join("*"+x if x.startswith(".") else x for x in env.get("no","").split(","))
-        return ";".join(parts),bypass,False,False
+        proxy,bypass=_read_env_proxy()
+        return proxy,bypass,False,False
     settings=Settings()
+    proxy=bypass=""
+    pac=auto=False
     if ct.windll.winhttp.WinHttpGetIEProxyConfigForCurrentUser(ct.byref(settings)):
         try:
             def string(ptr): return ct.wstring_at(ptr) if ptr else ""
-            return string(settings.proxy),string(settings.bypass),bool(settings.pac),bool(settings.auto)
+            proxy,bypass,pac,auto=string(settings.proxy),string(settings.bypass),bool(settings.pac),bool(settings.auto)
         finally:
             for ptr in (settings.pac,settings.proxy,settings.bypass):
                 if ptr: ct.windll.kernel32.GlobalFree(ct.c_void_p(ptr))
-    with b.winreg.OpenKey(b.winreg.HKEY_CURRENT_USER,b.KEY) as k:
-        def val(name): return (b.read(k,name) or [""])[0]
-        return val("ProxyServer") if val("ProxyEnable") else "",val("ProxyOverride"),bool(val("AutoConfigURL")),False
+    else:
+        with b.winreg.OpenKey(b.winreg.HKEY_CURRENT_USER,b.KEY) as k:
+            def val(name): return (b.read(k,name) or [""])[0]
+            proxy,bypass,pac,auto=(val("ProxyServer") if val("ProxyEnable") else ""),val("ProxyOverride"),bool(val("AutoConfigURL")),False
+    if not proxy and not pac and not auto:
+        ep,eb=_read_env_proxy()
+        if ep:
+            proxy=ep
+            bypass=";".join(x for x in (bypass,eb) if x)
+    return proxy,bypass,pac,auto
 
 def parse_servers(spec):
     result={}
@@ -44,44 +60,254 @@ def parse_servers(spec):
             raise ValueError("不支持的系统代理格式")
         h,p=endpoint(f"{u.hostname}:{u.port or {'http':80,'https':443,'socks5':1080}[u.scheme]}")
         result[key]=dict(type="socks5" if u.scheme=="socks5" else "http",server=h,port=p,
-                         tls=u.scheme=="https",name="Windows · "+key)
+                         tls=u.scheme=="https",name=("macOS · " if b.MAC_APP else "Windows · ")+key)
     return result
+
+def _expand_partial_ipv4(value):
+    """Expand Windows bypass IPv4 wildcards like 172.2* or 10.1* into exact CIDR rules."""
+    if not value.endswith("*") or value.count("*") != 1:
+        return None
+    stem = value[:-1]
+    if not stem or stem.endswith("."):
+        return None
+    parts = stem.split(".")
+    if not (1 <= len(parts) <= 4) or any(not p.isdigit() for p in parts):
+        return None
+    lead = [int(p) for p in parts[:-1]]
+    if any(x > 255 for x in lead):
+        return None
+    pat = parts[-1]
+    # Classic Windows ProxyOverride shorthand "172.2*" means RFC 1918 172.20..29,
+    # NOT public 172.200..255 (which includes Google 172.217.0.0/16!).
+    if lead == [172] and pat == "2":
+        lo_vals = list(range(20, 30))
+    else:
+        lo_vals = [n for n in range(256) if str(n).startswith(pat)]
+    if not lo_vals:
+        return None
+    # Group contiguous octets and summarize exact address ranges
+    cidrs = []
+    runs = []
+    start = prev = lo_vals[0]
+    for n in lo_vals[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            runs.append((start, prev))
+            start = prev = n
+    runs.append((start, prev))
+    pad = 4 - len(parts)
+    for a, z in runs:
+        first = ipaddress.IPv4Address(".".join(map(str, lead + [a] + [0] * pad)))
+        last = ipaddress.IPv4Address(".".join(map(str, lead + [z] + [255] * pad)))
+        for net in ipaddress.summarize_address_range(first, last):
+            cidrs.append(f"IP-CIDR,{net},DIRECT,no-resolve")
+    return cidrs
+
 
 def bypass_rules(spec):
     rules=[]
+    seen=set()
+    def add(rule):
+        if rule not in seen:
+            seen.add(rule)
+            rules.append(rule)
     for token in spec.lower().split(";"):
         value=token.strip()
         if not value: continue
         if value=="<local>":
-            rules.append("DOMAIN-REGEX,^[^.]+$,DIRECT")
+            add("DOMAIN-REGEX,^[^.]+$,DIRECT")
             continue
         if "," in value or any(c.isspace() for c in value): continue
         try:
             ip=ipaddress.ip_network(value,strict=False)
-            rules.append(f"IP-CIDR{'6' if ip.version==6 else ''},{ip},DIRECT,no-resolve")
+            add(f"IP-CIDR{'6' if ip.version==6 else ''},{ip},DIRECT,no-resolve")
+            continue
         except ValueError:
-            if value.endswith(".*") and all(x.isdigit() for x in value[:-2].split(".")):
-                parts=value[:-2].split(".")
-                if len(parts)<=3 and all(int(x)<256 for x in parts):
-                    prefix=".".join(parts+["0"]*(4-len(parts)))
-                    rules.append(f"IP-CIDR,{prefix}/{8*len(parts)},DIRECT,no-resolve")
-                    continue
-            if value.startswith("*."): rules.append("DOMAIN-SUFFIX,"+value[2:]+",DIRECT")
-            elif "*" not in value and ":" not in value: rules.append("DOMAIN,"+value+",DIRECT")
+            pass
+        if value.endswith(".*") and all(x.isdigit() for x in value[:-2].split(".")):
+            parts=value[:-2].split(".")
+            if len(parts)<=3 and all(int(x)<256 for x in parts):
+                prefix=".".join(parts+["0"]*(4-len(parts)))
+                add(f"IP-CIDR,{prefix}/{8*len(parts)},DIRECT,no-resolve")
+                continue
+        partial=_expand_partial_ipv4(value)
+        if partial:
+            for r in partial: add(r)
+            continue
+        if value.startswith("*.") and "*" not in value[2:] and ":" not in value:
+            add("DOMAIN-SUFFIX,"+value[2:]+",DIRECT")
+        elif value.startswith("*") and value.endswith("*") and len(value)>2 and "*" not in value[1:-1] and ":" not in value:
+            add("DOMAIN-KEYWORD,"+value[1:-1]+",DIRECT")
+        elif value.startswith("*") and len(value)>1 and "*" not in value[1:] and ":" not in value:
+            body=value[1:].lstrip(".")
+            if "." in body: add("DOMAIN-SUFFIX,"+body+",DIRECT")
+            elif body: add("DOMAIN-KEYWORD,"+body+",DIRECT")
+        elif "*" not in value and ":" not in value:
+            add("DOMAIN,"+value+",DIRECT")
     return rules
 
-def follow(port,settings):
+
+def bypass_to_user_lines(spec):
+    """Convert Windows ProxyOverride entries into HarborWing user rule lines (DIRECT ...)."""
+    lines=[]
+    seen=set()
+    for rule in bypass_rules(spec):
+        parts=rule.split(",")
+        kind,val=parts[0],parts[1]
+        line=None
+        if kind=="DOMAIN": line=f"DIRECT ={val}"
+        elif kind=="DOMAIN-SUFFIX": line=f"DIRECT {val}"
+        elif kind=="DOMAIN-REGEX" and val=="^[^.]+$": line="DIRECT <local>"
+        elif kind=="DOMAIN-KEYWORD":
+            from filters import normalize
+            try: line="DIRECT "+normalize("keyword:"+val)
+            except ValueError: continue
+        elif kind in ("IP-CIDR","IP-CIDR6"): line=f"DIRECT {val}"
+        if line and line not in seen:
+            seen.add(line)
+            lines.append(line)
+    return lines
+
+def _win_port_in_table(port):
+    """True if occupied, None if either Windows port table is unavailable."""
+    if not b.WINDOWS:
+        return False
+    complete = True
+    import ctypes as ct, struct
+    iphlp = ct.windll.iphlpapi
+    # Check IPv4 TCP listening sockets (MIB_TCPTABLE: DWORD dwNumEntries + 20-byte MIB_TCPROW[])
+    for fn, row_size, is_tcp in ((iphlp.GetTcpTable, 20, True), (iphlp.GetUdpTable, 8, False)):
+        size = ct.c_ulong(0)
+        if fn(None, ct.byref(size), False) not in (0, 122) or size.value < 4:
+            complete = False
+            continue
+        buf = ct.create_string_buffer(size.value + 64)
+        size.value = len(buf)
+        if fn(buf, ct.byref(size), False) != 0:
+            complete = False
+            continue
+        raw = buf.raw
+        count = struct.unpack_from("<I", raw, 0)[0]
+        off = 4
+        for _ in range(min(count, (len(raw) - 4) // row_size)):
+            if is_tcp:
+                state, addr, p_net = struct.unpack_from("<III", raw, off)
+                if state == 2 and addr in (0, 0x0100007F) and socket.ntohs(p_net & 0xFFFF) == port:
+                    return True
+            else:
+                addr, p_net = struct.unpack_from("<II", raw, off)
+                if addr in (0, 0x0100007F) and socket.ntohs(p_net & 0xFFFF) == port:
+                    return True
+            off += row_size
+    return False if complete else None
+
+
+def _port_in_use(port):
+    occupied = _win_port_in_table(port)
+    if occupied:
+        return True
+    # A reusable wildcard socket can coexist with a loopback bind on Windows.
+    # Only when IP Helper failed, check the wildcard exclusively. Never listen
+    # or exchange packets here. Actual proxy listeners remain loopback-only.
+    address = "0.0.0.0" if occupied is None else "127.0.0.1"
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, kind) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try: sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError: pass
+            try: sock.bind((address, port))
+            except OSError: return True
+    return False
+
+
+PORT_MODES = {"auto": "自动避让", "inherit": "继承系统端口", "fixed": "固定端口"}
+
+
+def local_ports(servers):
+    return {int(n["port"]) for n in servers
+            if str(n.get("server", "")).strip("[]").lower() in ("localhost", "::1", "127.0.0.1", "0.0.0.0")}
+
+
+def system_port(snapshot):
+    if not snapshot or snapshot[2]:
+        return None
+    try:
+        servers = parse_servers(snapshot[0])
+        for key in ("all", "https", "http", "socks"):
+            if key in servers and local_ports([servers[key]]):
+                return int(servers[key]["port"])
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+class PortHistory:
+    """Keep only numeric preferences. Never persist upstream addresses or credentials."""
+    def __init__(self):
+        self.path = b.HOME / ("ports-rust.json" if b.RUST_ONLY else "ports.json")
+        self.original = self.last = None
+        try:
+            data = json.loads(self.path.read_text("ascii"))
+            for key in ("original", "last"):
+                value = data.get(key) if isinstance(data, dict) else None
+                if type(value) is int and 1 <= value <= 65535:
+                    setattr(self, key, value)
+        except (OSError, ValueError):
+            pass
+
+    def remember(self, original=None, last=None):
+        pair = original or self.original, last or self.last
+        if pair == (self.original, self.last):
+            return
+        self.original, self.last = pair
+        try:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(original=self.original, last=self.last)), "ascii")
+            tmp.replace(self.path)
+        except OSError:
+            pass  # Keep the session usable with a read-only profile.
+
+    def choose(self, policy, configured, blocked, owned=(), original=None):
+        if policy not in PORT_MODES or not 1 <= configured <= 65535:
+            raise ValueError("请选择有效的端口策略，端口范围 1–65535")
+        target = (original or self.original or configured) if policy == "inherit" else configured
+        for candidate in dict.fromkeys((target, self.last, configured)):
+            if candidate and candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
+                return target, candidate
+            if policy == "fixed":
+                raise ValueError(f"固定端口 {target} 已被占用或与上游冲突，请释放端口或选择自动避让")
+        # A predictable neighbour makes the first conflict easy to understand.
+        # Avoid guessing the next ephemeral port while a core is starting.
+        for offset in range(1, 17) if target < 49152 else ():
+            candidate = target + offset
+            if candidate > 65535:
+                break
+            if candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
+                return target, candidate
+        return target, available_port(b.freeport(), blocked, owned)
+
+
+def available_port(port,blocked=(),owned=()):
+    """Return the preferred port if free, otherwise a free ephemeral port never in blocked."""
+    blocked=set(blocked)
+    owned=set(owned)
+    candidate=int(port)
+    for _ in range(64):
+        if candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
+            return candidate
+        candidate=b.freeport()
+    raise OSError("无法分配可用的本地代理端口")
+
+
+def follow(port,settings,owned=(), *, planned=False):
     raw,bypass,pac,auto=settings
-    if pac: raise RuntimeError("检测到 PAC，保留 Windows 自动选路，不启动固定转发。")
+    if pac: raise RuntimeError("检测到 PAC，保留系统自动选路，不启动固定转发。")
     servers=parse_servers(raw)
-    if not servers and auto: raise RuntimeError("Windows 正在自动检测代理，保留系统选路，不启动固定转发。")
+    if not servers and auto: raise RuntimeError("系统正在自动检测代理，保留系统选路，不启动固定转发。")
     pool=list(servers.values())
     if not 1<=port<=65535: raise ValueError("端口范围 1–65535")
-    occupied={n["port"] for n in pool}
-    with socket.socket() as sock:
-        try: sock.bind(("127.0.0.1",port))
-        except OSError: occupied.add(port)
-    while port in occupied: port=b.freeport()
+    if not planned: port=available_port(port,local_ports(pool),owned)
     cfg=b.config(pool,0,port,"DIRECT","")
     rules=bypass_rules(bypass)
     fallback=servers.get("all") or servers.get("socks")
@@ -90,7 +316,7 @@ def follow(port,settings):
         if proto in servers: rules.append(f"DST-PORT,{dest},{name(servers[proto])}")
     rules.append("MATCH,"+name(fallback))
     cfg["rules"]=rules
-    return cfg,("Windows " if b.WINDOWS else "Linux ")+("手动代理" if pool else "直连")
+    return cfg,("Windows " if b.WINDOWS else "macOS " if b.MAC_APP else "Linux ")+("手动代理" if pool else "直连")
 
 def subscription_proxy():
     raw,_,pac,auto=read_system()

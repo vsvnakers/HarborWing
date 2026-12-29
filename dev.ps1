@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateSet('test','build','run','doctor','publish')][string]$Task='test')
+param([ValidateSet('test','build','build-rust','run','doctor','publish')][string]$Task='test')
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8='1'
 $env:PYTHONPATH=Join-Path $PSScriptRoot 'src'
@@ -27,9 +27,12 @@ try {
         'run' {
             Invoke-CheckedCommand 'python' @('scripts/build_view.py')
             Invoke-CheckedCommand 'python' @('HarborWing.pyw')}
+        'build-rust' {
+            Invoke-CheckedCommand 'python' @('scripts/build_windows.py','--rust-only')
+            Invoke-CheckedCommand 'python' @('scripts/audit_release.py','--rust-only')
+        }
         'build' {
-            Test-HarborWing
-            Invoke-CheckedCommand 'python' @('scripts/build_windows.py')
+            Invoke-CheckedCommand 'python' @('scripts/build_windows.py','--test-suite')
             Get-FileHash -Algorithm SHA256 -LiteralPath '.\dist\HarborWing-Desktop.exe','.\dist\HarborWing-Web.exe'
         }
         'publish' {

@@ -76,6 +76,12 @@ async def launch(test=False, samples=()):
                 await proc.wait()
 
 def main():
+    if "--run-app" in sys.argv[1:]:
+        idx=sys.argv.index("--run-app")
+        if idx+1<len(sys.argv):
+            import apphost
+            apphost.launch_now(sys.argv[idx+1])
+        return
     web="--web" in sys.argv[1:]
     if web and not bridge.WINDOWS:
         aio.run(run_web())

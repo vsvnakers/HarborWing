@@ -24,6 +24,16 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         await self.web.listen(0)
         self.web.service.state()
 
+    async def test_probe_delta_and_fresh_tab(self):
+        since = self.web.serial
+        self.web.publish(dict(event="delay", index=1, delay=57, speedDone=1))
+        _, raw = await self.request(dict(cmd="poll", since=since))
+        self.assertEqual([e["event"] for e in json.loads(raw)["events"]], ["delay"])
+        _, raw = await self.request(dict(cmd="poll", since=0))
+        state = next(e for e in json.loads(raw)["events"] if e["event"] == "state")
+        self.assertEqual(state["speedDone"], 1)
+        self.assertEqual(state["delays"]["1"], 57)
+
     async def request(self, msg=None, path="/api", **headers):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.web.port)
         data = json.dumps(msg).encode()
@@ -113,3 +123,24 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         await self.request(dict(cmd="settings",target=service.DEFAULT,auto=False,
                                 automatic=False,port=self.web.port))
         self.assertNotEqual(self.web.service.data["port"],self.web.port)
+
+    async def test_dedicated_ai_channels(self):
+        # Add two mock nodes and bind Gemini to N1, ChatGPT to N0, plus a custom channel
+        self.web.service.data["nodes"] = [
+            dict(type="http", name="HK-Main", server="127.0.0.1", port=bridge.freeport()),
+            dict(type="http", name="US-AI", server="127.0.0.1", port=bridge.freeport()),
+        ]
+        status, _ = await self.request(dict(cmd="channel", action="update", id="gemini", exit="N1", enabled=True))
+        self.assertEqual(status, 200)
+        status, _ = await self.request(dict(cmd="channel", action="add", name="YouTube", domains="youtube.com, googlevideo.com", exit="N0"))
+        self.assertEqual(status, 200)
+        saved = bridge.load()
+        cfg = bridge.config(saved["nodes"], 0, bridge.freeport(), "PROXY", saved["lines"], channels=saved["channels"])
+        self.assertIn("DOMAIN-SUFFIX,gemini.google.com,N1", cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,aistudio.google.com,N1", cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,youtube.com,N0", cfg["rules"])
+        # Removing node 0 should shift Gemini exit from N1 -> N0
+        await self.request(dict(cmd="remove", i=0))
+        saved2 = bridge.load()
+        gem = next(c for c in saved2["channels"] if c["id"] == "gemini")
+        self.assertEqual(gem["exit"], "N0")

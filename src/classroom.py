@@ -45,8 +45,8 @@ class Desk:
         ttk.Label(actions,text="修改在下次启动时生效  ·  仅支持 HTTPS 隧道").pack(side="right")
         tabs = ttk.Notebook(body)
         tabs.pack(fill="both",expand=True)
-        rules, logs, help_tab = [ttk.Frame(tabs,padding=12) for _ in range(3)]
-        for page,title in [(rules,"  分流规则  "),(logs,"  连接日志  "),(help_tab,"  内核原理  ")]:
+        rules, logs = [ttk.Frame(tabs,padding=12) for _ in range(2)]
+        for page,title in [(rules,"  分流规则  "),(logs,"  连接日志  ")]:
             tabs.add(page,text=title)
         ttk.Label(rules,text="每行填写动作和域名，按顺序首次匹配。域名包含子域。# 表示注释。").pack(anchor="w")
         self.rules = tk.Text(rules,height=8,font=("Consolas",12),padx=10,pady=10,undo=True)
@@ -60,17 +60,6 @@ class Desk:
         self.result.pack(side="left")
         self.logs = tk.Text(logs,height=8,state="disabled",bg="#102b42",fg="#a9eee4",padx=10,pady=10)
         self.logs.pack(fill="both",expand=True)
-        ttk.Label(help_tab,wraplength=570,justify="left",text="""01   应用入口
-启动后，在应用的 HTTPS 代理设置里填入 http://127.0.0.1:7890。端口随配置调整。应用先用 CONNECT 指定目标域名和 443 端口。
-
-02   路由选择
-DIRECT 由本机解析并连接公网目标。PROXY 把域名交给你配置的 HTTP 上游，例如 127.0.0.1:8080。BLOCK 会拒绝连接。上游失败不会转直连。
-
-03   数据转发
-通道建立后，两条异步任务分别搬运上传和下载数据。TLS 握手由应用和网站完成。日志中能看到目标域名，无法从这里查看 HTTPS 正文。
-
-04   使用边界
-本程序不提供远端节点。停止会关闭所有隧道。详细流程、测试和服务端设计见项目内的 GUIDE.md。""").pack(anchor="nw")
         if CONFIG.exists():
             try:
                 data=json.loads(CONFIG.read_text(encoding="utf8"))

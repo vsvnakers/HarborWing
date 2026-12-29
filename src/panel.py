@@ -8,6 +8,7 @@ import webbrowser
 from http import HTTPStatus
 
 from service import Service, ROOT
+import filters
 import bridge
 
 FILES = {"/"+name: ROOT/"desktop"/name for name in
@@ -16,7 +17,7 @@ FILES["/"] = ROOT/"desktop/home.html"
 FILES["/harbor.png"] = ROOT/"docs/harbor.png"
 TYPES = {".html":"text/html; charset=utf-8", ".css":"text/css",
          ".js":"text/javascript; charset=utf-8", ".png":"image/png"}
-COMMANDS = set("theme guide preview speed stop restore start import refresh source select rename remove rules settings".split())
+COMMANDS = set("scanClients importClient importSystem geoUpdate ruleSource appHost diagnose rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove rules settings".split())
 
 
 class Panel:
@@ -28,6 +29,7 @@ class Panel:
         self.connected = aio.Event()
         self.serial = 0
         self.latest = {}
+        self.delay_updates = {}
         self.notices = deque(maxlen=100)
         self.clients = set()
         self.handlers = set()
@@ -36,16 +38,20 @@ class Panel:
         kind = event["event"]
         self.serial += 1
         if kind == "state":
+            self.delay_updates.clear()
             if self.latest.get("state", (0, {}))[1].get("started") != event["started"]:
                 self.latest.pop("stats", None)
             self.latest[kind] = (self.serial, event)
-        elif kind == "stats":
+        elif kind in ("stats", "wallpaper"):
             self.latest[kind] = (self.serial, event)
         elif kind == "delay" and "state" in self.latest:
             state = self.latest["state"][1]
             state["delays"][event["index"]] = event["delay"]
-            self.latest["state"] = (self.serial, state)
-        elif kind in ("preview", "notice", "imported"):
+            state["speedDone"] = event.get("speedDone",0)
+            # A fresh tab receives the updated snapshot. Existing tabs only
+            # need changes since their last poll, bounded by the node count.
+            self.delay_updates[event["index"]] = (self.serial, event)
+        elif kind in ("preview", "notice", "imported", "diagnose", "appScan"):
             self.notices.append((self.serial, event))
 
     async def listen(self, port=None):
@@ -74,7 +80,15 @@ class Panel:
         op = msg.get("cmd")
         if op == "quit":
             return {"quit":True}
-        if op == "poll":
+        private=[]
+        if op == "ruleSet":
+            # A draft belongs to the requesting tab only, never the poll backlog.
+            try:
+                lines=await aio.to_thread(filters.import_ruleset,msg.get("text"),msg.get("action"))
+                private.append(dict(event="ruleSet",lines=lines))
+            except ValueError as exc:
+                private.append(dict(event="notice",message=str(exc),kind="error",time=""))
+        elif op == "poll":
             self.connected.set()
         elif isinstance(op,str) and op in COMMANDS:
             msg.pop("changed", None)
@@ -86,9 +100,11 @@ class Panel:
             raise ValueError()
         since = max(0, int(msg.get("since", 0)))
         entries = list(self.latest.values()) + list(self.notices)
+        if "state" in self.latest and since >= self.latest["state"][0]:
+            entries.extend(self.delay_updates.values())
         events = [v for i,v in sorted(entries) if i > since and
                   (since or v["event"] not in ("preview", "imported"))]
-        return {"events":events, "serial":self.serial}
+        return {"events":events+private, "serial":self.serial}
 
     async def request(self, reader):
         raw = await reader.readuntil(b"\r\n\r\n")
