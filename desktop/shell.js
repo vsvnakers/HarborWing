@@ -174,7 +174,7 @@ function paintTheme(){
  }else if(macDesktop){
    $('tools').querySelector('[data-do=hide]').title=getLang()==='en'?'Hide to Menu Bar':'收起到菜单栏';
    $('trayInfo').textContent=t('tray_mac');
- }else host?.postMessage(night?'night':'day');
+ }else{host?.postMessage(night?'night':'day');syncTrayState();}
 }
 function changeTheme(v){state.theme=v;paintTheme();send('theme',{value:v})}
 function updateAppearance(patch){
@@ -355,6 +355,56 @@ function drawPowerDial(on,busy=false){
  const dash=on?'none':'6 5';
  const label=busy?t('power_busy'):(on?t('power_on'):t('power_off'));
  $('power').innerHTML='<svg class="dial-ring" viewBox="0 0 110 110" aria-hidden="true"><circle cx="55" cy="55" r="51" fill="none" stroke="'+ringStroke+'" stroke-width="'+(on?'3':'2')+'" stroke-dasharray="'+dash+'" opacity="'+(on?'0.95':'0.4')+'"/></svg>'+icon('power',28)+'<span class="dial-label">'+label+'</span>';
+}
+function syncTrayState(){
+ if(browserMode||macDesktop||!host)return;
+ const s=state,node=s.nodes?.[s.active];
+ const nodeLabel=s.mode==='follow'?(s.upstream||(getLang()==='en'?'Follow System':'跟随系统')):(s.default==='PROXY'?(node?.name||''):actTitle(s.default));
+ host.postMessage('trayState:'+JSON.stringify({
+  running:!!s.running,busy:!!s.busy,admin:!!(s.platform&&s.platform.admin),
+  mode:s.mode||'follow',def:s.default||'DIRECT',port:s.port||s.preferredPort||7890,
+  node:nodeLabel||'',lang:getLang(),nodesCount:(s.nodes||[]).length,sysOwner:s.systemProxyOwner||''
+ }));
+}
+function handleTrayAction(m){
+ const act=m.trayAction;
+ if(!act)return;
+ if(act==='copied'){toast(getLang()==='en'?'Proxy address copied':'已复制本地代理地址');return;}
+ if(state.busy)return;
+ if(act==='power'){
+  if(state.running){send('stop');return;}
+  if(state.mode==='system'){
+   if(state.systemProxyOwner==='PAC'){host?.postMessage('restore');choose('system');return;}
+   const occ=state.portOccupant;
+   if(occ&&occ.stoppable){send('takeover',{port:occ.port,mode:'system',importNodes:!state.nodes.length});return;}
+   send('start',{mode:'system',force:true});return;
+  }
+  if(state.mode==='tun'&&state.platform?.windows&&!state.platform?.admin){
+   host?.postMessage('restore');toast(getLang()==='en'?'TUN mode requires Administrator privileges':'TUN 模式需要管理员权限，请以管理员身份启动',true);return;
+  }
+  send('start',{mode:state.mode});return;
+ }
+ if(act==='system'){
+  if(state.running&&state.mode==='system'){send('start',{mode:'follow'});return;}
+  if(state.systemProxyOwner==='PAC'){host?.postMessage('restore');choose('system');return;}
+  const occ=state.portOccupant;
+  if(occ&&occ.stoppable){send('takeover',{port:occ.port,mode:'system',importNodes:!state.nodes.length});return;}
+  send('start',{mode:'system',force:true});return;
+ }
+ if(act==='tun'){
+  if(state.running&&state.mode==='tun'){send('start',{mode:'follow'});return;}
+  if(state.platform?.windows&&!state.platform?.admin){
+   host?.postMessage('restore');toast(getLang()==='en'?'TUN mode requires Administrator privileges':'TUN 模式需要管理员权限，请以管理员身份启动',true);return;
+  }
+  send('start',{mode:'tun'});return;
+ }
+ if(act==='policy'){
+  if(state.mode==='follow')return;
+  const next=String(m.value||'');
+  if(!actions[next]||state.default===next)return;
+  const curLines=ruleDirty?$('raw').value:(state.lines||'');
+  send('rules',{lines:curLines,default:next});
+ }
 }
 function updateStatusVisuals(running,mode){
  const orb=$('brandOrb');
@@ -1134,6 +1184,7 @@ host?.addEventListener('message',({data:m})=>{
  if('tray' in m){tray=m.tray;paintTheme()}
  if(m.page)go(m.page);
  if(m.trigger)click(m.trigger);
+ if(m.trayAction)handleTrayAction(m);
  switch(m.event){
  case 'state':
    state=m;render();

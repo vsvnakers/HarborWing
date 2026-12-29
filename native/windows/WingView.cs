@@ -1,273 +1,972 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
+using System.Web.Script.Serialization;
 using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Web.WebView2.Core;
+
+class TraySnap {
+    public bool running;
+    public bool busy;
+    public bool admin;
+    public string mode = "follow";
+    public string def = "DIRECT";
+    public int port = 7890;
+    public string node = "";
+    public string lang = "zh";
+    public int nodesCount;
+    public string sysOwner = "";
+}
+
+class TrayMenuForm : Form {
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hAfter, int x, int y, int cx, int cy, uint flags);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle, int key, ref int value, int size);
+
+    struct HitItem {
+        public string id;
+        public Rectangle rect;
+        public bool disabled;
+    }
+
+    readonly Action<string> onAction;
+    readonly Image birdIcon;
+    readonly System.Windows.Forms.Timer watchTimer = new System.Windows.Forms.Timer();
+    readonly List<HitItem> hits = new List<HitItem>();
+    TraySnap snap = new TraySnap();
+    bool night = true;
+    string hoverId;
+    IntPtr initialFg = IntPtr.Zero;
+    bool hadFocus;
+    int lastDismissTick;
+    float sc = 1f;
+
+    public int LastDismissTick { get { return lastDismissTick; } }
+
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams cp = base.CreateParams;
+            cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW (Win10 fallback)
+            cp.ExStyle |= 0x00000080;    // WS_EX_TOOLWINDOW (hide from Alt+Tab)
+            return cp;
+        }
+    }
+
+    public TrayMenuForm(Action<string> actionHandler, Image bird) {
+        onAction = actionHandler;
+        birdIcon = bird;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) {
+            sc = Math.Max(1f, g.DpiX / 96f);
+        }
+        watchTimer.Interval = 100;
+        watchTimer.Tick += WatchFocusTick;
+        Deactivate += (s, e) => Dismiss();
+        MouseMove += OnHoverMove;
+        MouseLeave += (s, e) => { if (hoverId != null) { hoverId = null; Invalidate(); } };
+        MouseUp += OnMenuMouseUp;
+    }
+
+    int Px(float v) { return (int)Math.Round(v * sc); }
+
+    bool En() { return snap != null && string.Equals(snap.lang, "en", StringComparison.OrdinalIgnoreCase); }
+
+    string T(string zh, string en) { return En() ? en : zh; }
+
+    void ApplyChrome() {
+        if (!IsHandleCreated) return;
+        int dark = night ? 1 : 0;
+        if (DwmSetWindowAttribute(Handle, 20, ref dark, 4) != 0)
+            DwmSetWindowAttribute(Handle, 19, ref dark, 4);
+        int corner = 2; // DWMWCP_ROUND on Win11
+        DwmSetWindowAttribute(Handle, 33, ref corner, 4);
+        int border = night ? 0x004a3224 : 0x00e8dfd7; // BGR subtle border
+        DwmSetWindowAttribute(Handle, 34, ref border, 4);
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        ApplyChrome();
+    }
+
+    public void UpdateState(TraySnap next, bool isNight) {
+        if (next != null) snap = next;
+        bool themeChanged = night != isNight;
+        night = isNight;
+        if (themeChanged) ApplyChrome();
+        if (Visible) Invalidate();
+    }
+
+    public void SetTheme(bool isNight) {
+        if (night == isNight) return;
+        night = isNight;
+        ApplyChrome();
+        if (Visible) Invalidate();
+    }
+
+    public void ShowAt(Point cursor) {
+        hoverId = null;
+        int w = Px(274);
+        int h = ComputeLayout(w);
+        Size = new Size(w, h);
+        Rectangle area = Screen.FromPoint(cursor).WorkingArea;
+        int pad = Px(8);
+        int x = cursor.X - w / 2;
+        if (cursor.X + w + pad <= area.Right) x = cursor.X;
+        else if (cursor.X - w - pad >= area.Left) x = cursor.X - w;
+        if (x + w > area.Right - pad) x = area.Right - w - pad;
+        if (x < area.Left + pad) x = area.Left + pad;
+
+        int y = cursor.Y - h - Px(6);
+        if (y < area.Top + pad) y = cursor.Y + Px(6);
+        if (y + h > area.Bottom - pad) y = area.Bottom - h - pad;
+        if (y < area.Top + pad) y = area.Top + pad;
+
+        Location = new Point(x, y);
+        ApplyChrome();
+        Show();
+        SetWindowPos(Handle, new IntPtr(-1), x, y, w, h, 0x0040); // HWND_TOPMOST | SWP_SHOWWINDOW
+        SetForegroundWindow(Handle);
+        Activate();
+        Focus();
+        initialFg = GetForegroundWindow();
+        hadFocus = (initialFg == Handle);
+        if (!hadFocus) {
+            BeginInvoke(new Action(delegate {
+                if (!Visible || IsDisposed) return;
+                SetForegroundWindow(Handle);
+                Activate();
+                IntPtr fgNow = GetForegroundWindow();
+                if (fgNow == Handle) hadFocus = true;
+                else initialFg = fgNow;
+            }));
+        }
+        watchTimer.Start();
+        Invalidate();
+    }
+
+    public void Dismiss() {
+        watchTimer.Stop();
+        hoverId = null;
+        hadFocus = false;
+        initialFg = IntPtr.Zero;
+        if (Visible) {
+            lastDismissTick = Environment.TickCount;
+            Hide();
+        }
+    }
+
+    void WatchFocusTick(object sender, EventArgs e) {
+        if (!Visible || IsDisposed) { watchTimer.Stop(); return; }
+        IntPtr fg = GetForegroundWindow();
+        if (hadFocus) {
+            if (fg != Handle) Dismiss();
+            return;
+        }
+        if (fg == Handle) {
+            hadFocus = true;
+            return;
+        }
+        if (fg != initialFg || (initialFg != IntPtr.Zero && !IsWindowVisible(initialFg))) {
+            Dismiss();
+            return;
+        }
+        if (Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position)) {
+            Dismiss();
+        }
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+        if (keyData == Keys.Escape) {
+            Dismiss();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x001F) { // WM_CANCELMODE
+            Dismiss();
+        } else if (m.Msg == 0x001C && m.WParam == IntPtr.Zero) { // WM_ACTIVATEAPP false
+            Dismiss();
+        } else if (m.Msg == 0x0006 && ((m.WParam.ToInt32() & 0xFFFF) == 0)) { // WM_ACTIVATE WA_INACTIVE
+            Dismiss();
+        }
+        base.WndProc(ref m);
+    }
+
+    int ComputeLayout(int w) {
+        hits.Clear();
+        int padX = Px(8);
+        int innerW = w - padX * 2;
+        int y = Px(8);
+
+        // Header card
+        hits.Add(new HitItem { id = "open", rect = new Rectangle(padX, y, innerW, Px(52)) });
+        y += Px(52) + Px(9);
+
+        // 3-way outbound policy segmented bar
+        int segH = Px(32);
+        int segPad = Px(3);
+        int segW = (innerW - segPad * 2) / 3;
+        bool polDisabled = snap.busy || snap.mode == "follow";
+        hits.Add(new HitItem { id = "pol:PROXY", rect = new Rectangle(padX + segPad, y + segPad, segW, segH - segPad * 2), disabled = polDisabled });
+        hits.Add(new HitItem { id = "pol:DIRECT", rect = new Rectangle(padX + segPad + segW, y + segPad, segW, segH - segPad * 2), disabled = polDisabled });
+        hits.Add(new HitItem { id = "pol:BLOCK", rect = new Rectangle(padX + segPad + segW * 2, y + segPad, innerW - segPad * 2 - segW * 2, segH - segPad * 2), disabled = polDisabled });
+        y += segH + Px(9);
+
+        // Quick toggles
+        int swH = Px(35);
+        hits.Add(new HitItem { id = "system", rect = new Rectangle(padX, y, innerW, swH), disabled = snap.busy }); y += swH + Px(2);
+        hits.Add(new HitItem { id = "tun", rect = new Rectangle(padX, y, innerW, swH), disabled = snap.busy }); y += swH + Px(2);
+        hits.Add(new HitItem { id = "power", rect = new Rectangle(padX, y, innerW, Px(33)), disabled = snap.busy }); y += Px(33) + Px(9);
+
+        // Navigation & tools
+        int rowH = Px(33);
+        hits.Add(new HitItem { id = "open2", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(1);
+        hits.Add(new HitItem { id = "nodes", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(1);
+        hits.Add(new HitItem { id = "connections", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(1);
+        hits.Add(new HitItem { id = "copy", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(9);
+
+        // Quit
+        hits.Add(new HitItem { id = "quit", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(8);
+        return y;
+    }
+
+    string HitAt(Point p) {
+        for (int i = 0; i < hits.Count; i++) {
+            if (!hits[i].disabled && hits[i].rect.Contains(p)) return hits[i].id;
+        }
+        return null;
+    }
+
+    void OnHoverMove(object sender, MouseEventArgs e) {
+        string next = HitAt(e.Location);
+        if (next != hoverId) {
+            hoverId = next;
+            Cursor = next != null ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    void OnMenuMouseUp(object sender, MouseEventArgs e) {
+        if (e.Button != MouseButtons.Left) return;
+        string id = HitAt(e.Location);
+        if (id == null) return;
+        Dismiss();
+        if (onAction != null) onAction(id);
+    }
+
+    static GraphicsPath RoundRect(RectangleF r, float rad) {
+        GraphicsPath p = new GraphicsPath();
+        float d = rad * 2f;
+        if (d > r.Width) d = r.Width;
+        if (d > r.Height) d = r.Height;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    static void FillRound(Graphics g, Brush b, RectangleF r, float rad) {
+        using (var path = RoundRect(r, rad)) g.FillPath(b, path);
+    }
+
+    static void DrawRound(Graphics g, Pen pen, RectangleF r, float rad) {
+        using (var path = RoundRect(r, rad)) g.DrawPath(pen, path);
+    }
+
+    void DrawRowIcon(Graphics g, string kind, RectangleF r, Color c) {
+        using (var pen = new Pen(c, 1.55f * sc)) {
+            pen.StartCap = LineCap.Round;
+            pen.EndCap = LineCap.Round;
+            pen.LineJoin = LineJoin.Round;
+            float x = r.X, y = r.Y, w = r.Width, h = r.Height;
+            if (kind == "system") {
+                DrawRound(g, pen, new RectangleF(x + w * 0.08f, y + h * 0.14f, w * 0.84f, h * 0.54f), 2f * sc);
+                g.DrawLine(pen, x + w * 0.34f, y + h * 0.86f, x + w * 0.66f, y + h * 0.86f);
+                g.DrawLine(pen, x + w * 0.5f, y + h * 0.68f, x + w * 0.5f, y + h * 0.86f);
+            } else if (kind == "tun") {
+                PointF[] pts = new PointF[] {
+                    new PointF(x + w * 0.5f, y + h * 0.08f),
+                    new PointF(x + w * 0.86f, y + h * 0.24f),
+                    new PointF(x + w * 0.80f, y + h * 0.62f),
+                    new PointF(x + w * 0.5f, y + h * 0.92f),
+                    new PointF(x + w * 0.20f, y + h * 0.62f),
+                    new PointF(x + w * 0.14f, y + h * 0.24f)
+                };
+                g.DrawPolygon(pen, pts);
+            } else if (kind == "power") {
+                g.DrawArc(pen, x + w * 0.16f, y + h * 0.18f, w * 0.68f, h * 0.68f, -52f, 284f);
+                g.DrawLine(pen, x + w * 0.5f, y + h * 0.08f, x + w * 0.5f, y + h * 0.48f);
+            } else if (kind == "open2") {
+                float box = w * 0.34f;
+                DrawRound(g, pen, new RectangleF(x + w * 0.1f, y + h * 0.1f, box, box), 1.6f * sc);
+                DrawRound(g, pen, new RectangleF(x + w * 0.56f, y + h * 0.1f, box, box), 1.6f * sc);
+                DrawRound(g, pen, new RectangleF(x + w * 0.1f, y + h * 0.56f, box, box), 1.6f * sc);
+                DrawRound(g, pen, new RectangleF(x + w * 0.56f, y + h * 0.56f, box, box), 1.6f * sc);
+            } else if (kind == "nodes") {
+                g.DrawEllipse(pen, x + w * 0.12f, y + h * 0.12f, w * 0.76f, h * 0.76f);
+                PointF[] tri = new PointF[] {
+                    new PointF(x + w * 0.66f, y + h * 0.34f),
+                    new PointF(x + w * 0.54f, y + h * 0.56f),
+                    new PointF(x + w * 0.34f, y + h * 0.66f),
+                    new PointF(x + w * 0.46f, y + h * 0.44f)
+                };
+                g.DrawPolygon(pen, tri);
+            } else if (kind == "connections") {
+                PointF[] pts = new PointF[] {
+                    new PointF(x + w * 0.06f, y + h * 0.54f),
+                    new PointF(x + w * 0.28f, y + h * 0.54f),
+                    new PointF(x + w * 0.42f, y + h * 0.18f),
+                    new PointF(x + w * 0.60f, y + h * 0.84f),
+                    new PointF(x + w * 0.74f, y + h * 0.54f),
+                    new PointF(x + w * 0.94f, y + h * 0.54f)
+                };
+                g.DrawLines(pen, pts);
+            } else if (kind == "copy") {
+                DrawRound(g, pen, new RectangleF(x + w * 0.32f, y + h * 0.30f, w * 0.56f, h * 0.58f), 1.8f * sc);
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + w * 0.66f, y + h * 0.28f),
+                    new PointF(x + w * 0.66f, y + h * 0.14f),
+                    new PointF(x + w * 0.14f, y + h * 0.14f),
+                    new PointF(x + w * 0.14f, y + h * 0.68f),
+                    new PointF(x + w * 0.30f, y + h * 0.68f)
+                });
+            } else if (kind == "quit") {
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + w * 0.48f, y + h * 0.14f),
+                    new PointF(x + w * 0.16f, y + h * 0.14f),
+                    new PointF(x + w * 0.16f, y + h * 0.86f),
+                    new PointF(x + w * 0.48f, y + h * 0.86f)
+                });
+                g.DrawLine(pen, x + w * 0.42f, y + h * 0.50f, x + w * 0.88f, y + h * 0.50f);
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + w * 0.68f, y + h * 0.30f),
+                    new PointF(x + w * 0.88f, y + h * 0.50f),
+                    new PointF(x + w * 0.68f, y + h * 0.70f)
+                });
+            }
+        }
+    }
+
+    void DrawTogglePill(Graphics g, RectangleF r, bool on, Color accentOn) {
+        Color trackOff = night ? Color.FromArgb(47, 62, 87) : Color.FromArgb(203, 213, 225);
+        using (var tb = new SolidBrush(on ? accentOn : trackOff)) {
+            FillRound(g, tb, r, r.Height / 2f);
+        }
+        float knob = r.Height - 4f * sc;
+        float kx = on ? (r.Right - knob - 2f * sc) : (r.X + 2f * sc);
+        using (var kb = new SolidBrush(Color.White)) {
+            g.FillEllipse(kb, kx, r.Y + 2f * sc, knob, knob);
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        Color bg = night ? Color.FromArgb(15, 23, 42) : Color.FromArgb(255, 255, 255);
+        Color border = night ? Color.FromArgb(38, 52, 77) : Color.FromArgb(226, 232, 240);
+        Color divider = night ? Color.FromArgb(30, 44, 68) : Color.FromArgb(238, 242, 247);
+        Color hoverBg = night ? Color.FromArgb(27, 41, 66) : Color.FromArgb(241, 245, 249);
+        Color cardBg = night ? Color.FromArgb(20, 31, 52) : Color.FromArgb(246, 249, 253);
+        Color trackBg = night ? Color.FromArgb(10, 17, 31) : Color.FromArgb(241, 245, 249);
+        Color txt = night ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+        Color sub = night ? Color.FromArgb(148, 163, 184) : Color.FromArgb(100, 116, 139);
+        Color emerald = night ? Color.FromArgb(16, 185, 129) : Color.FromArgb(5, 150, 105);
+        Color emeraldSoft = night ? Color.FromArgb(34, 16, 185, 129) : Color.FromArgb(26, 5, 150, 105);
+        Color sky = night ? Color.FromArgb(56, 189, 248) : Color.FromArgb(2, 132, 199);
+        Color skySoft = night ? Color.FromArgb(36, 56, 189, 248) : Color.FromArgb(26, 2, 132, 199);
+        Color danger = night ? Color.FromArgb(248, 113, 113) : Color.FromArgb(220, 38, 38);
+        Color dangerSoft = night ? Color.FromArgb(34, 248, 113, 113) : Color.FromArgb(22, 220, 38, 38);
+        Color amber = night ? Color.FromArgb(251, 191, 36) : Color.FromArgb(217, 119, 6);
+
+        g.Clear(bg);
+        using (var bp = new Pen(border, 1f)) {
+            g.DrawRectangle(bp, 0, 0, Width - 1, Height - 1);
+        }
+
+        string fontName = "Microsoft YaHei UI";
+        using (var fTitle = new Font(fontName, 9.5f, FontStyle.Bold))
+        using (var fRow = new Font(fontName, 9f, FontStyle.Regular))
+        using (var fRowBold = new Font(fontName, 9f, FontStyle.Bold))
+        using (var fSmall = new Font(fontName, 7.8f, FontStyle.Regular))
+        using (var fSmallBold = new Font(fontName, 7.8f, FontStyle.Bold))
+        using (var fMono = new Font("Consolas", 8.2f, FontStyle.Regular))
+        using (var sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap }) {
+
+            bool isTun = snap.running && snap.mode == "tun";
+            bool isSys = snap.running && snap.mode == "system";
+            Color stateCol = isTun ? sky : (snap.running ? emerald : sub);
+            Color stateSoft = isTun ? skySoft : (snap.running ? emeraldSoft : (night ? Color.FromArgb(36, 148, 163, 184) : Color.FromArgb(26, 100, 116, 139)));
+
+            // 1. Header card
+            Rectangle hdr = hits[0].rect;
+            using (var hb = new SolidBrush(hoverId == "open" ? hoverBg : cardBg)) {
+                FillRound(g, hb, hdr, 8f * sc);
+            }
+            // Orb icon
+            RectangleF orb = new RectangleF(hdr.X + Px(10), hdr.Y + (hdr.Height - Px(30)) / 2f, Px(30), Px(30));
+            using (var rp = new Pen(stateCol, 2f * sc)) g.DrawEllipse(rp, orb);
+            RectangleF innerOrb = RectangleF.Inflate(orb, -2.2f * sc, -2.2f * sc);
+            if (birdIcon != null) {
+                var gs = g.Save();
+                using (var clip = new GraphicsPath()) {
+                    clip.AddEllipse(innerOrb);
+                    g.SetClip(clip);
+                    g.DrawImage(birdIcon, innerOrb);
+                    if (!snap.running) {
+                        using (var dim = new SolidBrush(Color.FromArgb(100, 15, 23, 42))) g.FillEllipse(dim, innerOrb);
+                    }
+                }
+                g.Restore(gs);
+            } else {
+                using (var ob = new SolidBrush(stateSoft)) g.FillEllipse(ob, innerOrb);
+            }
+            using (var rim = new SolidBrush(cardBg)) g.FillEllipse(rim, orb.Right - Px(8.5f), orb.Bottom - Px(8.5f), Px(9.5f), Px(9.5f));
+            using (var db = new SolidBrush(stateCol)) g.FillEllipse(db, orb.Right - Px(7f), orb.Bottom - Px(7f), Px(6.5f), Px(6.5f));
+
+            // Status pill badge top-right
+            string badgeTxt = snap.busy ? T("处理中", "Busy") : (isTun ? "TUN" : (snap.running ? (T("运行中", "On") + " :" + snap.port) : T("已停止", "Off")));
+            SizeF bSz = g.MeasureString(badgeTxt, fSmallBold);
+            float bw = Math.Min(Px(106), bSz.Width + Px(12));
+            RectangleF badgeRect = new RectangleF(hdr.Right - bw - Px(9), hdr.Y + Px(8), bw, Px(18));
+            using (var bb = new SolidBrush(stateSoft)) FillRound(g, bb, badgeRect, 9f * sc);
+            using (var bt = new SolidBrush(stateCol)) g.DrawString(badgeTxt, fSmallBold, bt, badgeRect, sfCenter);
+
+            // Title & subtitle
+            float tx = orb.Right + Px(10);
+            float twTitle = Math.Max(Px(50), badgeRect.X - tx - Px(4));
+            using (var tb = new SolidBrush(txt)) {
+                g.DrawString("HarborWing", fTitle, tb, new RectangleF(tx, hdr.Y + Px(7), twTitle, Px(20)), sfLeft);
+            }
+            string modeLbl = snap.mode == "system" ? T("系统代理", "System") : (snap.mode == "tun" ? "TUN" : (snap.mode == "local" ? T("本地代理", "Local") : T("跟随系统", "Follow")));
+            string subLine = snap.running
+                ? (!string.IsNullOrEmpty(snap.node) ? (snap.node + " · " + modeLbl) : (modeLbl + " · 127.0.0.1:" + snap.port))
+                : T("点击打开工作台或下方快捷启动", "Click to open dashboard");
+            using (var sb = new SolidBrush(sub)) {
+                g.DrawString(subLine, fSmall, sb, new RectangleF(tx, hdr.Y + Px(27), hdr.Right - tx - Px(10), Px(18)), sfLeft);
+            }
+
+            // Divider 1
+            DrawDivider(g, divider, hdr.Bottom + Px(4.5f));
+
+            // 2. 3-way outbound policy bar
+            Rectangle segTrack = new Rectangle(hits[0].rect.X, hits[1].rect.Y - Px(3), hits[0].rect.Width, Px(32));
+            using (var tb = new SolidBrush(trackBg)) FillRound(g, tb, segTrack, 8f * sc);
+            string[] polVals = new string[] { "PROXY", "DIRECT", "BLOCK" };
+            string[] polNames = new string[] { T("代理", "Proxy"), T("直连", "Direct"), T("拦截", "Block") };
+            bool polMuted = snap.mode == "follow";
+            for (int i = 0; i < 3; i++) {
+                HitItem hi = hits[1 + i];
+                bool active = string.Equals(snap.def, polVals[i], StringComparison.OrdinalIgnoreCase);
+                bool hov = hoverId == hi.id;
+                Color actBg = i == 0 ? emeraldSoft : (i == 1 ? skySoft : dangerSoft);
+                Color actFg = i == 0 ? emerald : (i == 1 ? sky : danger);
+                if (active) {
+                    using (var ab = new SolidBrush(polMuted ? (night ? Color.FromArgb(24, 148, 163, 184) : Color.FromArgb(26, 148, 163, 184)) : actBg)) {
+                        FillRound(g, ab, hi.rect, 6f * sc);
+                    }
+                } else if (hov) {
+                    using (var hb = new SolidBrush(hoverBg)) FillRound(g, hb, hi.rect, 6f * sc);
+                }
+                Color fg = polMuted ? Color.FromArgb(130, sub) : (active ? actFg : (hov ? txt : sub));
+                using (var fb = new SolidBrush(fg)) {
+                    g.DrawString(polNames[i], active ? fRowBold : fRow, fb, hi.rect, sfCenter);
+                }
+            }
+
+            // Divider 2
+            DrawDivider(g, divider, segTrack.Bottom + Px(4.5f));
+
+            // 3. Toggles & Actions
+            for (int i = 4; i < hits.Count; i++) {
+                HitItem hi = hits[i];
+                bool hov = hoverId == hi.id;
+                bool isQuit = hi.id == "quit";
+                if (hov) {
+                    using (var hb = new SolidBrush(isQuit ? dangerSoft : hoverBg)) {
+                        FillRound(g, hb, hi.rect, 7f * sc);
+                    }
+                }
+                Color icCol = isQuit ? (hov ? danger : sub)
+                    : (hi.id == "system" && isSys) ? emerald
+                    : (hi.id == "tun" && isTun) ? sky
+                    : (hi.id == "power") ? (snap.running ? amber : emerald)
+                    : (hov ? txt : sub);
+                Color txtCol = isQuit ? (hov ? danger : txt)
+                    : (hi.disabled ? Color.FromArgb(120, sub) : txt);
+
+                RectangleF icRect = new RectangleF(hi.rect.X + Px(10), hi.rect.Y + (hi.rect.Height - Px(15)) / 2f, Px(15), Px(15));
+                DrawRowIcon(g, hi.id, icRect, icCol);
+
+                string label = "";
+                if (hi.id == "system") label = T("系统代理", "System Proxy");
+                else if (hi.id == "tun") label = T("TUN 模式", "TUN Mode");
+                else if (hi.id == "power") label = snap.running ? T("停止代理", "Stop Proxy") : T("启动代理", "Start Proxy");
+                else if (hi.id == "open2") label = T("打开工作台", "Open Dashboard");
+                else if (hi.id == "nodes") label = T("代理节点", "Proxy Nodes");
+                else if (hi.id == "connections") label = T("流量与进程", "Traffic & Processes");
+                else if (hi.id == "copy") label = T("复制代理地址", "Copy Proxy");
+                else if (hi.id == "quit") label = T("退出 HarborWing", "Quit HarborWing");
+
+                float rightPad = (hi.id == "system" || hi.id == "tun") ? Px(48) : (hi.id == "copy" ? Px(72) : Px(38));
+                RectangleF lblRect = new RectangleF(icRect.Right + Px(10), hi.rect.Y, hi.rect.Width - (icRect.Right - hi.rect.X) - Px(12) - rightPad, hi.rect.Height);
+                using (var tb = new SolidBrush(txtCol)) {
+                    g.DrawString(label, fRow, tb, lblRect, sfLeft);
+                }
+
+                if (hi.id == "system") {
+                    RectangleF pill = new RectangleF(hi.rect.Right - Px(42), hi.rect.Y + (hi.rect.Height - Px(18)) / 2f, Px(32), Px(18));
+                    DrawTogglePill(g, pill, isSys, emerald);
+                } else if (hi.id == "tun") {
+                    RectangleF pill = new RectangleF(hi.rect.Right - Px(42), hi.rect.Y + (hi.rect.Height - Px(18)) / 2f, Px(32), Px(18));
+                    DrawTogglePill(g, pill, isTun, sky);
+                    if (!snap.admin && !isTun) {
+                        using (var sb = new SolidBrush(sub)) {
+                            g.DrawString(T("管理员", "Admin"), fSmall, sb, new RectangleF(hi.rect.X, hi.rect.Y, pill.X - hi.rect.X - Px(6), hi.rect.Height), sfRight);
+                        }
+                    }
+                } else if (hi.id == "nodes" && snap.nodesCount > 0) {
+                    using (var sb = new SolidBrush(sub)) {
+                        g.DrawString(snap.nodesCount.ToString(), fMono, sb, new RectangleF(hi.rect.Right - Px(46), hi.rect.Y, Px(36), hi.rect.Height), sfRight);
+                    }
+                } else if (hi.id == "copy") {
+                    using (var sb = new SolidBrush(sub)) {
+                        g.DrawString(":" + snap.port, fMono, sb, new RectangleF(hi.rect.Right - Px(64), hi.rect.Y, Px(54), hi.rect.Height), sfRight);
+                    }
+                }
+
+                if (hi.id == "power" || hi.id == "copy") {
+                    DrawDivider(g, divider, hi.rect.Bottom + Px(4.5f));
+                }
+            }
+        }
+    }
+
+    void DrawDivider(Graphics g, Color c, float y) {
+        using (var pen = new Pen(c, 1f)) {
+            g.DrawLine(pen, Px(12), y, Width - Px(12), y);
+        }
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing) watchTimer.Dispose();
+        base.Dispose(disposing);
+    }
+}
 
 class WingView : Form {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
-    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd,IntPtr hAfter,int x,int y,int cx,int cy,uint flags);
-    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hWnd,IntPtr rect,IntPtr hrgn,uint flags);
-    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd,int msg,IntPtr wParam,IntPtr lParam);
-    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle,int key,ref int value,int size);
-    WebView2 view=new WebView2();
-    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hAfter, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hWnd, IntPtr rect, IntPtr hrgn, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle, int key, ref int value, int size);
+    WebView2 view = new WebView2();
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct TrayData {
         public int size;
         public IntPtr hwnd;
-        public uint id,flags,callback;
+        public uint id, flags, callback;
         public IntPtr icon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string tip;
-        public uint state,mask;
-        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=256)] public string info;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string tip;
+        public uint state, mask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string info;
         public uint version;
-        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=64)] public string title;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string title;
         public uint infoFlags;
         public Guid guid;
         public IntPtr balloon;
     }
-    [DllImport("shell32.dll",CharSet=CharSet.Unicode)] static extern bool Shell_NotifyIcon(uint action,ref TrayData data);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern bool Shell_NotifyIcon(uint action, ref TrayData data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
     TrayData tray;
-    int taskbar=RegisterWindowMessage("TaskbarCreated");
-    ContextMenuStrip menu=new ContextMenuStrip();
+    int taskbar = RegisterWindowMessage("TaskbarCreated");
+    TrayMenuForm trayMenu;
+    TraySnap snap = new TraySnap();
+    Image birdImg;
     bool trayLive, quitting;
     EventWaitHandle restore;
     Icon iconOn, iconTun, iconOff;
-    string trayState="off";
-    int lastTheme=-1;
-    void ApplyTitleBarTheme(bool night, bool force=false){
-        int dark=night?1:0;
-        if(!force && lastTheme==dark)return;
-        lastTheme=dark;
-        if(DwmSetWindowAttribute(Handle,20,ref dark,4)!=0)
-            DwmSetWindowAttribute(Handle,19,ref dark,4);
-        int capColor=night?0x0026160d:0x00fdfaf8;
-        int txtColor=night?0x00f9f5f1:0x002a170f;
-        DwmSetWindowAttribute(Handle,35,ref capColor,4);
-        DwmSetWindowAttribute(Handle,36,ref txtColor,4);
-        BackColor=night?Color.FromArgb(10,17,31):Color.FromArgb(243,246,250);
-        try{view.DefaultBackgroundColor=BackColor;}catch{}
-        if(Visible){
-            SetWindowPos(Handle,IntPtr.Zero,0,0,0,0,0x0037);
-            RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0585);
-            if(Form.ActiveForm==this){
-                SendMessage(Handle,0x0086,IntPtr.Zero,IntPtr.Zero);
-                SendMessage(Handle,0x0086,new IntPtr(1),IntPtr.Zero);
+    string trayState = "off";
+    int lastTheme = -1;
+    int lastLeftClickTick;
+
+    void ApplyTitleBarTheme(bool night, bool force = false) {
+        int dark = night ? 1 : 0;
+        if (!force && lastTheme == dark) return;
+        lastTheme = dark;
+        if (DwmSetWindowAttribute(Handle, 20, ref dark, 4) != 0)
+            DwmSetWindowAttribute(Handle, 19, ref dark, 4);
+        int capColor = night ? 0x0026160d : 0x00fdfaf8;
+        int txtColor = night ? 0x00f9f5f1 : 0x002a170f;
+        DwmSetWindowAttribute(Handle, 35, ref capColor, 4);
+        DwmSetWindowAttribute(Handle, 36, ref txtColor, 4);
+        BackColor = night ? Color.FromArgb(10, 17, 31) : Color.FromArgb(243, 246, 250);
+        try { view.DefaultBackgroundColor = BackColor; } catch { }
+        if (trayMenu != null && !trayMenu.IsDisposed) trayMenu.SetTheme(night);
+        if (Visible) {
+            SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0037);
+            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, 0x0585);
+            if (Form.ActiveForm == this) {
+                SendMessage(Handle, 0x0086, IntPtr.Zero, IntPtr.Zero);
+                SendMessage(Handle, 0x0086, new IntPtr(1), IntPtr.Zero);
             }
         }
     }
-    static Icon BuildCircularStatusIcon(Image bird, Color ring, Color dotColor, Color fillTop, Color fillBot, bool active){
-        const int S=64;
-        using(var bmp=new Bitmap(S,S)){
-            using(var g=Graphics.FromImage(bmp)){
-                g.SmoothingMode=SmoothingMode.AntiAlias;
-                g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+
+    static Icon BuildCircularStatusIcon(Image bird, Color ring, Color dotColor, Color fillTop, Color fillBot, bool active) {
+        const int S = 64;
+        using (var bmp = new Bitmap(S, S)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
-                if(bird!=null){
-                    // Outer status ring matching the in-app circular brand orb
-                    using(var pen=new Pen(ring,active?4.6f:3.4f)){
-                        g.DrawEllipse(pen,3.5f,3.5f,S-7f,S-7f);
+                if (bird != null) {
+                    using (var pen = new Pen(ring, active ? 5.0f : 3.8f)) {
+                        g.DrawEllipse(pen, 4.0f, 4.0f, S - 8.0f, S - 8.0f);
                     }
-                    // Circular clipped HarborWing bird emblem in the center
-                    var inner=new RectangleF(7f,7f,S-14f,S-14f);
-                    var state=g.Save();
-                    using(var clip=new GraphicsPath()){
+                    var inner = new RectangleF(7.5f, 7.5f, S - 15.0f, S - 15.0f);
+                    var state = g.Save();
+                    using (var clip = new GraphicsPath()) {
                         clip.AddEllipse(inner);
                         g.SetClip(clip);
-                        g.DrawImage(bird,inner);
-                        if(!active){
-                            using(var dim=new SolidBrush(Color.FromArgb(115,15,23,42))){
-                                g.FillEllipse(dim,inner);
+                        g.DrawImage(bird, inner);
+                        if (!active) {
+                            using (var dim = new SolidBrush(Color.FromArgb(115, 15, 23, 42))) {
+                                g.FillEllipse(dim, inner);
                             }
                         }
                     }
                     g.Restore(state);
-                }else{
-                    using(var bg=new LinearGradientBrush(new Rectangle(4,4,S-8,S-8),fillTop,fillBot,LinearGradientMode.ForwardDiagonal)){
-                        g.FillEllipse(bg,4,4,S-8,S-8);
+                } else {
+                    using (var bg = new LinearGradientBrush(new Rectangle(4, 4, S - 8, S - 8), fillTop, fillBot, LinearGradientMode.ForwardDiagonal)) {
+                        g.FillEllipse(bg, 4, 4, S - 8, S - 8);
                     }
-                    using(var pen=new Pen(ring,active?4.6f:3.6f)){
-                        g.DrawEllipse(pen,5f,5f,S-10f,S-10f);
+                    using (var pen = new Pen(ring, active ? 4.8f : 3.6f)) {
+                        g.DrawEllipse(pen, 5f, 5f, S - 10f, S - 10f);
                     }
-                    using(var p=new Pen(active?Color.White:Color.FromArgb(205,216,230),4.6f)){
-                        p.StartCap=LineCap.Round; p.EndCap=LineCap.Round;
-                        g.DrawArc(p,19f,19f,26f,26f,-55f,290f);
-                        g.DrawLine(p,32f,15f,32f,30f);
+                    using (var p = new Pen(active ? Color.White : Color.FromArgb(205, 216, 230), 4.6f)) {
+                        p.StartCap = LineCap.Round; p.EndCap = LineCap.Round;
+                        g.DrawArc(p, 19f, 19f, 26f, 26f, -55f, 290f);
+                        g.DrawLine(p, 32f, 15f, 32f, 30f);
                     }
                 }
-                // Bottom-right status indicator dot
-                var dotRect=new RectangleF(S-20f,S-20f,15f,15f);
-                using(var rim=new SolidBrush(Color.FromArgb(10,22,40))){
-                    g.FillEllipse(rim,dotRect.X-2.5f,dotRect.Y-2.5f,dotRect.Width+5f,dotRect.Height+5f);
+                // Bottom-right status indicator dot tucked cleanly inside icon bounds
+                var dotRect = new RectangleF(S - 19.5f, S - 19.5f, 14.5f, 14.5f);
+                using (var rim = new SolidBrush(Color.FromArgb(10, 22, 40))) {
+                    g.FillEllipse(rim, dotRect.X - 2.3f, dotRect.Y - 2.3f, dotRect.Width + 4.6f, dotRect.Height + 4.6f);
                 }
-                using(var dot=new SolidBrush(dotColor)){
-                    g.FillEllipse(dot,dotRect);
+                using (var dot = new SolidBrush(dotColor)) {
+                    g.FillEllipse(dot, dotRect);
                 }
             }
-            IntPtr h=bmp.GetHicon();
-            try{return (Icon)Icon.FromHandle(h).Clone();}
-            finally{DestroyIcon(h);}
+            IntPtr h = bmp.GetHicon();
+            try { return (Icon)Icon.FromHandle(h).Clone(); }
+            finally { DestroyIcon(h); }
         }
     }
-    void ApplyStatusIcon(string st){
-        trayState=st;
-        Icon chosen=st=="tun"?iconTun:(st=="on"?iconOn:iconOff);
-        if(chosen==null)return;
-        Icon=chosen;
-        if(trayLive){
-            tray.icon=chosen.Handle;
-            tray.tip=st=="tun"?"HarborWing · TUN 运行中":(st=="on"?"HarborWing · 代理运行中":"HarborWing · 已停止");
-            Shell_NotifyIcon(1,ref tray);
+
+    string BuildTooltip() {
+        bool en = string.Equals(snap.lang, "en", StringComparison.OrdinalIgnoreCase);
+        string tip;
+        if (!snap.running) {
+            tip = en ? "HarborWing · Stopped\nLeft-click to open, right-click for menu"
+                     : "HarborWing · 已停止\n左键打开工作台，右键快捷菜单";
+        } else {
+            string modeTxt = snap.mode == "tun" ? "TUN"
+                : (snap.mode == "system" ? (en ? "System Proxy" : "系统代理")
+                : (snap.mode == "local" ? (en ? "Local Proxy" : "本地代理") : (en ? "Follow System" : "跟随系统")));
+            string polTxt = snap.def == "PROXY" ? (en ? "Proxy" : "默认代理")
+                : (snap.def == "BLOCK" ? (en ? "Block" : "默认拦截") : (en ? "Direct" : "默认直连"));
+            string head = en ? ("HarborWing · Running (" + modeTxt + ")") : ("HarborWing · 运行中（" + modeTxt + "）");
+            string mid = !string.IsNullOrEmpty(snap.node)
+                ? ((en ? "\nNode: " : "\n节点：") + snap.node)
+                : ((en ? "\nPolicy: " : "\n策略：") + polTxt);
+            string tail = "\n127.0.0.1:" + snap.port;
+            tip = head + mid + tail;
+        }
+        if (tip.Length > 120) tip = tip.Substring(0, 119) + "…";
+        return tip;
+    }
+
+    void ApplyStatusIcon(string st) {
+        trayState = st;
+        Icon chosen = st == "tun" ? iconTun : (st == "on" ? iconOn : iconOff);
+        if (chosen == null) return;
+        Icon = chosen;
+        if (trayLive) {
+            tray.icon = chosen.Handle;
+            tray.tip = BuildTooltip();
+            Shell_NotifyIcon(1, ref tray);
         }
     }
-    void RegisterTray(){
-        Icon chosen=trayState=="tun"?iconTun:(trayState=="on"?iconOn:iconOff);
-        tray.size=Marshal.SizeOf(typeof(TrayData));tray.hwnd=Handle;tray.id=1;tray.flags=7;
-        tray.callback=0x8001;tray.icon=(chosen??Icon).Handle;
-        tray.tip=trayState=="on"?"HarborWing · 代理运行中":"HarborWing · 双击打开，右键菜单";
-        trayLive=Shell_NotifyIcon(0,ref tray);
-        if(!trayLive && !Visible)RestoreView();
-        Post(trayLive?"{\"tray\":true}":"{\"tray\":false}");
+
+    static bool ReadBool(Dictionary<string, object> d, string key, bool fallback) {
+        object v;
+        if (d.TryGetValue(key, out v) && v is bool) return (bool)v;
+        return fallback;
     }
-    protected override void WndProc(ref Message m){
-        if(m.Msg==0x8001){
-            if(m.LParam.ToInt32()==0x203)RestoreView();
-            if(m.LParam.ToInt32()==0x205)menu.Show(Cursor.Position);
+
+    static int ReadInt(Dictionary<string, object> d, string key, int fallback) {
+        object v;
+        if (d.TryGetValue(key, out v) && v != null) {
+            try { return Convert.ToInt32(v); } catch { }
+        }
+        return fallback;
+    }
+
+    static string ReadStr(Dictionary<string, object> d, string key, string fallback) {
+        object v;
+        if (d.TryGetValue(key, out v) && v != null) return v.ToString();
+        return fallback;
+    }
+
+    void UpdateTrayState(string json) {
+        try {
+            var ser = new JavaScriptSerializer();
+            var d = ser.Deserialize<Dictionary<string, object>>(json);
+            if (d == null) return;
+            var next = new TraySnap();
+            next.running = ReadBool(d, "running", snap.running);
+            next.busy = ReadBool(d, "busy", false);
+            next.admin = ReadBool(d, "admin", false);
+            next.mode = ReadStr(d, "mode", "follow");
+            next.def = ReadStr(d, "def", "DIRECT");
+            next.port = ReadInt(d, "port", 7890);
+            next.node = ReadStr(d, "node", "");
+            next.lang = ReadStr(d, "lang", "zh");
+            next.nodesCount = ReadInt(d, "nodesCount", 0);
+            next.sysOwner = ReadStr(d, "sysOwner", "");
+            snap = next;
+            if (trayMenu != null && !trayMenu.IsDisposed) {
+                trayMenu.UpdateState(snap, lastTheme != 0);
+            }
+            if (trayLive) {
+                tray.tip = BuildTooltip();
+                Shell_NotifyIcon(1, ref tray);
+            }
+        } catch { }
+    }
+
+    void HandleTrayAction(string id) {
+        if (id == "open" || id == "open2") {
+            RestoreView();
+            Post("{\"page\":\"home\"}");
+        } else if (id == "nodes") {
+            RestoreView();
+            Post("{\"page\":\"nodes\"}");
+        } else if (id == "connections") {
+            RestoreView();
+            Post("{\"page\":\"connections\"}");
+        } else if (id == "copy") {
+            try { Clipboard.SetText("127.0.0.1:" + snap.port); } catch { }
+            Post("{\"trayAction\":\"copied\"}");
+        } else if (id == "power") {
+            Post("{\"trayAction\":\"power\"}");
+        } else if (id == "system") {
+            Post("{\"trayAction\":\"system\"}");
+        } else if (id == "tun") {
+            Post("{\"trayAction\":\"tun\"}");
+        } else if (id.StartsWith("pol:")) {
+            string pol = id.Substring(4);
+            Post("{\"trayAction\":\"policy\",\"value\":\"" + pol + "\"}");
+        } else if (id == "quit") {
+            quitting = true;
+            Close();
+        }
+    }
+
+    void RegisterTray() {
+        Icon chosen = trayState == "tun" ? iconTun : (trayState == "on" ? iconOn : iconOff);
+        tray.size = Marshal.SizeOf(typeof(TrayData)); tray.hwnd = Handle; tray.id = 1; tray.flags = 7;
+        tray.callback = 0x8001; tray.icon = (chosen ?? Icon).Handle;
+        tray.tip = BuildTooltip();
+        trayLive = Shell_NotifyIcon(0, ref tray);
+        if (!trayLive && !Visible) RestoreView();
+        Post(trayLive ? "{\"tray\":true}" : "{\"tray\":false}");
+    }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x8001) {
+            int ev = m.LParam.ToInt32();
+            if (ev == 0x202 || ev == 0x203) { // WM_LBUTTONUP / WM_LBUTTONDBLCLK
+                if (trayMenu != null && trayMenu.Visible) trayMenu.Dismiss();
+                int now = Environment.TickCount;
+                if (now - lastLeftClickTick > 180) {
+                    lastLeftClickTick = now;
+                    RestoreView();
+                }
+            } else if (ev == 0x205 || ev == 0x007B) { // WM_RBUTTONUP / WM_CONTEXTMENU
+                if (trayMenu != null && !trayMenu.IsDisposed) {
+                    if (trayMenu.Visible || Math.Abs(Environment.TickCount - trayMenu.LastDismissTick) < 220) {
+                        trayMenu.Dismiss();
+                    } else {
+                        trayMenu.UpdateState(snap, lastTheme != 0);
+                        trayMenu.ShowAt(Cursor.Position);
+                    }
+                }
+            }
             return;
         }
-        if(taskbar!=0 && m.Msg==taskbar && !test)RegisterTray();
+        if (taskbar != 0 && m.Msg == taskbar && !test) RegisterTray();
         base.WndProc(ref m);
     }
-    string dir=Directory.GetCurrentDirectory();
-    bool test,ready;
-    static int result=3;
+
+    string dir = Directory.GetCurrentDirectory();
+    bool test, ready;
+    static int result = 3;
     static string cache;
-    static void Send(string line){Console.Out.WriteLine(line); Console.Out.Flush();}
-    [STAThread] static int Main(string[] args){
+    static void Send(string line) { Console.Out.WriteLine(line); Console.Out.Flush(); }
+    [STAThread] static int Main(string[] args) {
         SetProcessDPIAware();
-        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)));
-        Console.SetIn(new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false)));
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)));
+        Console.SetIn(new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false)));
         Application.EnableVisualStyles();
-        cache=Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"),"HarborWing","View");
-        Application.Run(new WingView(args.Length>0 && args[0]=="--test"));
+        cache = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "HarborWing", "View");
+        Application.Run(new WingView(args.Length > 0 && args[0] == "--test"));
         return result;
     }
-    void RestoreView(){
-        Show(); if(WindowState==FormWindowState.Minimized)WindowState=FormWindowState.Normal;
+
+    void RestoreView() {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        SetForegroundWindow(Handle);
         Activate();
-        if(lastTheme>=0)ApplyTitleBarTheme(lastTheme==1,true);
+        if (lastTheme >= 0) ApplyTitleBarTheme(lastTheme == 1, true);
         view.Focus();
     }
-    WingView(bool testing){
-        test=testing;
-        Image bird=null;
-        string birdPath=Path.Combine(dir,"docs","harbor.png");
-        if(File.Exists(birdPath)){
-            try{using(var fs=File.OpenRead(birdPath))bird=Image.FromStream(fs);}catch{}
+
+    WingView(bool testing) {
+        test = testing;
+        string birdPath = Path.Combine(dir, "docs", "harbor.png");
+        if (File.Exists(birdPath)) {
+            try { using (var fs = File.OpenRead(birdPath)) birdImg = Image.FromStream(fs); } catch { }
         }
-        try{
-            iconOn=BuildCircularStatusIcon(bird,Color.FromArgb(52,211,153),Color.FromArgb(16,185,129),Color.FromArgb(14,116,144),Color.FromArgb(5,150,105),true);
-            iconTun=BuildCircularStatusIcon(bird,Color.FromArgb(56,189,248),Color.FromArgb(56,189,248),Color.FromArgb(29,78,216),Color.FromArgb(14,165,233),true);
-            iconOff=BuildCircularStatusIcon(bird,Color.FromArgb(148,163,184),Color.FromArgb(100,116,139),Color.FromArgb(51,65,85),Color.FromArgb(30,41,59),false);
-        }finally{if(bird!=null)bird.Dispose();}
-        Text="HarborWing"; Icon=iconOff;
-        StartPosition=FormStartPosition.CenterScreen;
-        var area=Screen.PrimaryScreen.WorkingArea;
-        MinimumSize=new Size(Math.Min(860,area.Width),Math.Min(600,area.Height));
-        Size=new Size(Math.Min(1240,area.Width),Math.Min(820,area.Height));
-        BackColor=Color.FromArgb(244,247,253);
-        view.Dock=DockStyle.Fill;
-        view.DefaultBackgroundColor=BackColor;
+        iconOn = BuildCircularStatusIcon(birdImg, Color.FromArgb(52, 211, 153), Color.FromArgb(16, 185, 129), Color.FromArgb(14, 116, 144), Color.FromArgb(5, 150, 105), true);
+        iconTun = BuildCircularStatusIcon(birdImg, Color.FromArgb(56, 189, 248), Color.FromArgb(56, 189, 248), Color.FromArgb(29, 78, 216), Color.FromArgb(14, 165, 233), true);
+        iconOff = BuildCircularStatusIcon(birdImg, Color.FromArgb(148, 163, 184), Color.FromArgb(100, 116, 139), Color.FromArgb(51, 65, 85), Color.FromArgb(30, 41, 59), false);
+
+        Text = "HarborWing"; Icon = iconOff;
+        StartPosition = FormStartPosition.CenterScreen;
+        var area = Screen.PrimaryScreen.WorkingArea;
+        MinimumSize = new Size(Math.Min(860, area.Width), Math.Min(600, area.Height));
+        Size = new Size(Math.Min(1240, area.Width), Math.Min(820, area.Height));
+        BackColor = Color.FromArgb(244, 247, 253);
+        view.Dock = DockStyle.Fill;
+        view.DefaultBackgroundColor = BackColor;
         Controls.Add(view);
 
-        menu.Items.Add("打开工作台",null,(s,e)=>RestoreView());
-        menu.Items.Add("流量与进程",null,(s,e)=>{RestoreView();Post("{\"page\":\"connections\"}");});
-        menu.Items.Add("启动 / 停止",null,(s,e)=>{RestoreView();Post("{\"trigger\":\"toggle\"}");});
-        menu.Items.Add("退出 HarborWing",null,(s,e)=>{quitting=true;Close();});
-        FormClosing+=(s,e)=>{
-            if(!test && !quitting && trayLive && e.CloseReason==CloseReason.UserClosing){
-                e.Cancel=true;
+        trayMenu = new TrayMenuForm(HandleTrayAction, birdImg);
+
+        FormClosing += (s, e) => {
+            if (!test && !quitting && trayLive && e.CloseReason == CloseReason.UserClosing) {
+                e.Cancel = true;
                 Hide();
             }
         };
-        FormClosed+=(s,e)=>{
-            if(trayLive)Shell_NotifyIcon(2,ref tray);
-            if(restore!=null)restore.Dispose();
-            if(iconOn!=null)iconOn.Dispose();
-            if(iconTun!=null)iconTun.Dispose();
-            if(iconOff!=null)iconOff.Dispose();
-            menu.Dispose();view.Dispose();
+        FormClosed += (s, e) => {
+            if (trayLive) Shell_NotifyIcon(2, ref tray);
+            if (restore != null) restore.Dispose();
+            if (trayMenu != null) trayMenu.Dispose();
+            if (iconOn != null) iconOn.Dispose();
+            if (iconTun != null) iconTun.Dispose();
+            if (iconOff != null) iconOff.Dispose();
+            if (birdImg != null) birdImg.Dispose();
+            view.Dispose();
         };
-        Shown+=async(s,e)=>{
+        Shown += async (s, e) => {
             try {
                 RegisterTray();
-                if(!test){
-                    restore=new EventWaitHandle(false,EventResetMode.AutoReset,"Local\\HarborWingRestore");
-                    var ticker=new System.Windows.Forms.Timer(){Interval=500};
-                    ticker.Tick+=(a,z)=>{if(restore.WaitOne(0))RestoreView();};ticker.Start();
+                if (!test) {
+                    restore = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\HarborWingRestore");
+                    var ticker = new System.Windows.Forms.Timer() { Interval = 500 };
+                    ticker.Tick += (a, z) => { if (restore.WaitOne(0)) RestoreView(); }; ticker.Start();
                 }
-                var env=await CoreWebView2Environment.CreateAsync(null,cache);
+                var env = await CoreWebView2Environment.CreateAsync(null, cache);
                 await view.EnsureCoreWebView2Async(env);
-                var core=view.CoreWebView2;
-                core.Settings.AreDevToolsEnabled=false;
-                core.Settings.AreDefaultContextMenusEnabled=false;
-                core.Settings.AreHostObjectsAllowed=false;
-                core.Settings.IsStatusBarEnabled=false;
-                core.NewWindowRequested+=(sender,ev)=>ev.Handled=true;
-                core.PermissionRequested+=(sender,ev)=>ev.State=CoreWebView2PermissionState.Deny;
-                core.SetVirtualHostNameToFolderMapping("app.harborwing.invalid",Path.Combine(dir,"desktop"),CoreWebView2HostResourceAccessKind.Deny);
-                core.SetVirtualHostNameToFolderMapping("assets.harborwing.invalid",Path.Combine(dir,"docs"),CoreWebView2HostResourceAccessKind.Allow);
-                string url="https://app.harborwing.invalid/home.html"+(test?"?test":"");
-                core.NavigationStarting+=(sender,ev)=>{if(ev.Uri!=url)ev.Cancel=true;};
-                core.WebMessageReceived+=async(sender,ev)=>{
-                    if(ev.Source!=url)return;
-                    string msg=ev.TryGetWebMessageAsString();
-                    if(msg=="ready"&&!ready){
-                        ready=true; result=0;Post(trayLive?"{\"tray\":true}":"{\"tray\":false}");Send("{\"cmd\":\"ready\",\"tray\":"+(trayLive?"true":"false")+"}");
-                        var thread=new Thread(Read);thread.IsBackground=true;thread.Start();
-                    }else if(msg=="night"||msg=="day"){
-                        ApplyTitleBarTheme(msg=="night");
-                    }else if(msg=="status:on"||msg=="status:tun"||msg=="status:off"){
+                var core = view.CoreWebView2;
+                core.Settings.AreDevToolsEnabled = false;
+                core.Settings.AreDefaultContextMenusEnabled = false;
+                core.Settings.AreHostObjectsAllowed = false;
+                core.Settings.IsStatusBarEnabled = false;
+                core.NewWindowRequested += (sender, ev) => ev.Handled = true;
+                core.PermissionRequested += (sender, ev) => ev.State = CoreWebView2PermissionState.Deny;
+                core.SetVirtualHostNameToFolderMapping("app.harborwing.invalid", Path.Combine(dir, "desktop"), CoreWebView2HostResourceAccessKind.Deny);
+                core.SetVirtualHostNameToFolderMapping("assets.harborwing.invalid", Path.Combine(dir, "docs"), CoreWebView2HostResourceAccessKind.Allow);
+                string url = "https://app.harborwing.invalid/home.html" + (test ? "?test" : "");
+                core.NavigationStarting += (sender, ev) => { if (ev.Uri != url) ev.Cancel = true; };
+                core.WebMessageReceived += async (sender, ev) => {
+                    if (ev.Source != url) return;
+                    string msg = ev.TryGetWebMessageAsString();
+                    if (msg == "ready" && !ready) {
+                        ready = true; result = 0; Post(trayLive ? "{\"tray\":true}" : "{\"tray\":false}"); Send("{\"cmd\":\"ready\",\"tray\":" + (trayLive ? "true" : "false") + "}");
+                        var thread = new Thread(Read); thread.IsBackground = true; thread.Start();
+                    } else if (msg == "night" || msg == "day") {
+                        ApplyTitleBarTheme(msg == "night");
+                    } else if (msg == "status:on" || msg == "status:tun" || msg == "status:off") {
                         ApplyStatusIcon(msg.Substring(7));
-                    }else if(msg=="minimize"){WindowState=FormWindowState.Minimized;}
-                    else if(msg=="hide"){if(trayLive)Hide();else WindowState=FormWindowState.Minimized;}
-                    else if((msg=="passed"||msg=="captureDark") && test){
-                        if(Directory.Exists(Path.Combine(dir,"build"))){
-                            using(var stream=File.Create(Path.Combine(dir,"build",msg=="passed"?"dashboard.png":"night.png"))){
-                                await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,stream);
+                    } else if (msg.StartsWith("trayState:")) {
+                        UpdateTrayState(msg.Substring(10));
+                    } else if (msg == "restore") {
+                        RestoreView();
+                    } else if (msg == "minimize") { WindowState = FormWindowState.Minimized; }
+                    else if (msg == "hide") { if (trayLive) Hide(); else WindowState = FormWindowState.Minimized; }
+                    else if ((msg == "passed" || msg == "captureDark") && test) {
+                        if (Directory.Exists(Path.Combine(dir, "build"))) {
+                            using (var stream = File.Create(Path.Combine(dir, "build", msg == "passed" ? "dashboard.png" : "night.png"))) {
+                                await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
                             }
                         }
-                        if(msg=="captureDark"){Post("{\"darkCaptured\":true}");return;}
-                        Send("{\"cmd\":\"passed\"}");Close();}
-                    else if(msg.StartsWith("{") && !msg.Contains("\n") && msg.Length<2400000)Send(msg);
+                        if (msg == "captureDark") { Post("{\"darkCaptured\":true}"); return; }
+                        Send("{\"cmd\":\"passed\"}"); Close();
+                    } else if (msg.StartsWith("{") && !msg.Contains("\n") && msg.Length < 2400000) Send(msg);
                 };
-                core.ProcessFailed+=(sender,ev)=>{if(ev.ProcessFailedKind==CoreWebView2ProcessFailedKind.BrowserProcessExited){result=3;Close();}};
+                core.ProcessFailed += (sender, ev) => { if (ev.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) { result = 3; Close(); } };
                 core.Navigate(url);
-            }catch(Exception ex){Send("{\"cmd\":\"viewError\",\"code\":"+ex.HResult+"}");Close();}
+            } catch (Exception ex) { Send("{\"cmd\":\"viewError\",\"code\":" + ex.HResult + "}"); Close(); }
         };
-        var timer=new System.Windows.Forms.Timer(){Interval=20000};
-        timer.Tick+=(s,e)=>{timer.Stop();if(!ready){result=3;Close();}};timer.Start();
+        var timer = new System.Windows.Forms.Timer() { Interval = 20000 };
+        timer.Tick += (s, e) => { timer.Stop(); if (!ready) { result = 3; Close(); } }; timer.Start();
     }
-    void Post(string line){
-        if(line=="restore"){RestoreView();return;}
-        if(ready && !IsDisposed)view.CoreWebView2.PostWebMessageAsJson(line);
+
+    void Post(string line) {
+        if (line == "restore") { RestoreView(); return; }
+        if (ready && !IsDisposed) view.CoreWebView2.PostWebMessageAsJson(line);
     }
-    void Read(){
-        try{
+
+    void Read() {
+        try {
             string data;
-            while((data=Console.ReadLine())!=null){
-                string line=data;
-                BeginInvoke(new Action(()=>Post(line)));
+            while ((data = Console.ReadLine()) != null) {
+                string line = data;
+                BeginInvoke(new Action(() => Post(line)));
             }
-            BeginInvoke(new Action(()=>{quitting=true;Close();}));
-        }catch(Exception){}
+            BeginInvoke(new Action(() => { quitting = true; Close(); }));
+        } catch (Exception) { }
     }
 }
