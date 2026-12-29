@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.4-beta.2")]
+[assembly: AssemblyInformationalVersion("0.6.4-beta.3")]
 [assembly: AssemblyVersion("0.6.4.0")]
 class Launcher {
     static string ComputePayloadHash() {
@@ -120,7 +120,7 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.4-beta.2";
+        return "0.6.4-beta.3";
     }
 
     [STAThread]
@@ -144,6 +144,12 @@ class Launcher {
             info.EnvironmentVariables["TCL_LIBRARY"] = Path.Combine(folder, @"tcl\tcl8.6");
             info.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(folder, @"tcl\tk8.6");
             info.EnvironmentVariables["HARBORWING_VERSION"] = AppVersion();
+            if (!test) {
+                try {
+                    string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                    if (!string.IsNullOrEmpty(selfExe)) info.EnvironmentVariables["HARBORWING_LAUNCHER"] = selfExe;
+                } catch { }
+            }
             info.EnvironmentVariables.Remove("HARBORWING_RUST_ONLY");
             if (File.Exists(Path.Combine(folder, "rust-only.flag")))
                 info.EnvironmentVariables.Remove("HARBORWING_CORE");

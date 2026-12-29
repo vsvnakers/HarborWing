@@ -427,7 +427,52 @@ fn reply(id: u64, value: Value) {
     let _ = output.flush();
 }
 
+#[cfg(unix)]
+fn raise_nofile_limit() {
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    extern "C" {
+        fn getrlimit(resource: i32, rlp: *mut RLimit) -> i32;
+        fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: i32 = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_NOFILE: i32 = 7;
+
+    let mut rl = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } != 0 {
+        return;
+    }
+    let cap = if rl.rlim_max == u64::MAX {
+        65536
+    } else {
+        rl.rlim_max
+    };
+    for &want in &[65536u64, 10240u64, 4096u64] {
+        let target = want.min(cap);
+        if target <= rl.rlim_cur {
+            break;
+        }
+        let next = RLimit {
+            rlim_cur: target,
+            rlim_max: rl.rlim_max,
+        };
+        if unsafe { setrlimit(RLIMIT_NOFILE, &next) } == 0 {
+            break;
+        }
+    }
+}
+
 fn run() -> io::Result<()> {
+    #[cfg(unix)]
+    raise_nofile_limit();
     let mut lines = io::stdin().lock().lines();
     let data: Value = serde_json::from_str(&lines.next().ok_or_else(bad)??)?;
     let c = Arc::new(Config::read(&data)?);

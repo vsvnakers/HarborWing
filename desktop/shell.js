@@ -204,6 +204,8 @@ function applyAppearance(){
  root.style.setProperty('--bg-opacity',(a.bgOpacity/100).toFixed(2));
  root.style.setProperty('--bg-blur',a.bgBlur+'px');
  root.style.setProperty('--card-alpha',a.cardOpacity+'%');
+ root.style.setProperty('--sub-alpha',Math.round(a.cardOpacity*0.68)+'%');
+ root.style.setProperty('--hdr-alpha',Math.round(a.cardOpacity*0.52)+'%');
  const layer=$('bgLayer');
  if(layer)layer.style.backgroundImage=activeBg==='custom'?'url("'+wallpaperUri+'")':'';
  if($('radiusMode'))$('radiusMode').value=a.radius||'standard';

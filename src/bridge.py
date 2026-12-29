@@ -149,8 +149,34 @@ def restore():
             raise RuntimeError("系统代理已被其他程序修改，未覆盖。原设置见 wininet-conflict.json")
     BACKUP.unlink()
 
+def raise_fd_limit():
+    """Raise soft RLIMIT_NOFILE on macOS/Linux (macOS GUI default is 256)."""
+    if WINDOWS:
+        return
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        cap = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        for want in (cap, 10240, 4096):
+            target = min(want, cap)
+            if target <= soft:
+                return
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                return
+            except (OSError, ValueError):
+                continue
+    except Exception:
+        pass
+
+
 def _autostart_cmd():
     import sys
+    launcher_exe = os.getenv("HARBORWING_LAUNCHER", "").strip()
+    if launcher_exe:
+        p = Path(launcher_exe)
+        if p.is_file() and p.suffix.lower() == ".exe":
+            return f'"{p.resolve()}"'
     if getattr(sys,"frozen",False):
         return f'"{Path(sys.executable).resolve()}"'
     root=Path(__file__).resolve().parents[1]
@@ -235,7 +261,7 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
     ch_rules=compile_channels(channels,actions,nodes,delays=delays,stats=stats)
     rs_rules=geodata.compile_rule_sources(rule_sources,actions,nodes,delays=delays,stats=stats)
     rules=ch_rules+rs_rules+compile_rules(lines,actions,nodes,delays=delays,stats=stats)+bp_rules
-    data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":False,
+    data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":bool(tun),
           "log-level":"warning","proxies":proxies,"rules":rules+["MATCH,"+actions[default]],
           "profile":{"store-selected":False,"store-fake-ip":False}}
     if port: data["mixed-port"]=port

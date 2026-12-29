@@ -80,7 +80,18 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
-    if tag == "v0.6.4-beta.2":
+    if tag == "v0.6.4-beta.3":
+        notes += """
+### v0.6.4-beta.3 更新
+
+- **修复 Windows TUN 被第三方虚拟网卡抢占出口导致断网**：HarborWing Core（Rust）改用 `GetIfEntry2` 综合识别硬件网卡标志、类型、状态与描述，自动降权并避开 OPPO 互联、ToDesk、Tailscale、ZeroTier、Hyper-V/WSL 等虚拟/隧道网卡，即使其路由 Metric 更低也始终优先选择真实物理网卡作为出口。
+- **修复 Mihomo TUN 模式双栈 IPv6 泄漏**：启用 TUN 时自动开启双栈 IPv6 路由接管（同时保持 `dns.ipv6: false` 兼容纯 IPv4 节点），防止双栈网络下 IPv6 流量与 IPv6 DNS 绕过虚拟网卡直连泄漏。
+- **提升 macOS / Unix 文件描述符上限**：在 Rust 内核与 Python 宿主机启动时自动将 `RLIMIT_NOFILE` 软限制从 macOS 默认的 `256` 提升至 `10240～65536`，避免长时间高并发运行出现 `Too many open files (os error 24)`。
+- **毛玻璃透明质感全面优化**：将「卡片毛玻璃不透明度」滑块范围从 `55%–100%` 扩展至 `10%–100%`、「背景模糊度」扩展至 `0–32px`，并同步对卡片内嵌子面板、输入框、按钮、表格表头与顶栏启用等比毛玻璃半透与玻璃高光描边，壁纸透出更通透自然。
+- **修复 Windows 单文件版开机自启升级失效**：由 `Launcher.cs` 传入真实启动器路径 `HARBORWING_LAUNCHER`，开机自启直接登记 `HarborWing-Desktop.exe` 本体而非哈希缓存目录中的临时 `pythonw.exe`，升级版本清理旧缓存后不再失效。
+- 包含 `v0.6.4-beta.1` / `beta.2` 全部更新：旧版 VMess（`alterId > 0`）支持、可折叠专用频道 60 秒实时流量监控、Web → Desktop 无缝切回桌面版。
+"""
+    elif tag == "v0.6.4-beta.2":
         notes += """
 ### v0.6.4-beta.2 更新
 

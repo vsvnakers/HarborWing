@@ -175,7 +175,7 @@ class Service:
                     if saved.get("bgPreset") in BG_PRESETS: self.appearance["bgPreset"]=saved["bgPreset"]
                     if saved.get("radius") in RADIUS_MODES: self.appearance["radius"]=saved["radius"]
                     if saved.get("lang") in ("zh","en"): self.appearance["lang"]=saved["lang"]
-                    for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,24),("cardOpacity",55,100)):
+                    for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                         if k in saved:
                             self.appearance[k]=max(lo,min(hi,int(saved[k])))
                     if saved.get("bgMime") in ("png","jpeg","webp"):
@@ -811,7 +811,7 @@ class Service:
             if "lang" in msg:
                 if msg["lang"] not in ("zh","en"): raise ValueError("不支持的界面语言")
                 self.appearance["lang"]=msg["lang"]
-            for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,24),("cardOpacity",55,100)):
+            for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                 if k in msg:
                     self.appearance[k]=max(lo,min(hi,int(msg[k])))
             self._save_appearance()

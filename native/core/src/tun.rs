@@ -1160,6 +1160,35 @@ pub async fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<Option<TunHa
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn is_virtual_adapter(if_type: u32, hardware: bool, alias: &str, desc: &str) -> bool {
+    // 24 = IF_TYPE_SOFTWARE_LOOPBACK, 131 = IF_TYPE_TUNNEL
+    if if_type == 24 || if_type == 131 {
+        return true;
+    }
+    let a = alias.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    const VIRTUAL_MARKERS: &[&str] = &[
+        "wintun", "wireguard", "tap-windows", "tap0901", "todesk", "oppo", "heyconnect",
+        "tailscale", "zerotier", "clash", "mihomo", "sing-box", "harborwing", "vethernet",
+        "hyper-v", "vmware", "virtualbox", "vbox", "radmin", "hamachi", "nordlynx",
+        "cloudflare", "warp", "openvpn", "anyconnect", "pangp", "fortinet", "sangfor",
+        "easyconnect", "loopback", "pseudo", "wsl", "utun", "nekoray", "v2ray",
+    ];
+    if VIRTUAL_MARKERS.iter().any(|m| a.contains(m) || d.contains(m)) {
+        return true;
+    }
+    !hardware && (a.contains("virtual") || d.contains("virtual") || a.contains("tunnel") || d.contains("tunnel"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn pick_best_outbound_if(candidates: &[(u32, u32, bool, bool)]) -> Option<u32> {
+    candidates
+        .iter()
+        .min_by_key(|&&(_, metric, is_virtual, is_hardware)| (is_virtual, !is_hardware, metric))
+        .map(|&(idx, _, _, _)| idx)
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -1172,9 +1201,9 @@ mod win {
         Foundation::{FreeLibrary, HMODULE, WAIT_OBJECT_0},
         NetworkManagement::IpHelper::{
             CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
-            DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpForwardTable2,
-            InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-            MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
+            DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfEntry2, GetIpForwardTable2,
+            InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IF_ROW2,
+            MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
         },
         NetworkManagement::Ndis::NET_LUID_LH,
         Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET},
@@ -1267,29 +1296,46 @@ mod win {
         }))
     }
 
+    fn utf16_z(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
     fn find_physical_if_index(exclude_luid: u64) -> Option<u32> {
         unsafe {
-            if exclude_luid != 0 {
-                let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-                if GetIpForwardTable2(AF_INET, &mut table_ptr) == 0 && !table_ptr.is_null() {
-                    let count = (*table_ptr).NumEntries as usize;
-                    let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
-                    let mut best: Option<(u32, u32)> = None;
-                    for row in rows {
-                        if row.DestinationPrefix.PrefixLength == 0
-                            && row.InterfaceLuid.Value != exclude_luid
-                            && row.InterfaceIndex != 0
-                        {
-                            match best {
-                                Some((m, _)) if row.Metric >= m => {}
-                                _ => best = Some((row.Metric, row.InterfaceIndex)),
+            let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+            if GetIpForwardTable2(AF_INET, &mut table_ptr) == 0 && !table_ptr.is_null() {
+                let count = (*table_ptr).NumEntries as usize;
+                let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+                let mut candidates: Vec<(u32, u32, bool, bool)> = Vec::new();
+                for row in rows {
+                    if row.DestinationPrefix.PrefixLength == 0
+                        && row.InterfaceLuid.Value != exclude_luid
+                        && row.InterfaceIndex != 0
+                    {
+                        let mut if_row: MIB_IF_ROW2 = std::mem::zeroed();
+                        if_row.InterfaceLuid = row.InterfaceLuid;
+                        let (is_virtual, is_hardware) = if GetIfEntry2(&mut if_row) == 0 {
+                            // OperStatus: 1 = IfOperStatusUp; Type: 24 = Loopback
+                            if if_row.OperStatus != 1 || if_row.Type == 24 {
+                                continue;
                             }
-                        }
+                            let hw = (if_row.InterfaceAndOperStatusFlags._bitfield & 1) != 0;
+                            let alias = utf16_z(&if_row.Alias);
+                            let desc = utf16_z(&if_row.Description);
+                            (
+                                super::is_virtual_adapter(if_row.Type, hw, &alias, &desc),
+                                hw,
+                            )
+                        } else {
+                            (false, false)
+                        };
+                        candidates.push((row.InterfaceIndex, row.Metric, is_virtual, is_hardware));
                     }
-                    FreeMibTable(table_ptr.cast());
-                    if let Some((_, idx)) = best {
-                        return Some(idx);
-                    }
+                }
+                FreeMibTable(table_ptr.cast());
+                if let Some(idx) = super::pick_best_outbound_if(&candidates) {
+                    return Some(idx);
                 }
             }
             let mut dest: SOCKADDR_INET = std::mem::zeroed();
@@ -1923,5 +1969,35 @@ mod tests {
         }
         assert!(established, "IPv6 TCP 3-way handshake through smoltcp failed");
         stack.abort();
+    }
+
+    #[test]
+    fn virtual_adapter_detection_and_outbound_ranking() {
+        // Real physical NICs must NOT be flagged as virtual
+        assert!(!is_virtual_adapter(6, true, "Ethernet", "Realtek PCIe GbE Family Controller"));
+        assert!(!is_virtual_adapter(71, true, "WLAN", "Intel(R) Wi-Fi 6E AX211 160MHz"));
+        // Third-party Wintun / remote-desktop / VPN / VM adapters MUST be flagged
+        assert!(is_virtual_adapter(53, false, "OPPO Connect", "Wintun Userspace Tunnel"));
+        assert!(is_virtual_adapter(6, false, "ToDesk", "ToDesk Virtual Adapter"));
+        assert!(is_virtual_adapter(53, false, "Tailscale", "Tailscale Tunnel"));
+        assert!(is_virtual_adapter(6, false, "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"));
+        assert!(is_virtual_adapter(131, false, "Custom", "Generic Tunnel"));
+        assert!(is_virtual_adapter(24, false, "Loopback", "Software Loopback"));
+
+        // Physical Wi-Fi (metric 35) must beat OPPO Wintun (metric 1) and ToDesk (metric 5)
+        let picked = pick_best_outbound_if(&[
+            (12, 1, true, false),  // OPPO Wintun
+            (14, 5, true, false),  // ToDesk
+            (7, 35, false, true),  // Physical Wi-Fi
+            (9, 25, false, true),  // Physical Ethernet
+        ]);
+        assert_eq!(picked, Some(9));
+
+        // Non-virtual non-hardware (e.g. VM guest NIC) still beats virtual tunnel
+        let vm_picked = pick_best_outbound_if(&[
+            (12, 1, true, false),
+            (4, 20, false, false),
+        ]);
+        assert_eq!(vm_picked, Some(4));
     }
 }

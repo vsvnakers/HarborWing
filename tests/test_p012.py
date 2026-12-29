@@ -392,6 +392,28 @@ class TestP012Features(unittest.TestCase):
         self.assertEqual(snap["channels"]["claude"]["down"], 900)
         self.assertEqual(snap["rows"][0]["channels"], ["claude", "ai"])
 
+    def test_tun_ipv6_leak_prevention_and_autostart_launcher(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        import bridge
+
+        cfg_std = bridge.config([], 0, 7890, "DIRECT", "", tun=False)
+        self.assertFalse(cfg_std["ipv6"])
+
+        cfg_tun = bridge.config([], 0, 7890, "DIRECT", "", tun=True)
+        self.assertTrue(cfg_tun["ipv6"])
+        self.assertFalse(cfg_tun["dns"]["ipv6"])
+        self.assertIn("any:53", cfg_tun["tun"]["dns-hijack"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "HarborWing-Desktop.exe"
+            fake_exe.write_bytes(b"MZ")
+            with mock.patch.dict(os.environ, {"HARBORWING_LAUNCHER": str(fake_exe)}):
+                self.assertEqual(bridge._autostart_cmd(), f'"{fake_exe.resolve()}"')
+
+        bridge.raise_fd_limit()
+
 
 if __name__ == "__main__":
     unittest.main()

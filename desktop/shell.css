@@ -30,6 +30,8 @@
   --bg-opacity:0;
   --bg-blur:6px;
   --card-alpha:86%;
+  --sub-alpha:62%;
+  --hdr-alpha:46%;
   color-scheme:light;
 }
 :root[data-theme=dark]{
@@ -125,9 +127,14 @@ body[data-bg=grid] #bgLayer{background-image:radial-gradient(color-mix(in srgb,v
 body[data-bg=sunset] #bgLayer{background-image:radial-gradient(circle at 20% 20%,#fb923c66,transparent 48%),radial-gradient(circle at 82% 28%,#ec489955,transparent 48%),linear-gradient(145deg,#fde68a44 0%,#f472b644 45%,#6366f155 100%)}
 [data-theme=dark] body[data-bg=sunset] #bgLayer{background-image:radial-gradient(circle at 20% 20%,#ea580c55,transparent 48%),radial-gradient(circle at 82% 28%,#db277755,transparent 48%),linear-gradient(145deg,#3b1d12 0%,#3c1432 48%,#13183d 100%)}
 aside,main{position:relative;z-index:1}
-body.has-bg aside{background:color-mix(in srgb,var(--rail) var(--card-alpha),transparent);backdrop-filter:blur(16px) saturate(135%)}
-body.has-bg article:not(.hero),body.has-bg .conn-kpi,body.has-bg .rail-card{background:color-mix(in srgb,var(--paper) var(--card-alpha),transparent);backdrop-filter:blur(14px) saturate(130%)}
-body.has-bg header{background:color-mix(in srgb,var(--bg) 42%,transparent);backdrop-filter:blur(10px)}
+body.has-bg aside{background:color-mix(in srgb,var(--rail) var(--card-alpha),transparent);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-right-color:color-mix(in srgb,var(--line) 58%,#ffffff26)}
+body.has-bg article:not(.hero),body.has-bg .conn-kpi,body.has-bg .rail-card{background:color-mix(in srgb,var(--paper) var(--card-alpha),transparent);backdrop-filter:blur(18px) saturate(155%);-webkit-backdrop-filter:blur(18px) saturate(155%);border-color:color-mix(in srgb,var(--line) 60%,#ffffff26);box-shadow:inset 0 1px 0 color-mix(in srgb,#ffffff 14%,transparent),var(--shade)}
+body.has-bg header{background:color-mix(in srgb,var(--bg) var(--hdr-alpha),transparent);backdrop-filter:blur(14px) saturate(140%);-webkit-backdrop-filter:blur(14px) saturate(140%)}
+body.has-bg .sliders,body.has-bg .style-chip:not([aria-pressed=true]),body.has-bg .bg-chip:not([aria-pressed=true]),body.has-bg .ch-card:not(.on),body.has-bg .ch-mon-tile:not(.selected),body.has-bg .ch-mon-detail,body.has-bg .bypass-list,body.has-bg .sub-card,body.has-bg .app-card:not(.hosted),body.has-bg .tool-card:not(.on),body.has-bg .preset-btn,body.has-bg .diag-row,body.has-bg .scan-box,body.has-bg .seg-bar,body.has-bg #nativeMetrics div{background:color-mix(in srgb,var(--bg) var(--sub-alpha),transparent);border-color:color-mix(in srgb,var(--line) 58%,#ffffff1e)}
+body.has-bg .ch-card.on,body.has-bg .ch-mon-tile.selected,body.has-bg .app-card.hosted,body.has-bg .tool-card.on{background:color-mix(in srgb,var(--paper) var(--card-alpha),transparent)}
+body.has-bg .region-chip:not(.active),body.has-bg input:not([type=range]):not([type=checkbox]),body.has-bg select,body.has-bg textarea,body.has-bg button:not(.primary):not(.bare):not(.switch):not(.ch-toggle):not(.power):not(.seg-btn):not(.region-chip):not(.ch-card-live):not(.mini-icon):not(.bypass-del){background:color-mix(in srgb,var(--paper) var(--sub-alpha),transparent)}
+body.has-bg th{background:color-mix(in srgb,var(--bg) var(--sub-alpha),transparent)}
+option,optgroup{background:var(--paper);color:var(--text)}
 button,input,textarea,select{font:inherit;color:inherit;border:1px solid var(--line);background:var(--paper);border-radius:10px;min-width:0}
 button,select,summary{cursor:pointer}
 button{padding:8px 14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;font-weight:500;transition:background .18s cubic-bezier(.22,1,.36,1),border-color .18s cubic-bezier(.22,1,.36,1),color .18s cubic-bezier(.22,1,.36,1),box-shadow .18s cubic-bezier(.22,1,.36,1),transform .15s cubic-bezier(.22,1,.36,1)}

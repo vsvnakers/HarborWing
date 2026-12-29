@@ -76,6 +76,7 @@ async def launch(test=False, samples=()):
                 await proc.wait()
 
 def main():
+    bridge.raise_fd_limit()
     if "--run-app" in sys.argv[1:]:
         idx=sys.argv.index("--run-app")
         if idx+1<len(sys.argv):
