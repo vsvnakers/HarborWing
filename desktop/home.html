@@ -61,6 +61,7 @@
 <article><h3 data-i18n="subs_import_title">导入订阅</h3><p data-i18n="subs_import_desc">支持 HTTPS 订阅地址、节点链接、YAML、JSON 和 Base64。仅导入节点，不执行外部规则。</p>
 <div class="row wrap"><input type="password" id="url" autocomplete="off" data-i18n-ph="subs_url_ph" placeholder="https://  订阅地址"><button data-do="fetch" class="primary" data-i18n="subs_fetch">下载并合并</button></div>
 <label class="check"><input id="remember" type="checkbox"><span data-i18n="subs_remember">加密保存此链接，每 6 小时自动更新</span></label>
+<label class="check"><input id="allowInsecure" type="checkbox"><span data-i18n="subs_allow_insecure">兼容模式：允许导入跳过证书校验（skip-cert-verify）的中转节点（仅受信任订阅，Mihomo 模式生效）</span></label>
 <textarea id="text" rows="5" data-i18n-ph="subs_text_ph" placeholder="粘贴节点配置或每行一个地址，也可以从本地选择文件"></textarea>
 <div class="row"><input type="file" id="file" hidden><button data-do="file" data-i18n="subs_file">选择文件</button><span id="filename" class="small"></span><button data-do="import" class="right primary" data-i18n="subs_import_btn">导入文本</button></div>
 </article><article><h3 data-i18n="subs_saved_title">已保存的订阅</h3><p data-i18n="subs_saved_desc">自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
@@ -85,22 +86,22 @@
 <p data-i18n="rules_desc">从上到下首次匹配。可将不同网址、IP、软件（proc:WeChat.exe）或 geoip:cn / geosite:cn 分别指定到不同地区或具体节点。</p>
 <div class="row wrap"><select id="action" aria-label="出口动作"><option value="BLOCK">拦截</option><option value="DIRECT">直连</option><option value="PROXY">主节点代理</option></select><input id="pattern" data-i18n-ph="rules_pat_ph" placeholder="域名、IP/CIDR、proc:软件名 或 geosite:cn"><button data-do="addRule" data-i18n="rules_add">添加</button><button data-do="preview" data-i18n="rules_preview">测试匹配</button></div>
 <details><summary data-i18n="rules_import_set">导入规则集</summary>
-<p>粘贴 YAML payload、域名、CIDR 或经典规则。统一使用上方出口，追加到草稿后再保存。</p>
+<p data-i18n="rules_import_desc">粘贴 YAML payload、域名、CIDR 或经典规则。统一使用上方出口，追加到草稿后再保存。</p>
 <input type="file" id="ruleSetFile" accept=".yaml,.yml,.txt,.list,.json" aria-label="选择规则集文件">
 <textarea rows="4" id="ruleSetInput" aria-label="规则集" placeholder="DOMAIN-SUFFIX,example.org"></textarea>
-<button data-do="ruleSet">检查并追加到草稿</button></details>
+<button data-do="ruleSet" data-i18n="rules_import_btn">检查并追加到草稿</button></details>
 <p id="matched"></p><div id="ruleList"></div><details><summary data-i18n="rules_raw_edit">批量编辑规则文本</summary><textarea rows="6" id="raw"></textarea></details></article>
 <article><div class="row wrap"><h3 data-i18n="geo_title">远程规则集（自动更新）与完整 Geo 数据库</h3><button class="right" data-do="geoUpdate" data-i18n="geo_txt">更新文本库</button><button data-do="geoDat" data-i18n="geo_dat">下载 / 更新完整 DAT 库</button><button class="primary" data-do="addRuleSource" data-i18n="geo_add">＋ 添加远程规则集</button></div>
-<p>远程规则默认每 24 小时更新。完整 DAT 库从 GitHub 下载并校验，保存在本机。Rust 内核优先使用同名 DAT 标签，例如 <code>geoip:us</code>、<code>geosite:github</code>。更新会重启正在运行的 Rust 内核。</p>
+<p data-i18n="geo_desc">远程规则默认每 24 小时更新。完整 DAT 库从 GitHub 下载并校验，保存在本机。支持 geoip:us、geosite:github 等标签。</p>
 <div id="geoStatusList" class="row wrap" style="margin:8px 0 12px"></div>
 <div id="ruleSourceList"></div></article></section>
 <section hidden id="apps">
 <article><div class="row wrap"><h3 data-i18n="apps_title">应用原图标无感托管（告别启动脚本）</h3><button class="right" data-do="scanApps" data-i18n="apps_scan">扫描桌面与开始菜单</button><button class="primary" data-do="addAppModal" data-i18n="apps_add">＋ 手动添加软件</button></div>
-<p>托管桌面或开始菜单快捷方式后，<b>软件图标与名称完全不变</b>——直接双击 Antigravity、Cursor、VS Code 等软件本身，即可自动注入代理环境变量与启动参数；关闭 HarborWing 时会自动直连不报错，随时可一键无损还原。</p>
+<p data-i18n="apps_desc">托管桌面或开始菜单快捷方式后，软件图标与名称完全不变——直接双击软件本身即可自动走代理，关闭 HarborWing 时自动直连不报错。</p>
 <div id="appScanBox" class="scan-box" hidden><div class="row wrap"><input type="search" id="appScanQuery" placeholder="筛选已扫描到的软件，例如 Antigravity、Cursor、Chrome..."><button class="bare" data-do="closeScan">收起列表</button></div><div id="appScanList" class="scan-list"></div></div>
 <div id="appHostList" class="app-grid"></div></article>
 <article><div class="row wrap"><h3 data-i18n="apps_env_title">用户级代理环境变量同步</h3><button role="switch" aria-checked="false" class="ch-toggle right" id="envSwitch" data-do="toggleEnv" title="开关用户级环境变量"><i></i></button></div>
-<p>写入当前 Windows 用户的 <code>HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY</code>，新打开的终端、Agent 子进程与命令行工具自动生效，无需管理员权限。</p>
+<p data-i18n="apps_env_desc">写入当前 Windows 用户的 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY，新打开的终端与命令行工具自动生效，无需管理员权限。</p>
 <div class="row wrap"><input id="envNoProxy" placeholder="NO_PROXY 例外地址，如 localhost,127.0.0.1,::1"><button data-do="copyEnvCmd" data-i18n="apps_env_copy">复制临时终端命令</button></div>
 <label class="check"><input type="checkbox" id="envAutoClear" checked><span data-i18n="apps_env_clear">停止 HarborWing 时自动清除用户环境变量（防止关闭代理后终端断网）</span></label></article>
 <article><div class="row wrap"><h3 data-i18n="apps_tools_title">开发与 AI 工具代理一键同步</h3><span class="small" data-i18n="apps_tools_desc">自动备份原配置，关闭开关即原样还原</span></div>
@@ -115,10 +116,10 @@
 </div><p id="engineNote"></p><p id="platformStatus" class="small" aria-live="polite"></p>
 <section id="dnsSettings" hidden>
 <div id="nativeMetrics" hidden></div>
-<h3>本地 DNS</h3>
-<div class="row"><select id="dnsMode" aria-label="解析模式"><option value="off">关闭</option><option value="redir-host">真实解析 · 缓存</option><option value="fake-ip">Fake-IP · 虚拟地址</option></select>
+<h3 data-i18n="dns_title">本地 DNS</h3>
+<div class="row"><select id="dnsMode" aria-label="解析模式"><option value="off" data-i18n="dns_off">关闭</option><option value="redir-host" data-i18n="dns_redir">真实解析 · 缓存</option><option value="fake-ip" data-i18n="dns_fake">Fake-IP · 虚拟地址</option></select>
 <label>127.0.0.1 <input id="dnsPort" type="number" min="1" max="65535" aria-label="DNS 端口"></label>
-<button data-do="resolver" id="dnsApply">应用 DNS</button></div>
+<button data-do="resolver" id="dnsApply" data-i18n="dns_apply">应用 DNS</button></div>
 <label>DoH 上游 · HTTP/2 <input id="dnsDoh" type="url" placeholder="https://dns.example/dns-query" style="width:100%"></label>
 <p>留空使用系统解析。仅用于真实查询，Fake-IP 合成记录不访问上游。解析器域名首次连接需系统解析。</p>
 <p>此开关仅控制本机 TCP / UDP 监听。TUN 内部仍会处理 DNS。请在应用中单独指定此解析器。Fake-IP 需配合本内核转发，普通模式会向系统解析器查询域名。</p>
@@ -128,12 +129,12 @@
 <div class="field"><label for="port" data-i18n="set_port">首选 / 备用端口</label><input id="port" type="number" min="1" max="65535"></div>
 <div class="field"><label for="target" data-i18n="set_target">HTTPS 测速地址</label><input id="target" type="url"></div>
 <div class="field"><label for="autoRegion" data-i18n="set_auto_region">自动测速范围</label><select id="autoRegion"><option value="" data-i18n="nodes_all_regions">全部地区</option></select></div>
-<label class="check"><input type="checkbox" id="auto">每 5 分钟自动测速，最多同时测试 5 个节点</label>
-<label class="check"><input type="checkbox" id="automatic">连续两次探测失败后自动切换备用节点</label>
-<label class="check"><input type="checkbox" id="autoFast">定期自动优选最快最稳节点（稳定度加权，类似 url-test）</label>
-<label class="check"><input type="checkbox" id="fallback">TCP 连接失败时尝试备用节点。指定节点保持固定，地区规则仅在同地区重试（Rust 内核）</label>
+<label class="check"><input type="checkbox" id="auto"><span data-i18n="set_auto_chk">每 5 分钟自动测速，最多同时测试 5 个节点</span></label>
+<label class="check"><input type="checkbox" id="automatic"><span data-i18n="set_automatic_chk">连续两次探测失败后自动切换备用节点</span></label>
+<label class="check"><input type="checkbox" id="autoFast"><span data-i18n="set_autofast_chk">定期自动优选最快最稳节点（稳定度加权，类似 url-test）</span></label>
+<label class="check"><input type="checkbox" id="fallback"><span data-i18n="set_fallback_chk">TCP 连接失败时尝试备用节点。指定节点保持固定，地区规则仅在同地区重试</span></label>
 <label class="check"><input type="checkbox" id="autoTakeover"><span data-i18n="set_auto_takeover">启动时自动无缝接管本机代理（若原代理正在运行则自动关闭其内核并接管原端口；无节点时自动导入本机配置）</span></label>
-<p>智能切换、自动优选与请求级换 IP 兜底均至少需要两个节点。系统上游变化会自动检测。</p><div class="row"><button data-do="saveSettings" class="primary" data-i18n="set_save">保存设置</button></div></article>
+<p data-i18n="set_net_note">智能切换、自动优选与请求级换 IP 兜底均至少需要两个节点。系统上游与休眠唤醒网络变化会自动检测。</p><div class="row"><button data-do="saveSettings" class="primary" data-i18n="set_save">保存设置</button></div></article>
 <article id="appearanceCard"><div class="row wrap"><h3 data-i18n="set_appearance">外观、语言与自定义背景</h3><button class="right bare" data-do="resetAppearance" data-i18n="set_reset_app">恢复默认外观</button></div>
 <div class="field"><label for="langMode" data-i18n="set_lang">界面语言</label><select id="langMode"><option value="zh">简体中文</option><option value="en">English</option></select></div>
 <div class="field"><label for="theme" data-i18n="set_theme">颜色模式</label><select id="theme"><option value="auto" data-i18n="theme_auto">跟随系统</option><option value="light" data-i18n="theme_light">浅色</option><option value="dark" data-i18n="theme_dark">深色</option></select></div>
@@ -145,7 +146,7 @@
 <input type="file" id="bgFile" accept="image/png,image/jpeg,image/webp" hidden>
 <button data-do="pickBg" class="primary" data-i18n="set_bg_pick">上传本地背景图</button>
 <button data-do="clearBg" id="clearBgBtn" data-i18n="set_bg_clear">清除自定义图片</button>
-<span class="small" id="bgHint">支持 PNG / JPG / WebP，自动压缩优化以保证流畅</span>
+<span class="small" id="bgHint" data-i18n="set_bg_hint">支持 PNG / JPG / WebP，自动压缩优化以保证流畅</span>
 </div>
 <div class="sliders">
 <label class="slider-row"><span data-i18n="set_bg_op">背景可见度</span><input type="range" id="bgOpacity" min="10" max="100" step="1"><b id="bgOpacityVal">55%</b></label>
@@ -155,8 +156,14 @@
 <label class="check"><input type="checkbox" id="autostart"><span data-i18n="set_autostart">开机自动启动 HarborWing（当前 Windows 用户）</span></label>
 <p id="systemInfo"></p>
 <button id="recovery" data-do="restore" hidden>恢复上次代理设置</button></article>
+<article><div class="row wrap"><h3 data-i18n="set_backup_title">配置备份与换机还原</h3></div>
+<p data-i18n="set_backup_desc">导出分流规则、排除域名、专用频道、外观与网络设置（不含本机路径与订阅密钥链接），换机时一键还原。</p>
+<label class="check"><input type="checkbox" id="backupIncNodes" checked><span data-i18n="set_backup_inc_nodes">导出时包含当前节点列表</span></label>
+<div class="row wrap"><input type="file" id="backupFile" accept=".json,application/json" hidden><button class="primary" data-do="exportBackup" data-i18n="set_backup_export">导出备份文件</button><button data-do="importBackupBtn" data-i18n="set_backup_import">从备份文件恢复</button></div></article>
+<article><div class="row wrap"><h3 data-i18n="set_update_title">版本与检查更新</h3><span id="appVersionBadge" class="tag right"></span></div>
+<div class="row wrap" style="margin-top:8px"><button class="primary" id="checkUpdateBtn" data-do="checkUpdate" data-i18n="set_update_check">检查更新</button><span id="updateStatus" class="small"></span></div></article>
 <article><h3 data-i18n="set_web_title">浏览器控制台</h3>
-<p id="webInfo">用默认浏览器管理当前内核。首次连接后可关闭桌面窗口，后台继续运行。仅限本机访问。</p>
+<p id="webInfo" data-i18n="set_web_info">用默认浏览器管理当前内核。首次连接后可关闭桌面窗口，后台继续运行。仅限本机访问。</p>
 <button class="primary" id="webAction" data-do="web" data-i18n="set_web_open">在浏览器打开</button></article></section>
 </div></main>
 <dialog id="modal"><div class="row"><h3 id="modalTitle"></h3><button data-do="dismiss" class="right bare">✕</button></div><div id="modalBody"></div></dialog>

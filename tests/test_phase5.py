@@ -39,9 +39,9 @@ class ConfigTests(unittest.TestCase):
 
     def test_report_and_credentials(self):
         text="hy2://example:word@localhost:443"
-        parsed,counts=nodes.parse_report("\n".join([text,text,"tuic://node:443","hy2://user@localhost:443?insecure=1"]))
+        parsed,counts=nodes.parse_report("\n".join([text,text,"snell://node:443","hy2://user@localhost:443?insecure=1"]))
         self.assertEqual(parsed[0]["password"],"example:word")
-        self.assertEqual(list(counts.values()),[1,1,1])
+        self.assertEqual(counts,{"重复":1,"协议不支持":1,"证书跳过校验":1,"选项或格式不兼容":0})
         self.assertNotIn("word",str(counts))
 
     def test_aliases_and_ipv6(self):

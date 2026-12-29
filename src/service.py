@@ -24,6 +24,7 @@ import migrate
 import nodes
 import processes
 import takeover
+import updater
 
 ROOT=b.ROOT
 DEFAULT="https://www.gstatic.com/generate_204"
@@ -104,10 +105,13 @@ class Service:
     def __init__(self,send):
         self.send=send
         self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
-                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=True,target=DEFAULT,sources=[],ruleSources=[],
+                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=True,target=DEFAULT,sources=[],ruleSources=[],pins=[],
                        bypass=list(inherit.DEFAULT_BYPASS),
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS])
         self.data.update(b.load())
+        if not isinstance(self.data.get("pins"), list):
+            self.data["pins"]=[]
+        self._last_resume=0.0
         if not isinstance(self.data.get("bypass"), list):
             self.data["bypass"]=list(inherit.DEFAULT_BYPASS)
         self.data["engine"]=cores.preferred_engine(self.data["engine"])
@@ -275,8 +279,10 @@ class Service:
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
             preferred=d["selected"],active=self.guard.active if self.guard else d["selected"],
+            appVersion=updater.current_version(),
             recovery=b.BACKUP.exists() and not self.system,health=self.health_msg,
-            nodes=[dict(name=n["name"],type=n["type"],server=n["server"],port=n["port"],rustIssue=issue)
+            nodes=[dict(name=n["name"],type=n["type"],server=n["server"],port=n["port"],rustIssue=issue,
+                        pinned=self._node_key(n) in set(d.get("pins",())))
                    for n,issue in zip(d["nodes"],self._issues)],
             regions=filters.available_regions(d["nodes"]),
             delays=self.delays,nodeHealth=self.node_stats.snapshot(),
@@ -288,7 +294,7 @@ class Service:
                               updated=int(r.get("updated",0)),count=int(r.get("count",0)))
                          for r in d.get("ruleSources",[]) if isinstance(r,dict) and r.get("id")],
             sources=[dict(domain=urlsplit(s["url"]).hostname,updated=s["updated"],
-            count=len(s["names"]),auto=s["auto"]) for s in d["sources"]],
+            count=len(s["names"]),auto=s["auto"],usage=s.get("usage")) for s in d["sources"]],
             channels=d["channels"],
             bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
             **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",True)),preferredPort=d["port"]))
@@ -595,7 +601,21 @@ class Service:
         try:
             self.state()
             runner=cores.create(d["engine"])
-            pool=[d["nodes"][i] for i in chosen]
+            probe_chosen=list(chosen)
+            if d["engine"]=="rust":
+                compat=[]
+                for i in chosen:
+                    if cores.node_issue(d["nodes"][i]):
+                        self.delays[i]=-1
+                        self.speed_done+=1
+                        self.send(dict(event="delay",index=i,delay=-1,speedDone=self.speed_done))
+                    else:
+                        compat.append(i)
+                probe_chosen=compat
+            if not probe_chosen:
+                self.log(f"{self.speed_scope}测速完成，0 / {len(chosen)} 可用（当前节点不兼容所选内核）")
+                return
+            pool=[d["nodes"][i] for i in probe_chosen]
             await runner.start(b.config(pool,0,0,"DIRECT",""))
             sem=aio.Semaphore(5)
             async def one(slot,i):
@@ -608,7 +628,7 @@ class Service:
                     self.speed_done+=1
                     self.send(dict(event="delay",index=i,delay=self.delays[i],speedDone=self.speed_done))
             async with aio.TaskGroup() as group:
-                for slot,i in enumerate(chosen):
+                for slot,i in enumerate(probe_chosen):
                     group.create_task(one(slot,i))
             ok=sum(self.delays.get(i,-1)>0 for i in chosen)
             self.log(f"{self.speed_scope}测速完成，{ok} / {len(chosen)} 可用")
@@ -641,22 +661,33 @@ class Service:
                 self.testing=False
                 self.state()
 
+    @staticmethod
+    def _node_key(node):
+        return f"{node.get('type','')}|{node.get('server','')}|{node.get('port','')}|{node.get('name','')}"
+
     async def merge(self,d,msg):
-        url=msg.get("url","").strip()
+        url=nodes.extract_subscribe_url(msg.get("url",""))
         src=None
+        meta={}
         if msg["cmd"]=="refresh":
             src=d["sources"][msg["i"]]
-            url=src["url"]
+            url=nodes.extract_subscribe_url(src["url"])
+        allow_insecure=bool(msg.get("allowInsecure") or (src and src.get("allowInsecure")))
         if msg.get("offlineText") is not None:
             raw=msg["offlineText"]
         elif url:
             if self.system: raise ValueError("请先退出系统代理模式再更新订阅，避免本机转发回环")
-            try: raw=await aio.to_thread(nodes.fetch,url,inherit.subscription_proxy())
+            try:
+                raw=await aio.to_thread(nodes.fetch,url,inherit.subscription_proxy())
+                meta={"userinfo":nodes.last_userinfo(url)}
             except Exception: raise ValueError("订阅获取失败，请检查网络和 HTTPS 地址") from None
         else: raw=msg["text"]
-        try: entries,counts=await aio.to_thread(nodes.parse_report,raw)
-        except Exception: raise ValueError("没有可导入的节点，请检查格式或 1 MiB 限制") from None
+        try: entries,counts=await aio.to_thread(nodes.parse_report,raw,allow_insecure)
+        except ValueError as exc: raise ValueError(str(exc)[:140] or "没有可导入的节点，请检查订阅格式") from None
+        except Exception: raise ValueError("没有可导入的节点，请检查订阅格式或文件大小限制") from None
+        usage=meta.get("userinfo") or nodes.infer_userinfo_from_names(entries)
         pool=d["nodes"]
+        had_nodes=bool(pool)
         if url and (src or msg.get("remember")):
             if not src:
                 src=next((s for s in d["sources"] if s["url"]==url),None)
@@ -664,6 +695,8 @@ class Service:
                 src=dict(url=url,names=[],auto=True)
                 d["sources"].append(src)
             src.update(updated=int(time.time()),names=[x["name"] for x in entries])
+            if allow_insecure: src["allowInsecure"]=True
+            if usage: src["usage"]=usage
         def fingerprint(node):
             return hashlib.sha256(json.dumps(node,sort_keys=True).encode()).hexdigest()
         owned=set(src.get("owned",[])) if src else set()
@@ -684,6 +717,9 @@ class Service:
             if src: owned.add(fingerprint(n))
         if src: src["owned"]=sorted(owned.intersection(map(fingerprint,pool)))
         if len(pool)>500: raise ValueError("最多支持 500 个节点")
+        if pool and (not had_nodes or not 0<=d["selected"]<len(pool) or nodes.is_info_node(pool[d["selected"]])):
+            first_real=next((idx for idx,nd in enumerate(pool) if not nodes.is_info_node(nd)),0)
+            d["selected"]=first_real
         await self.commit(d,reload=bool(added or updated))
         if added or updated: self.delays.clear()
         reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
@@ -1018,6 +1054,143 @@ class Service:
             if msg.get("remove"): d["sources"].pop(msg["i"])
             else: d["sources"][msg["i"]]["auto"]=msg["auto"]
             await self.commit(d,reload=False)
+            return
+        if op=="pin":
+            i=int(msg.get("i",-1))
+            if not 0<=i<len(d["nodes"]): raise ValueError("未找到目标节点")
+            key=self._node_key(d["nodes"][i])
+            pins=list(d.get("pins",[]))
+            if key in pins:
+                pins=[p for p in pins if p!=key]
+                note="已取消收藏 · "+d["nodes"][i]["name"]
+            else:
+                pins.insert(0,key)
+                note="已置顶收藏 · "+d["nodes"][i]["name"]
+            valid={self._node_key(n) for n in d["nodes"]}
+            d["pins"]=[p for p in pins if p in valid]
+            await self.commit(d,reload=False)
+            self.log(note)
+            return
+        if op=="resume":
+            now=time.monotonic()
+            if now-self._last_resume<3.0: return
+            self._last_resume=now
+            repaired=[]
+            if self.core and self.mode=="system" and b.WINDOWS:
+                try:
+                    snap=inherit.read_system()
+                    cur_srv=snap[0]
+                    if not snap[1] or f"127.0.0.1:{self.port}" not in cur_srv:
+                        if not inherit.other_proxy(snap,{self.port}):
+                            b.set_system(self.port,bypass=d.get("bypass",inherit.DEFAULT_BYPASS))
+                            repaired.append("已恢复系统代理")
+                except OSError:
+                    pass
+            if self.core and self.guard and not self.guard.busy:
+                self.guard.next_check=0
+                self.task(self.probe(self.guard))
+                repaired.append("已触发连通性复检")
+            if repaired:
+                self.log("休眠唤醒 / 网络切换自愈 · "+"，".join(repaired))
+            return
+        if op=="checkUpdate":
+            proxies=None
+            if self.core and self.port:
+                p_url=f"http://127.0.0.1:{self.port}"
+                proxies={"http":p_url,"https":p_url}
+            else:
+                proxies=inherit.subscription_proxy()
+            try:
+                info=await aio.to_thread(updater.check_updates,proxies)
+            except Exception:
+                info=await aio.to_thread(updater.check_updates,None)
+            self.send({"event":"updateInfo",**info})
+            if info["hasStableUpdate"]:
+                self.log(f"发现新正式版 {info['latestStable']}（当前 {info['current']}）")
+            elif info["hasBetaUpdate"]:
+                self.log(f"发现新体验版 {info['latestBeta']}（当前 {info['current']}）")
+            else:
+                self.log(f"当前已是最新版本 ({info['current']})")
+            return
+        if op=="openRelease":
+            updater.open_release_url(msg.get("url"))
+            return
+        if op=="exportBackup":
+            inc_nodes=bool(msg.get("includeNodes",True))
+            payload={
+                "format":"harborwing-backup-v1",
+                "exportedAt":int(time.time()),
+                "appVersion":updater.current_version(),
+                "default":d["default"],
+                "lines":d["lines"],
+                "bypass":list(d.get("bypass",inherit.DEFAULT_BYPASS)),
+                "channels":copy.deepcopy(d.get("channels",[])),
+                "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback","autoTakeover") if k in d},
+                "appearance":{k:v for k,v in self.appearance.items() if k not in ("bgMime","hasBg")},
+                "theme":self.theme,
+                "pins":list(d.get("pins",[])),
+            }
+            if inc_nodes:
+                payload["nodes"]=copy.deepcopy(d["nodes"])
+                payload["selected"]=d["selected"]
+            content=json.dumps(payload,ensure_ascii=False,indent=2)
+            stamp=time.strftime("%Y%m%d-%H%M")
+            self.send({"event":"backupData","filename":f"harborwing-backup-{stamp}.json","content":content})
+            self.log("已导出配置备份"+("（含节点）" if inc_nodes else "（仅规则与设置）"))
+            return
+        if op=="importBackup":
+            raw=str(msg.get("content",""))
+            if len(raw.encode("utf-8"))>2*1024*1024: raise ValueError("备份文件超过 2 MiB 限制")
+            try: parsed=json.loads(raw)
+            except Exception: raise ValueError("备份文件不是有效的 JSON") from None
+            if not isinstance(parsed,dict) or parsed.get("format")!="harborwing-backup-v1":
+                raise ValueError("不支持的备份格式，请选择 HarborWing 导出的备份文件")
+            if isinstance(parsed.get("nodes"),list):
+                cleaned=[]
+                for item in parsed["nodes"][:500]:
+                    try: cleaned.append(nodes.clean(item))
+                    except Exception: pass
+                if cleaned:
+                    d["nodes"]=cleaned
+                    sel=int(parsed.get("selected",0))
+                    d["selected"]=sel if 0<=sel<len(cleaned) else 0
+            if isinstance(parsed.get("lines"),str):
+                default_act=parsed.get("default",d["default"])
+                if default_act not in ("DIRECT","PROXY","BLOCK"): raise ValueError("备份中的默认出口无效")
+                filters.parse_rules(parsed["lines"])
+                d["lines"]=parsed["lines"]
+                d["default"]=default_act
+            if isinstance(parsed.get("bypass"),list):
+                d["bypass"]=inherit.normalize_bypass_list(parsed["bypass"])
+            if isinstance(parsed.get("channels"),list) and parsed["channels"]:
+                d["channels"]=parsed["channels"][:30]
+            if isinstance(parsed.get("pins"),list):
+                valid={self._node_key(n) for n in d["nodes"]}
+                d["pins"]=[str(p) for p in parsed["pins"] if str(p) in valid]
+            st=parsed.get("settings")
+            if isinstance(st,dict):
+                if st.get("portMode") in inherit.PORT_MODES: d["portMode"]=st["portMode"]
+                if isinstance(st.get("port"),int) and 1<=st["port"]<=65535: d["port"]=st["port"]
+                if isinstance(st.get("target"),str) and urlsplit(st["target"]).scheme=="https": d["target"]=st["target"]
+                if st.get("speedRegion","")=="" or st.get("speedRegion") in filters.REGION_LABELS: d["speedRegion"]=st.get("speedRegion","")
+                for bk in ("auto","automatic","autoFast","fallback","autoTakeover"):
+                    if bk in st: d[bk]=bool(st[bk])
+                if len(d["nodes"])<2:
+                    d["automatic"]=False; d["autoFast"]=False
+            app_cfg=parsed.get("appearance")
+            if isinstance(app_cfg,dict):
+                if app_cfg.get("style") in UI_STYLES: self.appearance["style"]=app_cfg["style"]
+                if app_cfg.get("radius") in ("sharp","standard","round"): self.appearance["radius"]=app_cfg["radius"]
+                if app_cfg.get("lang") in ("zh","en"): self.appearance["lang"]=app_cfg["lang"]
+                if app_cfg.get("bgPreset") in BG_PRESETS and app_cfg.get("bgPreset")!="custom":
+                    self.appearance["bgPreset"]=app_cfg["bgPreset"]
+                self._save_appearance()
+            if parsed.get("theme") in ("auto","light","dark"):
+                self.theme=parsed["theme"]
+                self._save_appearance()
+            await self.commit(d,reload=bool(self.core))
+            self.delays.clear()
+            self.log("已从备份恢复配置并生效")
             return
         if op=="select":
             i=msg["i"]

@@ -174,7 +174,7 @@ function paintTheme(){
  }else if(macDesktop){
    $('tools').querySelector('[data-do=hide]').title=getLang()==='en'?'Hide to Menu Bar':'收起到菜单栏';
    $('trayInfo').textContent=t('tray_mac');
- }else host?.postMessage(night?'night':'day');
+ }else{host?.postMessage(night?'night':'day');syncTrayState();}
 }
 function changeTheme(v){state.theme=v;paintTheme();send('theme',{value:v})}
 function updateAppearance(patch){
@@ -356,6 +356,80 @@ function drawPowerDial(on,busy=false){
  const label=busy?t('power_busy'):(on?t('power_on'):t('power_off'));
  $('power').innerHTML='<svg class="dial-ring" viewBox="0 0 110 110" aria-hidden="true"><circle cx="55" cy="55" r="51" fill="none" stroke="'+ringStroke+'" stroke-width="'+(on?'3':'2')+'" stroke-dasharray="'+dash+'" opacity="'+(on?'0.95':'0.4')+'"/></svg>'+icon('power',28)+'<span class="dial-label">'+label+'</span>';
 }
+function syncTrayState(){
+ if(browserMode||macDesktop||!host)return;
+ const s=state,node=s.nodes?.[s.active];
+ const nodeLabel=s.mode==='follow'?(s.upstream||(getLang()==='en'?'Follow System':'跟随系统')):(s.default==='PROXY'?(node?.name||''):actTitle(s.default));
+ const ranked=(s.nodes||[]).map((n,i)=>{
+  const rawD=s.delays?.[i];
+  const delay=rawD>0?Math.round(rawD):(rawD===-1?0:-1);
+  return {i,name:n.name||'',delay,active:i===s.active&&s.running&&s.mode!=='follow'&&s.default==='PROXY',pinned:!!n.pinned};
+ }).sort((a,b)=>{
+  if(a.active!==b.active)return a.active?-1:1;
+  if(a.pinned!==b.pinned)return a.pinned?-1:1;
+  const da=a.delay>0?a.delay:1e9,db=b.delay>0?b.delay:1e9;
+  if(da!==db)return da-db;
+  return a.i-b.i;
+ }).slice(0,12);
+ host.postMessage('trayState:'+JSON.stringify({
+  running:!!s.running,busy:!!s.busy,admin:!!(s.platform&&s.platform.admin),
+  mode:s.mode||'follow',def:s.default||'DIRECT',port:s.port||s.preferredPort||7890,
+  node:nodeLabel||'',lang:getLang(),nodesCount:(s.nodes||[]).length,sysOwner:s.systemProxyOwner||'',
+  topNodes:ranked
+ }));
+}
+function handleTrayAction(m){
+ const act=m.trayAction;
+ if(!act)return;
+ if(act==='copied'){toast(getLang()==='en'?'Proxy address copied':'已复制本地代理地址');return;}
+ if(act==='networkResume'){send('resume');return;}
+ if(state.busy)return;
+ if(act==='selectNode'){
+  const idx=Number(m.index);
+  if(Number.isInteger(idx)&&idx>=0&&idx<state.nodes.length)send('select',{i:idx});
+  return;
+ }
+ if(act==='pickFastest'){
+  const best=state.nodes.map((n,i)=>({...n,i,d:state.delays[i]})).filter(n=>n.d>0).sort((a,b)=>nodeScore(a)-nodeScore(b))[0];
+  if(best)send('select',{i:best.i});
+  else if(state.nodes.length)send('speed',{});
+  return;
+ }
+ if(act==='power'){
+  if(state.running){send('stop');return;}
+  if(state.mode==='system'){
+   if(state.systemProxyOwner==='PAC'){host?.postMessage('restore');choose('system');return;}
+   const occ=state.portOccupant;
+   if(occ&&occ.stoppable){send('takeover',{port:occ.port,mode:'system',importNodes:!state.nodes.length});return;}
+   send('start',{mode:'system',force:true});return;
+  }
+  if(state.mode==='tun'&&state.platform?.windows&&!state.platform?.admin){
+   host?.postMessage('restore');toast(getLang()==='en'?'TUN mode requires Administrator privileges':'TUN 模式需要管理员权限，请以管理员身份启动',true);return;
+  }
+  send('start',{mode:state.mode});return;
+ }
+ if(act==='system'){
+  if(state.running&&state.mode==='system'){send('start',{mode:'follow'});return;}
+  if(state.systemProxyOwner==='PAC'){host?.postMessage('restore');choose('system');return;}
+  const occ=state.portOccupant;
+  if(occ&&occ.stoppable){send('takeover',{port:occ.port,mode:'system',importNodes:!state.nodes.length});return;}
+  send('start',{mode:'system',force:true});return;
+ }
+ if(act==='tun'){
+  if(state.running&&state.mode==='tun'){send('start',{mode:'follow'});return;}
+  if(state.platform?.windows&&!state.platform?.admin){
+   host?.postMessage('restore');toast(getLang()==='en'?'TUN mode requires Administrator privileges':'TUN 模式需要管理员权限，请以管理员身份启动',true);return;
+  }
+  send('start',{mode:'tun'});return;
+ }
+ if(act==='policy'){
+  if(state.mode==='follow')return;
+  const next=String(m.value||'');
+  if(!actions[next]||state.default===next)return;
+  const curLines=ruleDirty?$('raw').value:(state.lines||'');
+  send('rules',{lines:curLines,default:next});
+ }
+}
 function updateStatusVisuals(running,mode){
  const orb=$('brandOrb');
  const isTun=running&&mode==='tun';
@@ -460,7 +534,8 @@ function render(){
     stats({at:Date.now()/1000,up:0,down:0,rows:[],count:0});
     history=[];oldSample=null;plot();
  }
- $('sourceList').innerHTML=s.sources.map((sub,i)=>'<div class="item wrap"><span>'+esc(sub.domain)+'<br><small>'+sub.count+' 个节点 · '+new Date(sub.updated*1000).toLocaleString()+'</small></span>'+btn('source',sub.auto?'自动更新中':'已暂停','right',i)+btn('refresh','立即更新','',i)+btn('forget','移除链接','bare',i)+'</div>').join('')||'<p>暂无保存的订阅。粘贴文本导入的节点可在代理节点页管理。</p>';
+ $('sourceList').innerHTML=s.sources.map((sub,i)=>drawSubCard(sub,i)).join('')||'<p class="small">'+esc(t('sub_empty'))+'</p>';
+ if($('appVersionBadge'))$('appVersionBadge').textContent=s.appVersion?('v'+String(s.appVersion).replace(/^v/,'')):'';
  const gs=$('geoStatusList');
  if(gs)gs.innerHTML=(s.geoStatus||[]).map(g=>'<span class="tag '+(g.installed?'green':'')+'">'+esc(g.label)+' · '+(g.installed?(g.count.toLocaleString('zh-CN')+' 条'):'内置精简版')+'</span>').join('');
  const rsl=$('ruleSourceList');
@@ -567,10 +642,10 @@ function delayClass(d){
 function delayText(d){return d>0?d+' ms':d===-1?t('nodes_timeout'):''}
 function protoClass(t){
  const k=String(t||'').toLowerCase();
- if(k==='vless')return 'proto-vless';
- if(k==='vmess')return 'proto-vmess';
- if(k==='ss')return 'proto-ss';
- if(k==='hysteria2')return 'proto-hy2';
+ if(k==='vless'||k==='anytls')return 'proto-vless';
+ if(k==='vmess'||k==='tuic')return 'proto-vmess';
+ if(k==='ss'||k==='ssr'||k==='wireguard')return 'proto-ss';
+ if(k==='hysteria2'||k==='hysteria')return 'proto-hy2';
  if(k==='trojan')return 'proto-trojan';
  return 'proto-http';
 }
@@ -606,13 +681,39 @@ function updateDelay(m){
 function progressText(){
  return t('nodes_progress',{scope:state.speedScope||'',done:state.speedDone,total:state.speedTotal});
 }
+function drawSubCard(sub,i){
+ const u=sub.usage;
+ let usageHtml='';
+ if(u&&u.total>0){
+  const used=(u.upload||0)+(u.download||0);
+  const remain=Math.max(0,u.total-used);
+  const pct=Math.min(100,Math.max(0,Math.round((used/u.total)*100)));
+  const barCls=pct>=90?'danger':(pct>=75?'warn':'');
+  let expTag='';
+  if(u.expire>0){
+   const d=new Date(u.expire*1000);
+   const days=Math.ceil((u.expire*1000-Date.now())/86400000);
+   const dateStr=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+   expTag='<span class="tag '+(days<=0?'bad-tag':(days<=7?'amber':'green'))+'">'+(days<=0?t('sub_expired'):(t('sub_expire',{date:dateStr})+' · '+t('sub_days_left',{days})))+'</span>';
+  }
+  usageHtml='<div class="sub-usage"><div class="sub-usage-meta"><span>'+esc(t('sub_used',{used:fmt(used),total:fmt(u.total)}))+'</span><span>'+esc(t('sub_remain',{remain:fmt(remain)}))+'</span><span class="right">'+pct+'%</span>'+expTag+'</div><div class="sub-bar"><i class="'+barCls+'" style="width:'+pct+'%"></i></div></div>';
+ }else if(u&&(u.remainText||u.expireText)){
+  usageHtml='<div class="sub-usage"><div class="sub-usage-meta">'+(u.remainText?'<span class="tag green">'+esc(t('sub_remain',{remain:u.remainText}))+'</span>':'')+(u.expireText?'<span class="tag">'+esc(t('sub_expire',{date:u.expireText}))+'</span>':'')+'</div></div>';
+ }
+ return '<div class="sub-card"><div class="row wrap"><span><strong>'+esc(sub.domain)+'</strong><br><small>'+sub.count+(getLang()==='en'?' nodes · ':' 个节点 · ')+new Date(sub.updated*1000).toLocaleString()+'</small></span>'+btn('source',sub.auto?t('sub_auto_on'):t('sub_auto_off'),'right',i)+btn('refresh',t('sub_refresh_now'),'',i)+btn('forget',t('sub_forget'),'bare',i)+'</div>'+usageHtml+'</div>';
+}
 function filtered(){
  const area=$('speedArea').value;
  const members=new Set((state.regions||[]).find(r=>r.code===area)?.indices||[]);
  const terms=$('query').value.trim().toLowerCase().split(/\s+/);
  const list=state.nodes.map((n,i)=>({...n,i,d:state.delays[i]})).filter(n=>(!area||members.has(n.i))&&terms.every(q=>(n.name+' '+n.type+' '+n.server+':'+n.port).toLowerCase().includes(q)));
- if($('sort').selectedIndex===1)list.sort((a,b)=>(a.d>0?a.d:Infinity)-(b.d>0?b.d:Infinity));
- if($('sort').selectedIndex===2)list.sort((a,b)=>a.name.localeCompare(b.name));
+ const mode=$('sort').selectedIndex;
+ list.sort((a,b)=>{
+  if(!!a.pinned!==!!b.pinned)return a.pinned?-1:1;
+  if(mode===1)return (a.d>0?a.d:Infinity)-(b.d>0?b.d:Infinity);
+  if(mode===2)return a.name.localeCompare(b.name);
+  return a.i-b.i;
+ });
  return list;
 }
 function nodeScore(n){
@@ -649,9 +750,11 @@ function drawNodes(){
       stab='<span class="delay-pill stab-pill '+sCls+'">'+sTxt+'</span>';
     }
     const testButton='<button type="button" class="probe" data-do="testOne" data-i="'+n.i+'" aria-label="'+esc(t('nodes_probe_one'))+'"'+(state.testing?' disabled':'')+'>'+icon('bolt',16)+'</button>';
-    const tools='<span class="node-tools"><button type="button" class="mini-icon" data-do="rename" data-i="'+n.i+'" title="'+esc(t('nodes_rename'))+'" aria-label="'+esc(t('nodes_rename'))+'">'+icon('edit',14)+'</button><button type="button" class="mini-icon danger" data-do="remove" data-i="'+n.i+'" title="'+esc(t('nodes_remove'))+'" aria-label="'+esc(t('nodes_remove'))+'">'+icon('trash',14)+'</button></span>';
-    const rustWarn=n.rustIssue?('<small class="rust-warning">'+(n.rustIssue.startsWith('Rust')?'':'Rust · ')+esc(n.rustIssue)+'</small>'):'';
-    return '<article class="node '+(selected?'selected':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
+    const pinTitle=n.pinned?t('nodes_unpin'):t('nodes_pin');
+    const tools='<span class="node-tools"><button type="button" class="mini-icon '+(n.pinned?'pinned':'')+'" data-do="pin" data-i="'+n.i+'" title="'+esc(pinTitle)+'" aria-label="'+esc(pinTitle)+'">'+icon('star',14)+'</button><button type="button" class="mini-icon" data-do="rename" data-i="'+n.i+'" title="'+esc(t('nodes_rename'))+'" aria-label="'+esc(t('nodes_rename'))+'">'+icon('edit',14)+'</button><button type="button" class="mini-icon danger" data-do="remove" data-i="'+n.i+'" title="'+esc(t('nodes_remove'))+'" aria-label="'+esc(t('nodes_remove'))+'">'+icon('trash',14)+'</button></span>';
+    const showRustWarn=(state.engine==='rust'||state.rustOnly)&&n.rustIssue;
+    const rustWarn=showRustWarn?('<small class="rust-warning">'+(n.rustIssue.startsWith('Rust')?'':'Rust · ')+esc(n.rustIssue)+'</small>'):'';
+    return '<article class="node '+(selected?'selected':'')+(n.pinned?' pinned':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
       +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+t('nodes_active')+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d)+'</span><span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div>'
       +'<div class="row node-title-row"><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3>'+tools+'</div>'
       +'<div class="node-meta"><span class="small">'+esc(n.server)+':'+n.port+'</span>'+rustWarn+'</div>'
@@ -993,13 +1096,19 @@ function click(op,i){
    const n=filtered().filter(n=>n.d>0).sort((a,b)=>nodeScore(a)-nodeScore(b))[0];
    if(n)send('select',{i:n.i});else toast('请先测速，当前列表暂无可用结果',true);break;
  }
- case 'select':case 'refresh':send(op,{i});break;
+ case 'select':case 'refresh':case 'pin':send(op,{i});break;
+ case 'checkUpdate':
+  if($('updateStatus'))$('updateStatus').textContent=t('set_update_checking');
+  send('checkUpdate');break;
+ case 'openRelease':send('openRelease',{url:i});break;
+ case 'exportBackup':send('exportBackup',{includeNodes:!!$('backupIncNodes')?.checked});break;
+ case 'importBackupBtn':$('backupFile')?.click();break;
  case 'rename':modal('节点别名','<input id="entry" maxlength="90" value="'+esc(state.nodes[i].name)+'">',()=>send('rename',{i,name:$('entry').value}));break;
  case 'remove':modal('移除节点','<p>'+esc(state.nodes[i].name)+' 将从本地列表移除。更新订阅后可能再次出现。</p>',()=>send('remove',{i}));break;
  case 'fetch':
    if(!$('url').value.trim())return toast('请输入 HTTPS 订阅地址',true);
-   send('import',{url:$('url').value,remember:$('remember').checked});break;
- case 'import':send('import',{text:$('text').value});break;
+   send('import',{url:$('url').value,remember:$('remember').checked,allowInsecure:!!$('allowInsecure')?.checked});break;
+ case 'import':send('import',{text:$('text').value,allowInsecure:!!$('allowInsecure')?.checked});break;
  case 'file':$('file').click();break;
  case 'source':send('source',{i,auto:!state.sources[i].auto});break;
  case 'forget':modal('移除订阅','<p>停止更新并删除已保存的链接。已导入节点将保留。</p>',()=>send('source',{i,remove:true}));break;
@@ -1134,6 +1243,7 @@ host?.addEventListener('message',({data:m})=>{
  if('tray' in m){tray=m.tray;paintTheme()}
  if(m.page)go(m.page);
  if(m.trigger)click(m.trigger);
+ if(m.trayAction)handleTrayAction(m);
  switch(m.event){
  case 'state':
    state=m;render();
@@ -1159,7 +1269,38 @@ host?.addEventListener('message',({data:m})=>{
  case 'diagnose':showDiagnose(m);break;
  case 'appScan':scannedApps=m.items||[];$('appScanBox').hidden=false;drawAppScan();break;
  case 'clientScan':drawClientScan(m.items||[]);break;
+ case 'updateInfo':renderUpdateInfo(m);break;
+ case 'backupData':{
+  const blob=new Blob([m.content||'{}'],{type:'application/json;charset=utf-8'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download=m.filename||'harborwing-backup.json';
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+  break;
  }
+ }
+});
+function renderUpdateInfo(m){
+ const el=$('updateStatus');if(!el)return;
+ const parts=[];
+ if(m.hasStableUpdate){
+  parts.push('<span class="tag green">'+esc(t('set_update_new_stable',{ver:m.latestStable}))+'</span><button data-do="openRelease" data-arg="'+esc(m.stableUrl)+'">'+esc(t('set_update_open'))+'</button>');
+ }
+ if(m.hasBetaUpdate&&m.latestBeta!==m.latestStable){
+  parts.push('<span class="tag amber">'+esc(t('set_update_new_beta',{ver:m.latestBeta}))+'</span><button data-do="openRelease" data-arg="'+esc(m.betaUrl)+'">'+esc(t('set_update_open'))+'</button>');
+ }
+ if(!parts.length){
+  el.innerHTML='<span class="tag green">'+esc(t('set_update_latest'))+' ('+esc(m.current||'')+')</span>';
+ }else{
+  el.innerHTML='<span class="update-links">'+parts.join('')+'</span>';
+ }
+}
+$('backupFile')?.addEventListener('change',e=>{
+ const f=e.target.files?.[0];e.target.value='';if(!f)return;
+ const r=new FileReader();
+ r.onload=()=>send('importBackup',{content:String(r.result||'')});
+ r.readAsText(f,'utf-8');
 });
 function drawClientScan(items){
  const box=$('clientScanList');if(!box)return;

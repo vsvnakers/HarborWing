@@ -406,7 +406,12 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
     if n["type"] == "hysteria2" {
         return crate::hysteria2::dial_tcp(c, i, n, d).await;
     }
-    if n["type"] == "vless" && n["flow"].as_str() == Some("xtls-rprx-vision") {
+    if n["type"] == "vless"
+        && matches!(
+            n["flow"].as_str(),
+            Some("xtls-rprx-vision" | "xtls-rprx-vision-udp443")
+        )
+    {
         let node = Endpoint::new(
             n["server"].as_str().ok_or_else(bad)?,
             n["port"].as_u64().ok_or_else(bad)? as u16,

@@ -31,9 +31,9 @@ SS_CIPHERS = {
 def _valid_ws_opts(opts):
     if opts is None:
         return True
-    if not isinstance(opts, dict) or set(opts) - {"path", "headers", "max-early-data", "early-data-header-name"}:
+    if not isinstance(opts, dict) or set(opts) - {"path", "headers", "max-early-data", "early-data-header-name", "v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"}:
         return False
-    if "path" in opts and (not isinstance(opts["path"], str) or not opts["path"].startswith("/")):
+    if "path" in opts and (not isinstance(opts["path"], str) or (opts["path"] and not opts["path"].startswith("/"))):
         return False
     if "headers" in opts:
         h = opts["headers"]
@@ -82,13 +82,15 @@ def _valid_fingerprint(fp):
 
 
 def _valid_reality_opts(opts):
-    if not isinstance(opts, dict) or set(opts) - {"public-key", "short-id"}:
+    if not isinstance(opts, dict) or set(opts) - {"public-key", "short-id", "spider-x"}:
         return False
     pbk = opts.get("public-key")
     if not isinstance(pbk, str) or not pbk or not _decode_b64_32(pbk):
         return False
     sid = opts.get("short-id", "")
     if sid is not None and sid != "":
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            sid = str(sid)
         if not isinstance(sid, str) or len(sid) > 16 or len(sid) % 2 != 0:
             return False
         try:
@@ -264,7 +266,8 @@ def validate_nodes(nodes):
         elif kind in ("vmess","vless"):
             allowed = {"name","type","server","port","uuid","alterId","cipher","udp","tls",
                        "sni","servername","network","ws-opts","grpc-opts","grpc-service-name",
-                       "alpn","flow","encryption","fingerprint","client-fingerprint","skip-cert-verify"}
+                       "alpn","flow","encryption","fingerprint","client-fingerprint","skip-cert-verify",
+                       "tfo","mptcp","ip-version","packet-encoding"}
             if kind == "vless":
                 allowed.add("reality-opts")
             has_reality = kind == "vless" and "reality-opts" in node and node["reality-opts"] is not None
@@ -272,7 +275,7 @@ def validate_nodes(nodes):
             net = node.get("network","tcp")
             if (set(node) - allowed
                     or net not in ("tcp","ws","grpc","httpupgrade")
-                    or (flow and not (kind == "vless" and has_reality and net == "tcp" and flow == "xtls-rprx-vision"))
+                    or (flow and not (kind == "vless" and has_reality and net == "tcp" and flow in ("xtls-rprx-vision","xtls-rprx-vision-udp443")))
                     or (has_reality and (not _valid_reality_opts(node["reality-opts"]) or node.get("tls") is False))
                     or ("client-fingerprint" in node and not isinstance(node["client-fingerprint"], str))
                     or not _valid_ws_opts(node.get("ws-opts"))
@@ -283,7 +286,7 @@ def validate_nodes(nodes):
                     or not isinstance(node.get("tls",False),bool)
                     or node.get("encryption","none") not in ("none","")
                     or (kind=="vmess" and node.get("cipher","auto") not in ("auto","aes-128-gcm","chacha20-poly1305"))
-                    or (kind=="vless" and node.get("cipher","none") not in ("none",""))):
+                    or (kind=="vless" and node.get("cipher","none") not in ("none","","auto"))):
                 raise ValueError("Rust 支持 VMess AEAD / VLESS（含 Reality 与 Vision）的常用传输")
             try:
                 if str(uuid.UUID(node["uuid"])) != node["uuid"].lower(): raise ValueError()
