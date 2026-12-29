@@ -145,7 +145,7 @@ function init(){
  window.addEventListener('resize',()=>{plot();if(page==='connections'&&!chMonCollapsed)drawChannelPlot();});
  dark.onchange=paintTheme;
  document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='f'&&!$('modal').open){e.preventDefault();if(page!=='connections')go('nodes');$(page==='nodes'?'query':'filter').focus()}});
- go('home');paintTheme();applyAppearance();setInterval(clock,1000);
+ go('home');applyAppearance();paintTheme();setInterval(clock,1000);
 }
 function go(next){
  if(!nav[next])return;
@@ -168,13 +168,18 @@ function paintTheme(){
  if(browserMode){
    $('tools').querySelector('[data-do=hide]').remove();
    $('trayInfo').textContent=(getLang()==='en'?'Local · ':'本机 · ')+location.port;
-   $('webInfo').textContent=getLang()==='en'?('Console URL '+location.origin+'. Background proxy continues after closing this tab.'):('管理地址 '+location.origin+'。关闭标签页后服务继续运行。再次双击网页启动器可重新打开。请勿分享会话链接。');
+   $('webInfo').textContent=getLang()==='en'?('Console URL '+location.origin+'. Background proxy continues after closing this tab. Click below to stop forwarding and exit the background service.'):('当前为浏览器控制台模式（'+location.origin+'）。关闭标签页后代理服务仍在后台运行；再次双击网页版可重新打开，点击下方按钮可彻底退出后台服务。请勿分享会话链接。');
    $('webAction').textContent=t('set_web_quit');
+   $('webAction').className='primary danger-btn';
    $('systemInfo').textContent=getLang()==='en'?'Browser Mode · Localhost only':'浏览器模式 · 仅限本机访问';
- }else if(macDesktop){
-   $('tools').querySelector('[data-do=hide]').title=getLang()==='en'?'Hide to Menu Bar':'收起到菜单栏';
-   $('trayInfo').textContent=t('tray_mac');
- }else{host?.postMessage(night?'night':'day');syncTrayState();}
+ }else{
+   if($('webInfo'))$('webInfo').textContent=t('set_web_info');
+   if($('webAction')){$('webAction').textContent=t('set_web_open');$('webAction').className='primary';}
+   if(macDesktop){
+     $('tools').querySelector('[data-do=hide]').title=getLang()==='en'?'Hide to Menu Bar':'收起到菜单栏';
+     $('trayInfo').textContent=t('tray_mac');
+   }else{host?.postMessage(night?'night':'day');syncTrayState();}
+ }
 }
 function changeTheme(v){state.theme=v;paintTheme();send('theme',{value:v})}
 function updateAppearance(patch){
@@ -654,7 +659,7 @@ function render(){
  const rsl=$('ruleSourceList');
  if(rsl)rsl.innerHTML=(s.ruleSources||[]).map(r=>'<div class="item wrap"><span class="'+(r.enabled?'tag green':'tag')+'">'+esc(actionLabel(r.action)||r.action)+'</span><span><strong>'+esc(r.name)+'</strong><br><small>'+esc(r.domain)+' · '+r.count+' 条'+(r.updated?' · '+new Date(r.updated*1000).toLocaleString():'')+'</small></span><button class="right" data-do="rsToggle" data-arg="'+esc(r.id)+'">'+(r.enabled?'已启用':'已停用')+'</button><button data-do="rsAuto" data-arg="'+esc(r.id)+'">'+(r.auto?'24h自动更新':'手动')+'</button><button data-do="rsRefresh" data-arg="'+esc(r.id)+'">更新</button><button class="bare" data-do="rsRemove" data-arg="'+esc(r.id)+'">删除</button></div>').join('')||'<p class="small">暂无远程规则集订阅。点击右上角「＋ 添加远程规则集」即可添加自动更新规则源。</p>';
  portHint();regionChoices();drawPolicyBar();updateHeroDelay();drawRailCard();
- paintTheme();applyAppearance();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
+ applyAppearance();paintTheme();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
  if(page==='connections'){drawChannelMonitor();drawConnections();}
 }
 const channelGlyphs={gemini:'spark',openai:'chat',claude:'brain',ai:'layers'};

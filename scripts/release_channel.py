@@ -80,7 +80,16 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
-    if tag == "v0.6.4-beta.1":
+    if tag == "v0.6.4-beta.2":
+        notes += """
+### v0.6.4-beta.2 更新
+
+- **修复浏览器控制台模式 UI 文案覆盖**：修复网页版「设置 → 浏览器控制台」下按钮与说明被静态多语言覆盖回「在浏览器打开」的问题，现稳定展示红色「退出后台服务」按钮与准确说明，中英文切换同步生效。
+- **Web → Desktop 无缝切回桌面版**：新增 `Local\\HarborWingOpenDesktop` 交接事件，当 `HarborWing-Web.exe` 正在后台运行时再双击 `HarborWing-Desktop.exe`，会自动优雅退出后台网页服务并直接拉起桌面窗口，不再反复弹回网页。
+- **版本号对齐**：同步对齐 `Launcher.cs` 程序集版本与内置更新检查版本号为 `v0.6.4-beta.2`。
+- 包含 `v0.6.4-beta.1` 全部改进：HarborWing Core（Rust）完整支持旧版 VMess（`alterId > 0`）TCP/UDP、部分不兼容节点自动跳过、可折叠专用频道 60 秒实时流量监控与扩展 AI 域名库。
+"""
+    elif tag == "v0.6.4-beta.1":
         notes += """
 ### v0.6.4-beta.1 更新
 

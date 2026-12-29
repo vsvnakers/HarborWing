@@ -89,17 +89,52 @@ def main():
     if bridge.WINDOWS and (web or view().is_file()):
         kernel=ct.windll.kernel32
         kernel.CreateMutexW.restype=ct.c_void_p
+        kernel.OpenEventW.restype=ct.c_void_p
         mutex=kernel.CreateMutexW(None,False,"Local\\HarborWingDesktop")
         if kernel.GetLastError()==183:
-            kernel.OpenEventW.restype=ct.c_void_p
-            names=["Local\\HarborWingRestore","Local\\HarborWingWeb"]
-            if web: names.reverse()
-            for name in names:
-                ev=kernel.OpenEventW(2,False,name)
-                if ev: break
-            if ev: kernel.SetEvent(ct.c_void_p(ev))
-            else: ct.windll.user32.MessageBoxW(None,"工作台已在运行","HarborWing",0)
-            return
+            if not web:
+                ev=kernel.OpenEventW(2,False,"Local\\HarborWingRestore")
+                if ev:
+                    kernel.SetEvent(ct.c_void_p(ev))
+                    kernel.CloseHandle(ct.c_void_p(ev))
+                    kernel.CloseHandle(ct.c_void_p(mutex))
+                    return
+                ev=kernel.OpenEventW(2,False,"Local\\HarborWingOpenDesktop")
+                if ev:
+                    kernel.SetEvent(ct.c_void_p(ev))
+                    kernel.CloseHandle(ct.c_void_p(ev))
+                    kernel.CloseHandle(ct.c_void_p(mutex))
+                    mutex=None
+                    import time as _t
+                    for _ in range(40):
+                        _t.sleep(0.15)
+                        m2=kernel.CreateMutexW(None,False,"Local\\HarborWingDesktop")
+                        if m2 and kernel.GetLastError()!=183:
+                            mutex=m2
+                            break
+                        if m2: kernel.CloseHandle(ct.c_void_p(m2))
+                    if not mutex:
+                        ct.windll.user32.MessageBoxW(None,"后台网页服务正在退出，请稍后再试","HarborWing",0)
+                        return
+                else:
+                    ev=kernel.OpenEventW(2,False,"Local\\HarborWingWeb")
+                    if ev:
+                        kernel.SetEvent(ct.c_void_p(ev))
+                        kernel.CloseHandle(ct.c_void_p(ev))
+                    else: ct.windll.user32.MessageBoxW(None,"工作台已在运行","HarborWing",0)
+                    kernel.CloseHandle(ct.c_void_p(mutex))
+                    return
+            else:
+                ev=None
+                for name in ("Local\\HarborWingWeb","Local\\HarborWingRestore"):
+                    ev=kernel.OpenEventW(2,False,name)
+                    if ev: break
+                if ev:
+                    kernel.SetEvent(ct.c_void_p(ev))
+                    kernel.CloseHandle(ct.c_void_p(ev))
+                else: ct.windll.user32.MessageBoxW(None,"工作台已在运行","HarborWing",0)
+                kernel.CloseHandle(ct.c_void_p(mutex))
+                return
         try:
             if web:
                 aio.run(run_web())

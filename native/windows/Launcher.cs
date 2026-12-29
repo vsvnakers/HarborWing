@@ -9,8 +9,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.3")]
-[assembly: AssemblyVersion("0.6.3.0")]
+[assembly: AssemblyInformationalVersion("0.6.4-beta.2")]
+[assembly: AssemblyVersion("0.6.4.0")]
 class Launcher {
     static string ComputePayloadHash() {
         using (var bytes = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
@@ -120,7 +120,7 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.3-beta.1";
+        return "0.6.4-beta.2";
     }
 
     [STAThread]
