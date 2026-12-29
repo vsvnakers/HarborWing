@@ -184,25 +184,31 @@ class Panel:
             self.service.management_port = None
 
 
-async def reopen(panel, enabled, on_desktop=None):
-    """A second Windows launch can open a new authenticated tab or hand off to Desktop."""
+async def reopen(panel, enabled, on_desktop=None, on_replace=None):
+    """A second Windows launch can open a new authenticated tab, hand off to Desktop, or replace an older build."""
     kernel = bridge.ct.windll.kernel32
     kernel.CreateEventW.restype = bridge.ct.c_void_p
     handle = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingWeb"))
     desk = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingOpenDesktop")) if on_desktop else None
-    if not handle and not desk: return
+    replace_cb = on_replace if on_replace is not None else panel.closed.set
+    repl = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingReplace"))
+    if not handle and not desk and not repl: return
     try:
         while not panel.closed.is_set():
+            if repl and kernel.WaitForSingleObject(repl,0)==0:
+                replace_cb()
+                break
             if handle and kernel.WaitForSingleObject(handle,0)==0:
                 try: await enabled()
                 except (RuntimeError,OSError): panel.service.log("无法打开浏览器","error")
             if desk and kernel.WaitForSingleObject(desk,0)==0:
                 on_desktop()
                 break
-            await aio.sleep(.25)
+            await aio.sleep(.2)
     finally:
         if handle: kernel.CloseHandle(handle)
         if desk: kernel.CloseHandle(desk)
+        if repl: kernel.CloseHandle(repl)
 
 
 async def run_web():

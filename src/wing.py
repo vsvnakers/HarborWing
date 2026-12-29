@@ -80,6 +80,98 @@ async def launch(test=False, samples=()):
                 proc.terminate()
                 await proc.wait()
 
+def _find_other_runtime_pids(my_hash):
+    """Find running HarborWing processes belonging to a different cached runtime hash (legacy takeover)."""
+    if not bridge.WINDOWS:
+        return []
+    runtime_root = os.path.normcase(str((bridge.HOME / "runtime").resolve())) + os.sep
+    my_folder = str(my_hash or "").strip().lower()
+    allowed_names = {"pythonw.exe", "python.exe", "wingview.exe", "harborwing-core.exe", "mihomo.exe"}
+    me = os.getpid()
+    found = []
+    try:
+        kernel = ct.windll.kernel32
+        class PROCESSENTRY32W(ct.Structure):
+            _fields_ = [
+                ("dwSize", ct.c_uint32), ("cntUsage", ct.c_uint32), ("th32ProcessID", ct.c_uint32),
+                ("th32DefaultHeapID", ct.c_size_t), ("th32ModuleID", ct.c_uint32), ("cntThreads", ct.c_uint32),
+                ("th32ParentProcessID", ct.c_uint32), ("pcPriClassBase", ct.c_long), ("dwFlags", ct.c_uint32),
+                ("szExeFile", ct.c_wchar * 260),
+            ]
+        kernel.CreateToolhelp32Snapshot.restype = ct.c_void_p
+        kernel.OpenProcess.restype = ct.c_void_p
+        snap = kernel.CreateToolhelp32Snapshot(0x2, 0)
+        if not snap or snap == ct.c_void_p(-1).value:
+            return []
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ct.sizeof(PROCESSENTRY32W)
+            ok = kernel.Process32FirstW(ct.c_void_p(snap), ct.byref(entry))
+            buf = ct.create_unicode_buffer(1024)
+            while ok:
+                pid = int(entry.th32ProcessID)
+                name = str(entry.szExeFile).lower()
+                if pid != me and name in allowed_names:
+                    h = kernel.OpenProcess(0x1000, False, pid)
+                    if h:
+                        try:
+                            size = ct.c_uint32(len(buf))
+                            if kernel.QueryFullProcessImageNameW(ct.c_void_p(h), 0, buf, ct.byref(size)):
+                                full = os.path.normcase(buf.value)
+                                if full.startswith(runtime_root):
+                                    sub = full[len(runtime_root):].split(os.sep, 1)[0]
+                                    if sub and sub != my_folder:
+                                        found.append(pid)
+                        finally:
+                            kernel.CloseHandle(ct.c_void_p(h))
+                ok = kernel.Process32NextW(ct.c_void_p(snap), ct.byref(entry))
+        finally:
+            kernel.CloseHandle(ct.c_void_p(snap))
+    except Exception:
+        return []
+    return found
+
+
+def _terminate_pids(pids):
+    if not bridge.WINDOWS or not pids:
+        return
+    kernel = ct.windll.kernel32
+    kernel.OpenProcess.restype = ct.c_void_p
+    for pid in pids:
+        try:
+            h = kernel.OpenProcess(0x0001, False, int(pid))
+            if h:
+                try:
+                    kernel.TerminateProcess(ct.c_void_p(h), 0)
+                finally:
+                    kernel.CloseHandle(ct.c_void_p(h))
+        except Exception:
+            pass
+
+
+def _is_different_build(stamp, my_hash, my_root):
+    if isinstance(stamp, dict) and stamp.get("pid") != os.getpid():
+        old_hash = str(stamp.get("hash") or "").strip().lower()
+        old_root = str(stamp.get("root") or "").strip().lower()
+        if my_hash and old_hash:
+            return old_hash != my_hash.lower()
+        if old_root:
+            return old_root != my_root.lower()
+    return False
+
+
+def _wait_acquire_mutex(kernel, attempts=35, delay=0.12):
+    import time as _t
+    for _ in range(attempts):
+        _t.sleep(delay)
+        m2 = kernel.CreateMutexW(None, False, "Local\\HarborWingDesktop")
+        if m2 and kernel.GetLastError() != 183:
+            return m2
+        if m2:
+            kernel.CloseHandle(ct.c_void_p(m2))
+    return None
+
+
 def main():
     bridge.raise_fd_limit()
     if "--run-app" in sys.argv[1:]:
@@ -96,9 +188,37 @@ def main():
         kernel=ct.windll.kernel32
         kernel.CreateMutexW.restype=ct.c_void_p
         kernel.OpenEventW.restype=ct.c_void_p
+        my_hash=os.getenv("HARBORWING_BUILD_HASH","").strip()
+        my_root=str(ROOT.resolve()).lower()
         mutex=kernel.CreateMutexW(None,False,"Local\\HarborWingDesktop")
         if kernel.GetLastError()==183:
-            if not web:
+            stamp=bridge.read_instance_stamp()
+            diff_build=_is_different_build(stamp,my_hash,my_root)
+            legacy_pids=[]
+            if not diff_build and stamp is None:
+                legacy_pids=_find_other_runtime_pids(my_hash)
+                if legacy_pids:
+                    diff_build=True
+            if diff_build:
+                prev_mode=(stamp or {}).get("activeMode","") or ("system" if bridge.BACKUP.exists() else "")
+                kernel.CloseHandle(ct.c_void_p(mutex))
+                mutex=None
+                ev=kernel.OpenEventW(2,False,"Local\\HarborWingReplace")
+                if ev:
+                    kernel.SetEvent(ct.c_void_p(ev))
+                    kernel.CloseHandle(ct.c_void_p(ev))
+                    mutex=_wait_acquire_mutex(kernel,attempts=38,delay=0.12)
+                if not mutex:
+                    pids=legacy_pids or _find_other_runtime_pids(my_hash)
+                    if pids:
+                        _terminate_pids(pids)
+                        mutex=_wait_acquire_mutex(kernel,attempts=25,delay=0.12)
+                if not mutex:
+                    ct.windll.user32.MessageBoxW(None,"旧版 HarborWing 正在退出，请稍后再试","HarborWing",0)
+                    return
+                if prev_mode in ("system","local","follow"):
+                    os.environ["HARBORWING_RESUME_MODE"]=prev_mode
+            elif not web:
                 ev=kernel.OpenEventW(2,False,"Local\\HarborWingRestore")
                 if ev:
                     kernel.SetEvent(ct.c_void_p(ev))
@@ -110,15 +230,7 @@ def main():
                     kernel.SetEvent(ct.c_void_p(ev))
                     kernel.CloseHandle(ct.c_void_p(ev))
                     kernel.CloseHandle(ct.c_void_p(mutex))
-                    mutex=None
-                    import time as _t
-                    for _ in range(40):
-                        _t.sleep(0.15)
-                        m2=kernel.CreateMutexW(None,False,"Local\\HarborWingDesktop")
-                        if m2 and kernel.GetLastError()!=183:
-                            mutex=m2
-                            break
-                        if m2: kernel.CloseHandle(ct.c_void_p(m2))
+                    mutex=_wait_acquire_mutex(kernel,attempts=40,delay=0.15)
                     if not mutex:
                         ct.windll.user32.MessageBoxW(None,"后台网页服务正在退出，请稍后再试","HarborWing",0)
                         return
@@ -141,12 +253,14 @@ def main():
                 else: ct.windll.user32.MessageBoxW(None,"工作台已在运行","HarborWing",0)
                 kernel.CloseHandle(ct.c_void_p(mutex))
                 return
+        bridge.write_instance_stamp(mode="web" if web else "desktop",build_hash=my_hash,root=my_root)
         try:
             if web:
                 aio.run(run_web())
                 return
             if aio.run(launch()): return
         finally:
+            bridge.clear_instance_stamp()
             if mutex: kernel.CloseHandle(ct.c_void_p(mutex))
     from app import main as classic
     classic()

@@ -349,10 +349,38 @@ fn cn_v4_ranges() -> &'static Vec<(u32, u32)> {
     })
 }
 
+/// Official APNIC/CNNIC Mainland China IPv6 ISP & cloud supernets so offline
+/// GEOIP,CN covers IPv6 domestic sites/apps before external Geo files are fetched.
+const BUILTIN_CN_V6_CIDRS: &[&str] = &[
+    "2001:250::/32",    // CERNET
+    "2001:da8::/32",    // CERNET2
+    "2400:3200::/32",   // Alibaba Cloud
+    "2400:da00::/32",   // Baidu / CNNIC
+    "2400:dd00::/32",   // Baidu Cloud
+    "2401:b180::/32",   // China Telecom cloud
+    "2402:4e00::/32",   // Tencent Cloud
+    "2402:f000::/32",   // Tsinghua / CERNET
+    "2403:d400::/32",   // Dr.Peng / CN
+    "2404:c800::/32",   // CN ISP
+    "2405:b500::/32",   // CN ISP
+    "2406:d400::/32",   // CN ISP
+    "2408:8000::/20",   // China Unicom
+    "2409:8000::/20",   // China Mobile
+    "240a:4000::/21",   // China Broadcast Network (CBN)
+    "240c::/28",        // CSTNET / CERNET / Next-gen CN
+    "240d:c000::/20",   // Huawei / CN Cloud
+    "240e::/18",        // China Telecom
+];
+
 fn cn_v6_ranges() -> &'static Vec<(u128, u128)> {
     static RANGES: OnceLock<Vec<(u128, u128)>> = OnceLock::new();
     RANGES.get_or_init(|| {
-        let mut raw = Vec::new();
+        let mut raw = Vec::with_capacity(BUILTIN_CN_V6_CIDRS.len());
+        for &c in BUILTIN_CN_V6_CIDRS {
+            if let Some(r) = parse_cidr_v6(c) {
+                raw.push(r);
+            }
+        }
         if let Ok(path) = std::env::var("HARBORWING_GEOIP_CN") {
             if let Ok(text) = std::fs::read_to_string(path) {
                 for line in text.lines().take(250_000) {
@@ -410,7 +438,10 @@ fn cn_domain_set() -> &'static HashSet<String> {
             "cn", "xn--fiqs8s", "xn--fiqz9s",
             "baidu.com", "bdstatic.com", "bdimg.com", "bcebos.com",
             "qq.com", "wechat.com", "tenpay.com", "gtimg.com", "qpic.cn", "myqcloud.com",
-            "tencent.com", "tencent-cloud.net", "qcloud.com", "idqqimg.com",
+            "tencent.com", "tencent-cloud.net", "tencent-cloud.com", "qcloud.com", "idqqimg.com",
+            "wegame.com", "wegame.com.cn", "gcloudsdk.com", "gcloudcs.com",
+            "anticheatexpert.com", "igamecj.com", "mihoyo.com",
+            "wmsjsteam.com", "steamcontent.com", "steamserver.net", "battlenet.com.cn", "blizzard.cn",
             "taobao.com", "tmall.com", "alipay.com", "alipayobjects.com", "alicdn.com",
             "aliyun.com", "aliyuncs.com", "alibaba.com", "1688.com", "amap.com", "autonavi.com",
             "dingtalk.com", "youku.com", "ykimg.com", "ucweb.com", "ele.me", "fliggy.com",
@@ -434,6 +465,29 @@ fn cn_domain_set() -> &'static HashSet<String> {
             "xiaohongshu.com", "xhscdn.com", "kuaishou.com", "kwimgs.com", "gifshow.com",
             "icbc.com.cn", "ccb.com", "cmbchina.com", "boc.cn", "abchina.com", "bankcomm.com",
             "10086.cn", "189.cn", "10010.com", "cctv.com", "xinhuanet.com", "people.com.cn",
+            // OS connectivity checks, Windows Update & Apple CN CDN (prevents false offline icons & slow updates)
+            "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "delivery.mp.microsoft.com",
+            "icloud.com.cn", "apple-cloudkit.cn", "cdn-apple.com", "mzstatic.com", "aaplimg.com",
+            // Major Mainland China CDNs & cloud edge networks
+            "kunluncan.com", "kunlunar.com", "kunlunsl.com", "alikunlun.com",
+            "qiniucdn.com", "clouddn.com", "qbox.me", "upyun.com", "upaiyun.com",
+            "ksyun.com", "ks-cdn.com", "ucloud.cn", "cdngslb.com", "chinanetcenter.com",
+            "lxdns.com", "wsdvs.com", "bytedns.net", "volcglb.com", "cdntips.net",
+            "dnsv1.com", "myhuaweicloud.com", "cdnhwc1.com", "cdnhwc2.com", "jdcloud-oss.com",
+            // Domestic Captcha, risk-control, payment & finance
+            "geetest.com", "shumeipai.com", "fengkongcloud.com", "unionpay.com",
+            "95516.com", "yeepay.com", "lakala.com", "cfca.com.cn",
+            "eastmoney.com", "xueqiu.com", "cls.cn", "tianyancha.com", "qcc.com",
+            // Domestic AI, cloud drives, mirrors, work & everyday apps
+            "deepseek.com", "moonshot.cn", "kimi.ai", "doubao.com", "zhipuai.cn",
+            "bigmodel.cn", "qianwen.com", "modelscope.cn", "npmmirror.com",
+            "aliyundrive.com", "alipan.com", "quark.cn", "baidupcs.com", "115.com",
+            "gaode.com", "didi.cn", "xiaojukeji.com", "sf-express.com", "cainiao.com",
+            "kuaidi100.com", "yuque.com", "jianshu.com", "shimo.im", "chaoxing.com",
+            "cnki.net", "xuexi.cn", "taptap.cn", "taptap.com", "huya.com", "douyu.com",
+            "yy.com", "acfun.cn", "qidian.com", "zhipin.com", "bosszhipin.com",
+            "36kr.com", "ithome.com", "chiphell.com", "hupu.com", "ngabbs.com",
+            "smzdm.com", "vip.com", "suning.com",
             ],
         )
     })
@@ -639,6 +693,10 @@ mod tests {
         assert!(match_geoip(GeoIpTag::Cn, "114.114.114.114".parse().unwrap()));
         assert!(match_geoip(GeoIpTag::Cn, "223.5.5.5".parse().unwrap()));
         assert!(match_geoip(GeoIpTag::Cn, "180.76.76.76".parse().unwrap()));
+        assert!(match_geoip(GeoIpTag::Cn, "240e:123::1".parse().unwrap()));
+        assert!(match_geoip(GeoIpTag::Cn, "2409:8000::1".parse().unwrap()));
+        assert!(match_geoip(GeoIpTag::Cn, "2408:8000::1".parse().unwrap()));
+        assert!(!match_geoip(GeoIpTag::Cn, "2606:4700::1111".parse().unwrap()));
         assert!(!match_geoip(GeoIpTag::Cn, "8.8.8.8".parse().unwrap()));
         assert!(!match_geoip(GeoIpTag::Cn, "1.1.1.1".parse().unwrap()));
     }
@@ -650,6 +708,10 @@ mod tests {
         assert!(match_geosite(GeoSiteTag::Cn, "www.baidu.com"));
         assert!(match_geosite(GeoSiteTag::Cn, "api.bilibili.com"));
         assert!(match_geosite(GeoSiteTag::Cn, "example.cn"));
+        assert!(match_geosite(GeoSiteTag::Cn, "www.msftconnecttest.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "api.geetest.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "chat.deepseek.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "img.kunluncan.com"));
         assert!(!match_geosite(GeoSiteTag::Cn, "github.com"));
         assert!(match_geosite(GeoSiteTag::NotCn, "github.com"));
         assert!(!match_geosite(GeoSiteTag::NotCn, "www.baidu.com"));

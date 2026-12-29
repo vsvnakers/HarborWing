@@ -80,7 +80,30 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
-    if tag == "v0.6.4-beta.4":
+    if tag == "v0.6.4-beta.5":
+        notes += """
+### v0.6.4-beta.5 更新
+
+- **泛化中国大陆直连体系（对齐 Clash 体验）**：
+  - 双内核支持未收录域名的异步 DNS 辅助 `GEOIP,CN` 归属判断（仅在未命中前置规则时按需触发，带 120s 缓存与 400ms 超时兜底，`cn_smart` 预设将 `geosite:gfw` 提前避免 DNS 泄露）；
+  - 内置中国大陆主流运营商与云厂商 IPv6 网段，扩充系统联网检测（`msftconnecttest` / `icloud.com.cn`）、国内 CDN、验证码/支付风控及常见游戏平台内置直连；
+  - Geo 规则库支持 jsDelivr 双 CDN 镜像兜底与 7 天后台静默自动同步；新用户首次导入节点自动初始化为「国内直连 + 去广告 + 海外代理」；TUN 模式补齐 Clash 标准 `fake-ip-filter`。
+- **修复网页偶发 `ERR_CONNECTION_RESET`**：
+  - 内核新增首包握手守卫与 TLS ClientHello 无感切节点重放（兼容 Chrome/Edge 后量子分段 ClientHello，不重放 0-RTT 应用数据，不影响 SSH/SMTP 等服务端先发协议）；节点在握手期 0 字节重置或超时时，在当前浏览器连接内直接无感切备用节点并记入 5 分钟域名级冷却；
+  - 为 gRPC 复用池增加 20s HTTP/2 PING 保活检测，并在网络切换时同步清理 gRPC / Hysteria2 旧连接池。
+- **Clash / FlClash 风格 19 组横向分流策略组与一体化节点点选**：
+  - 内置 19 个高频场景分组（ChatGPT、Gemini、Claude、Copilot、AI 综合、YouTube、Netflix、TikTok、Telegram、Twitter / X、WhatsApp、哔哩哔哩、抖音、Steam、GitHub、微软服务、苹果服务、谷歌服务、磁力下载），老用户配置自动无损补齐；
+  - 代理节点页升级为横向可滚动策略组标签栏，选中任意分组即可一键设为跟随主节点、直连、拦截、地区自动优选或直接点击下方节点卡片绑定出口；
+  - 分流规则页新增「小白一键分流方案」当前生效高亮状态卡片，与「＋ 常见游戏与平台直连」一键排除按钮。
+- **订阅兼容性全面升级**：
+  - 开启系统代理时也可直接导入与定时刷新订阅（直连优先，被墙自动回退走 HarborWing 当前代理）；
+  - 新增支持 `sub://` Base64、`sing-box://`、带说明文字的整段链接提取、SIP008 JSON、sing-box JSON、`deflate` 解压、缺失前导 `/` 的 WS 路径归一化与 1500 节点导入上限；
+  - 放行 Clash Meta 常见无害提示字段（`client-fingerprint` / `tfo` / `mptcp` / `fast-open` 等），大幅提升 Trojan / SS / Hysteria2 节点在自研内核上的兼容率。
+- **跨版本双击无缝接替与运行中不锁 `.exe`**：
+  - 启动器拉起后台后立即释放 `.exe` 本体文件锁，支持运行中直接覆盖新版 `.exe`；
+  - 双击不同版本 `.exe` 自动通过 `Local\\HarborWingReplace` 交接事件（并兼容接管旧版运行缓存进程）平滑替换旧版，且自动恢复替换前正在运行的代理模式。
+"""
+    elif tag == "v0.6.4-beta.4":
         notes += """
 ### v0.6.4-beta.4 更新
 

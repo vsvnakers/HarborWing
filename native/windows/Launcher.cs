@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.4-beta.4")]
+[assembly: AssemblyInformationalVersion("0.6.4-beta.5")]
 [assembly: AssemblyVersion("0.6.4.0")]
 class Launcher {
     static string ComputePayloadHash() {
@@ -136,7 +136,7 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.4-beta.4";
+        return "0.6.4-beta.5";
     }
 
     [STAThread]
@@ -160,6 +160,7 @@ class Launcher {
             info.EnvironmentVariables["TCL_LIBRARY"] = Path.Combine(folder, @"tcl\tcl8.6");
             info.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(folder, @"tcl\tk8.6");
             info.EnvironmentVariables["HARBORWING_VERSION"] = AppVersion();
+            info.EnvironmentVariables["HARBORWING_BUILD_HASH"] = hash;
             if (!test) {
                 try {
                     string selfExe = Process.GetCurrentProcess().MainModule.FileName;
@@ -177,9 +178,17 @@ class Launcher {
                 info.EnvironmentVariables["PATH"] = Environment.SystemDirectory;
             }
             using (Process child = Process.Start(info)) {
-                child.WaitForExit();
-                if (child.ExitCode != 0 && !test) MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。", "HarborWing");
-                return child.ExitCode;
+                if (test) {
+                    child.WaitForExit();
+                    return child.ExitCode;
+                }
+                // Release the launcher EXE immediately once pythonw is alive so newer builds
+                // can overwrite this EXE on disk without "file in use" locks.
+                if (child.WaitForExit(400) && child.ExitCode != 0) {
+                    MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。", "HarborWing");
+                    return child.ExitCode;
+                }
+                return 0;
             }
         } catch (Exception e) {
             if (!test) MessageBox.Show(e.Message, "HarborWing");

@@ -7,6 +7,7 @@ import re
 import urllib.error
 import urllib.request as url
 from urllib.parse import urlsplit, unquote, parse_qs
+import zlib
 import yaml
 from engine import endpoint
 
@@ -23,8 +24,16 @@ private-key pre-shared-key reserved mtu ipv6 remote-dns-resolve dns
 fast-open recv-window-conn recv-window disable_mtu_discovery""".split())
 TYPES={"http","socks5","ss","ssr","vmess","vless","trojan","hysteria","hysteria2","tuic","anytls","wireguard"}
 TYPE_ALIASES={"hy2":"hysteria2","hy":"hysteria","socks":"socks5","https":"http","shadowsocks":"ss","wg":"wireguard"}
-UTLS_FINGERPRINTS={"chrome","firefox","safari","ios","android","edge","360","qq","random","randomized"}
+UTLS_FINGERPRINTS={"chrome","chrome_auto","firefox","firefox_auto","safari","safari_auto","ios","android","edge","360","qq","random","randomized"}
 _INFO_RE=re.compile(r"(剩余流量|套餐到期|过期时间|到期时间|无法使用|请升级|官网|最新地址|失联|重置流量|流量重置|过滤掉|公告|客服|expire|traffic\s*left|remaining)",re.I)
+_HTTPS_URL_RE=re.compile(r"https://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",re.I)
+
+
+def _norm_path(raw):
+    s=str(raw or "").strip()
+    if not s:
+        return "/"
+    return s if s.startswith("/") else "/"+s
 
 
 def is_info_node(node):
@@ -37,7 +46,14 @@ def extract_subscribe_url(raw):
     if not text:
         return ""
     low=text.lower()
-    if low.startswith(("clash://","clashmeta://","mihomo://","shadowrocket://")):
+    if low.startswith("sub://"):
+        try:
+            cand=decode(text.split("://",1)[1].split("#",1)[0]).strip()
+            if urlsplit(cand).scheme=="https":
+                return cand
+        except Exception:
+            pass
+    if low.startswith(("clash://","clashmeta://","mihomo://","shadowrocket://","sing-box://")):
         q=parse_qs(urlsplit(text).query)
         for key in ("url","sub","link"):
             vals=q.get(key)
@@ -45,6 +61,10 @@ def extract_subscribe_url(raw):
                 cand=unquote(vals[0].strip())
                 if urlsplit(cand).scheme=="https":
                     return cand
+    if urlsplit(text).scheme!="https":
+        m=_HTTPS_URL_RE.search(text)
+        if m:
+            return m.group(0).rstrip(".,;:)）]】》>\"'")
     return text
 
 
@@ -104,17 +124,22 @@ def uri(line,allow_insecure=False):
                alterId=int(v.get("aid") or 0),cipher=v.get("scy") or "auto",tls=tls_raw in ("tls","1","true"))
         if insecure: n["skip-cert-verify"]=True
         if net=="grpc":
-            n.update(network="grpc",**{"grpc-opts":{"grpc-service-name":v.get("path") or ""}})
+            n.update(network="grpc",**{"grpc-opts":{"grpc-service-name":str(v.get("path") or "").lstrip("/")}})
         elif net in ("ws","httpupgrade"):
-            n.update(network=net,**{"ws-opts":{"path":v.get("path") or "/","headers":{"Host":v.get("host") or v["add"]}}})
+            raw_host=v.get("host")
+            if isinstance(raw_host,list): raw_host=next((str(x).strip() for x in raw_host if str(x).strip()),"")
+            else: raw_host=str(raw_host or "").split(",",1)[0].strip()
+            n.update(network=net,**{"ws-opts":{"path":_norm_path(v.get("path")),"headers":{"Host":raw_host or v["add"]}}})
         elif net=="h2":
-            hosts=[h.strip() for h in str(v.get("host") or v["add"]).split(",") if h.strip()]
-            n.update(network="h2",**{"h2-opts":{"path":v.get("path") or "/","host":hosts}})
+            raw_host=v.get("host") or v["add"]
+            hosts=[str(h).strip() for h in (raw_host if isinstance(raw_host,list) else str(raw_host).split(",")) if str(h).strip()]
+            n.update(network="h2",**{"h2-opts":{"path":_norm_path(v.get("path")),"host":hosts}})
         elif net=="http":
-            hosts=[h.strip() for h in str(v.get("host") or v["add"]).split(",") if h.strip()]
-            n.update(network="http",**{"http-opts":{"path":[v.get("path") or "/"],"headers":{"Host":hosts}}})
+            raw_host=v.get("host") or v["add"]
+            hosts=[str(h).strip() for h in (raw_host if isinstance(raw_host,list) else str(raw_host).split(",")) if str(h).strip()]
+            n.update(network="http",**{"http-opts":{"path":[_norm_path(v.get("path"))],"headers":{"Host":hosts}}})
         elif net=="xhttp":
-            n.update(network="xhttp",**{"xhttp-opts":{"path":v.get("path") or "/","mode":v.get("type") or "auto"}})
+            n.update(network="xhttp",**{"xhttp-opts":{"path":_norm_path(v.get("path")),"mode":v.get("type") or "auto"}})
         if v.get("sni"): n["servername"]=v["sni"]
         if v.get("alpn"): n["alpn"]=v["alpn"]
         if v.get("fp"): n["client-fingerprint"]=v["fp"]
@@ -172,15 +197,15 @@ def uri(line,allow_insecure=False):
         n["reality-opts"]={"public-key":q["pbk"],"short-id":q.get("sid","")}
         if q.get("spx"): n["reality-opts"]["spider-x"]=q["spx"]
     if net in ("ws","httpupgrade"):
-        n.update(network=net,**{"ws-opts":{"path":q.get("path") or "/","headers":{"Host":q.get("host") or u.hostname}}})
+        n.update(network=net,**{"ws-opts":{"path":_norm_path(q.get("path")),"headers":{"Host":q.get("host") or u.hostname}}})
     elif net=="grpc":
         n.update(network="grpc",**{"grpc-opts":{"grpc-service-name":q.get("serviceName") or q.get("path") or ""}})
     elif net=="h2":
-        n.update(network="h2",**{"h2-opts":{"path":q.get("path") or "/","host":[q.get("host") or u.hostname]}})
+        n.update(network="h2",**{"h2-opts":{"path":_norm_path(q.get("path")),"host":[q.get("host") or u.hostname]}})
     elif net=="http":
-        n.update(network="http",**{"http-opts":{"path":[q.get("path") or "/"],"headers":{"Host":[q.get("host") or u.hostname]}}})
+        n.update(network="http",**{"http-opts":{"path":[_norm_path(q.get("path"))],"headers":{"Host":[q.get("host") or u.hostname]}}})
     elif net=="xhttp":
-        n.update(network="xhttp",**{"xhttp-opts":{"path":q.get("path") or "/","mode":q.get("mode") or "auto"}})
+        n.update(network="xhttp",**{"xhttp-opts":{"path":_norm_path(q.get("path")),"mode":q.get("mode") or "auto"}})
     return n
 
 
@@ -230,9 +255,13 @@ def clean(row,allow_insecure=False):
         node["reality-opts"]=ro
     if isinstance(node.get("ws-opts"),dict):
         wo=dict(node["ws-opts"])
-        if wo.get("path")=="":
-            wo["path"]="/"
+        wo["path"]=_norm_path(wo.get("path"))
         node["ws-opts"]=wo
+    for opt_k in ("sni","servername","client-fingerprint","fingerprint","flow","obfs"):
+        if node.get(opt_k)=="":
+            node.pop(opt_k,None)
+    if node.get("alpn")==[]:
+        node.pop("alpn",None)
     host=node.get("server")
     if not isinstance(host,str) or not host.strip(): raise ValueError()
     host=host.strip()
@@ -288,6 +317,66 @@ def _extract_proxies_yaml(text):
     return "\n".join(out)
 
 
+def _extract_json_nodes(obj):
+    """Adapt SIP008 ({servers:[...]}) and sing-box ({outbounds:[...]}) JSON configs into Clash proxy dicts."""
+    if not isinstance(obj,dict):
+        return None
+    if isinstance(obj.get("servers"),list):
+        out=[]
+        for s in obj["servers"]:
+            if not isinstance(s,dict) or not s.get("server") or not s.get("server_port"):
+                continue
+            item={"type":"ss","name":s.get("remarks") or s.get("server"),
+                  "server":s["server"],"port":s["server_port"],
+                  "cipher":s.get("method",""),"password":s.get("password","")}
+            if s.get("plugin"): item["plugin"]=s["plugin"]
+            out.append(item)
+        return out
+    if isinstance(obj.get("outbounds"),list):
+        out=[]
+        for ob in obj["outbounds"]:
+            if not isinstance(ob,dict) or not ob.get("server") or not ob.get("server_port"):
+                continue
+            t=str(ob.get("type","")).lower().strip()
+            if t in ("direct","block","dns","selector","urltest"):
+                continue
+            item={"type":TYPE_ALIASES.get(t,t),"name":ob.get("tag") or ob.get("server"),
+                  "server":ob["server"],"port":ob["server_port"]}
+            for src_k,dst_k in (("method","cipher"),("password","password"),("uuid","uuid"),
+                                ("alter_id","alterId"),("security","cipher"),("flow","flow"),
+                                ("username","username"),("congestion_control","congestion-controller"),
+                                ("udp_relay_mode","udp-relay-mode")):
+                if src_k in ob and ob[src_k] not in (None,""):
+                    item[dst_k]=ob[src_k]
+            tls=ob.get("tls")
+            if isinstance(tls,dict) and tls.get("enabled"):
+                item["tls"]=True
+                if tls.get("server_name"): item["servername"]=tls["server_name"]
+                if tls.get("insecure"): item["skip-cert-verify"]=True
+                if tls.get("alpn"): item["alpn"]=tls["alpn"]
+                utls=tls.get("utls")
+                if isinstance(utls,dict) and utls.get("fingerprint"):
+                    item["client-fingerprint"]=utls["fingerprint"]
+                real=tls.get("reality")
+                if isinstance(real,dict) and real.get("enabled"):
+                    item["reality-opts"]={"public-key":real.get("public_key",""),"short-id":real.get("short_id","")}
+            tr=ob.get("transport")
+            if isinstance(tr,dict) and tr.get("type"):
+                nt=str(tr["type"]).lower()
+                if nt in ("ws","httpupgrade"):
+                    item["network"]=nt
+                    item["ws-opts"]={"path":_norm_path(tr.get("path")),"headers":tr.get("headers") or {}}
+                elif nt=="grpc":
+                    item["network"]="grpc"
+                    item["grpc-opts"]={"grpc-service-name":tr.get("service_name") or ""}
+            if isinstance(ob.get("obfs"),dict) and ob["obfs"].get("type"):
+                item["obfs"]=ob["obfs"]["type"]
+                if ob["obfs"].get("password"): item["obfs-password"]=ob["obfs"]["password"]
+            out.append(item)
+        return out
+    return None
+
+
 def parse_report(text,allow_insecure=False):
     text=text.lstrip("\ufeff").strip()
     if not text:
@@ -309,14 +398,19 @@ def parse_report(text,allow_insecure=False):
         obj=yaml.safe_load(target)
         if isinstance(obj,dict) and not obj.get("proxies") and obj.get("proxy-providers"):
             raise ValueError("该订阅使用远程 proxy-providers 嵌套源，请复制里面的订阅链接直接导入")
-        rows=obj["proxies"] if isinstance(obj,dict) else obj
+        if isinstance(obj,dict) and "proxies" in obj:
+            rows=obj["proxies"]
+        elif isinstance(obj,dict):
+            rows=_extract_json_nodes(obj)
+        else:
+            rows=obj
     else:
         rows=[s.strip() for s in lines if s.strip() and not s.strip().startswith("#")]
     if not isinstance(rows,list) or not rows:
         if any(line.startswith("proxy-providers:") for line in lines):
             raise ValueError("该订阅使用远程 proxy-providers 嵌套源，请复制里面的订阅链接直接导入")
         raise ValueError("未在订阅中发现任何节点，请检查格式或订阅状态")
-    if len(rows)>500: raise ValueError("单次最多导入 500 个节点")
+    if len(rows)>1500: raise ValueError("单次最多导入 1500 个节点")
     result=[]
     counts={"重复":0,"协议不支持":0,"证书跳过校验":0,"选项或格式不兼容":0}
     valid_types=TYPES|set(TYPE_ALIASES)
@@ -400,8 +494,12 @@ def last_userinfo(address):
 
 
 def _decode_response_bytes(raw,encoding_hdr=""):
-    if raw[:2]==b"\x1f\x8b" or "gzip" in str(encoding_hdr or "").lower():
+    enc=str(encoding_hdr or "").lower()
+    if raw[:2]==b"\x1f\x8b" or "gzip" in enc:
         raw=gzip.decompress(raw)
+    elif "deflate" in enc:
+        try: raw=zlib.decompress(raw)
+        except zlib.error: raw=zlib.decompress(raw,-zlib.MAX_WBITS)
     if len(raw)>LIMIT:
         raise ValueError("订阅文件超过 8 MiB 上限")
     return raw.decode("utf-8-sig")
@@ -419,8 +517,9 @@ def fetch_with_meta(address,proxies=None):
     last_text=""
     last_info=None
     last_err=None
-    for ua in ("clash.meta/1.19.20","ClashVerge/2.2.3","Shadowrocket/2199"):
-        req=url.Request(address,headers={"User-Agent":ua,"Accept-Encoding":"gzip, identity"})
+    uas=("clash.meta/1.19.20","ClashVerge/2.2.3","Shadowrocket/2199","v2rayN/7.0")
+    for ua in uas:
+        req=url.Request(address,headers={"User-Agent":ua,"Accept-Encoding":"gzip, deflate, identity"})
         try:
             with opener.open(req,timeout=12) as resp:
                 raw=resp.read(LIMIT+1)
@@ -435,7 +534,7 @@ def fetch_with_meta(address,proxies=None):
                 raise
         except Exception as exc:
             last_err=exc
-            if ua=="Shadowrocket/2199" and not last_text:
+            if ua==uas[-1] and not last_text:
                 raise
     if last_text:
         return last_text,{"userinfo":last_info}

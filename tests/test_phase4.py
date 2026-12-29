@@ -169,7 +169,7 @@ class Phase4ValidationTests(unittest.TestCase):
             "GEOSITE,ads,REJECT",
             "GEOSITE,cn,DIRECT",
             "GEOIP,PRIVATE,DIRECT,no-resolve",
-            "GEOIP,CN,DIRECT,no-resolve",
+            "GEOIP,CN,DIRECT",
             "GEOSITE,geolocation-!cn,N0",
         ])
 

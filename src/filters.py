@@ -162,18 +162,108 @@ _OTHER_AI_DOMAINS = (
     "cursor.sh", "cursor.com", "windsurf.com", "codeium.com",
     "deepseek.com", "openrouter.ai", "trae.ai", "kiro.dev",
 )
+_COPILOT_DOMAINS = (
+    "copilot.microsoft.com", "githubcopilot.com", "copilot-proxy.githubusercontent.com",
+    "sydney.bing.com", "edgeservices.bing.com", "api.githubcopilot.com",
+)
+_YOUTUBE_DOMAINS = (
+    "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com",
+    "youtubei.googleapis.com", "youtube-nocookie.com",
+)
+_NETFLIX_DOMAINS = (
+    "netflix.com", "netflix.net", "nflxext.com", "nflximg.com", "nflximg.net",
+    "nflxso.net", "nflxvideo.net", "fast.com",
+)
+_TIKTOK_DOMAINS = (
+    "tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com",
+    "musical.ly", "byteoversea.com", "ibytedtos.com", "ipstatp.com",
+)
+_TELEGRAM_DOMAINS = (
+    "telegram.org", "telegram.me", "t.me", "telegra.ph", "tdesktop.com",
+    "telesco.pe", "tx.me", "cdn-telegram.org", "comments.app",
+)
+_TWITTER_DOMAINS = (
+    "twitter.com", "x.com", "twimg.com", "t.co", "twttr.com", "tweetdeck.com", "pscp.tv",
+)
+_WHATSAPP_DOMAINS = (
+    "whatsapp.com", "whatsapp.net", "wa.me",
+)
+_BILIBILI_DOMAINS = (
+    "bilibili.com", "bilivideo.com", "bilivideo.cn", "hdslb.com",
+    "biliapi.com", "biliapi.net", "acgvideo.com", "b23.tv",
+)
+_DOUYIN_DOMAINS = (
+    "douyin.com", "douyincdn.com", "douyinpic.com", "douyinvod.com",
+    "iesdouyin.com", "amemv.com", "snssdk.com",
+)
+_STEAM_DOMAINS = (
+    "steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com",
+    "steamserver.net", "steamgames.com", "steam-chat.com", "wmsjsteam.com",
+)
+_GITHUB_DOMAINS = (
+    "github.com", "githubusercontent.com", "githubassets.com", "github.io",
+    "github.dev", "ghcr.io", "git.io",
+)
+_MICROSOFT_DOMAINS = (
+    "microsoft.com", "msn.com", "live.com", "outlook.com", "office.com", "office365.com",
+    "onedrive.com", "sharepoint.com", "bing.com", "azure.com", "windows.com",
+    "xbox.com", "xboxlive.com", "msedge.net",
+)
+_APPLE_DOMAINS = (
+    "apple.com", "icloud.com", "icloud.com.cn", "apple-cloudkit.com", "apple-cloudkit.cn",
+    "cdn-apple.com", "mzstatic.com", "aaplimg.com", "itunes.com", "me.com", "appstore.com",
+)
+_GOOGLE_DOMAINS = (
+    "google.com", "google.com.hk", "googleapis.com", "gstatic.com", "googleusercontent.com",
+    "gmail.com", "gvt1.com", "gvt2.com", "android.com", "googleblog.com", "ggpht.com",
+)
+_DOWNLOAD_DOMAINS = (
+    "nyaa.si", "mikanani.me", "dmhy.org", "bangumi.moe", "acgrip.com",
+    "1337x.to", "thepiratebay.org", "opentrackr.org", "tracker.openbittorrent.com",
+)
 CHANNEL_DOMAINS = {
     "gemini": _GEMINI_DOMAINS,
     "openai": _OPENAI_DOMAINS,
     "claude": _CLAUDE_DOMAINS,
-    "ai": _OPENAI_DOMAINS + _GEMINI_DOMAINS + _CLAUDE_DOMAINS + _OTHER_AI_DOMAINS,
+    "copilot": _COPILOT_DOMAINS,
+    "ai": _OPENAI_DOMAINS + _GEMINI_DOMAINS + _CLAUDE_DOMAINS + _COPILOT_DOMAINS + _OTHER_AI_DOMAINS,
+    "youtube": _YOUTUBE_DOMAINS,
+    "netflix": _NETFLIX_DOMAINS,
+    "tiktok": _TIKTOK_DOMAINS,
+    "telegram": _TELEGRAM_DOMAINS,
+    "twitter": _TWITTER_DOMAINS,
+    "whatsapp": _WHATSAPP_DOMAINS,
+    "bilibili": _BILIBILI_DOMAINS,
+    "douyin": _DOUYIN_DOMAINS,
+    "steam": _STEAM_DOMAINS,
+    "github": _GITHUB_DOMAINS,
+    "microsoft": _MICROSOFT_DOMAINS,
+    "apple": _APPLE_DOMAINS,
+    "google": _GOOGLE_DOMAINS,
+    "download": _DOWNLOAD_DOMAINS,
 }
 
+# Ordered specific-before-broad so e.g. Gemini / YouTube / Copilot match before Google / Microsoft.
 DEFAULT_CHANNELS = (
-    {"id": "gemini", "name": "Gemini", "preset": "gemini", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "chatgpt", "name": "ChatGPT", "preset": "openai", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "gemini", "name": "Gemini", "preset": "gemini", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "claude", "name": "Claude", "preset": "claude", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "copilot", "name": "Copilot", "preset": "copilot", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "ai", "name": "AI 综合", "preset": "ai", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "youtube", "name": "YouTube", "preset": "youtube", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "netflix", "name": "Netflix", "preset": "netflix", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "tiktok", "name": "TikTok", "preset": "tiktok", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "telegram", "name": "Telegram", "preset": "telegram", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "twitter", "name": "Twitter / X", "preset": "twitter", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "whatsapp", "name": "WhatsApp", "preset": "whatsapp", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "bilibili", "name": "哔哩哔哩", "preset": "bilibili", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "douyin", "name": "抖音", "preset": "douyin", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "steam", "name": "Steam", "preset": "steam", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "github", "name": "GitHub", "preset": "github", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "microsoft", "name": "微软服务", "preset": "microsoft", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "apple", "name": "苹果服务", "preset": "apple", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "google", "name": "谷歌服务", "preset": "google", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "download", "name": "磁力下载", "preset": "download", "domains": "", "exit": "PROXY", "enabled": False},
 )
 
 
@@ -432,7 +522,9 @@ def compile_rules(lines, actions, nodes=(), delays=None, stats=None):
         elif pattern.startswith("proc:"):
             result.append(f"PROCESS-NAME,{pattern[5:]},{target}")
         elif pattern.startswith("geoip:"):
-            result.append(f"GEOIP,{pattern[6:].upper()},{target},no-resolve")
+            tag = pattern[6:].upper()
+            suffix = ",no-resolve" if tag in ("PRIVATE", "LAN") else ""
+            result.append(f"GEOIP,{tag},{target}{suffix}")
         elif pattern.startswith("geosite:"):
             result.append(f"GEOSITE,{pattern[8:]},{target}")
         elif "/" in pattern:
@@ -449,10 +541,24 @@ _PRIVATE_CIDRS = (
 _PRIVATE_DOMAINS = ("localhost", "local", "lan", "home.arpa", "internal")
 _BUILTIN_CN_DOMAINS = (
     "cn", "baidu.com", "bdstatic.com", "qq.com", "weixin.qq.com", "wechat.com",
+    "tencent.com", "tencent-cloud.net", "tencent-cloud.com", "gtimg.com", "myqcloud.com", "qcloud.com",
+    "wegame.com", "wegame.com.cn", "gcloudsdk.com", "gcloudcs.com", "anticheatexpert.com", "igamecj.com",
+    "mihoyo.com", "wmsjsteam.com", "steamcontent.com", "steamserver.net", "battlenet.com.cn", "blizzard.cn",
     "taobao.com", "tmall.com", "alicdn.com", "alipay.com", "jd.com", "360buyimg.com",
     "bilibili.com", "hdslb.com", "zhihu.com", "zhimg.com", "douyin.com", "bytedance.com",
     "toutiao.com", "163.com", "126.com", "weibo.com", "sina.com.cn", "xiaomi.com",
-    "mi.com", "huawei.com", "meituan.com", "pinduoduo.com", "ctrip.com", "csdn.net", "gitee.com",
+    "mi.com", "huawei.com", "huaweicloud.com", "meituan.com", "pinduoduo.com", "ctrip.com",
+    "csdn.net", "gitee.com", "xiaohongshu.com", "xhscdn.com", "kuaishou.com",
+    "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "delivery.mp.microsoft.com",
+    "icloud.com.cn", "cdn-apple.com", "mzstatic.com", "aaplimg.com",
+    "kunluncan.com", "alikunlun.com", "qiniucdn.com", "clouddn.com", "upyun.com",
+    "ksyun.com", "cdngslb.com", "chinanetcenter.com", "bytedns.net", "volcglb.com",
+    "cdntips.net", "myhuaweicloud.com", "geetest.com", "unionpay.com", "95516.com",
+    "deepseek.com", "moonshot.cn", "kimi.ai", "doubao.com", "zhipuai.cn", "bigmodel.cn",
+    "qianwen.com", "modelscope.cn", "npmmirror.com", "aliyundrive.com", "alipan.com",
+    "quark.cn", "baidupcs.com", "gaode.com", "didi.cn", "sf-express.com", "cainiao.com",
+    "yuque.com", "chaoxing.com", "cnki.net", "taptap.cn", "taptap.com", "huya.com", "douyu.com",
+    "zhipin.com", "bosszhipin.com", "eastmoney.com", "xueqiu.com", "ithome.com", "smzdm.com",
 )
 _BUILTIN_ADS_DOMAINS = (
     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -468,6 +574,9 @@ _BUILTIN_CN_CIDRS = (
     "116.0.0.0/6", "120.0.0.0/6", "124.0.0.0/7", "139.128.0.0/9", "140.205.0.0/16",
     "171.0.0.0/8", "175.0.0.0/8", "180.0.0.0/8", "182.0.0.0/7", "202.96.0.0/11",
     "218.0.0.0/7", "220.160.0.0/11", "221.0.0.0/8", "222.0.0.0/7",
+    "2001:250::/32", "2001:da8::/32", "2400:3200::/32", "2400:da00::/32", "2400:dd00::/32",
+    "2402:4e00::/32", "2402:f000::/32", "2408:8000::/20", "2409:8000::/20",
+    "240a:4000::/21", "240c::/28", "240d:c000::/20", "240e::/18",
 )
 _MIHOMO_SITE_ALIASES = {
     "ads": "category-ads-all",
@@ -502,10 +611,11 @@ def adapt_rules_for_mihomo(rules, ip_tags=frozenset(), site_tags=frozenset()):
         for d in doms:
             add(f"DOMAIN-SUFFIX,{d},{target}")
 
-    def add_cidrs(cidrs, target):
+    def add_cidrs(cidrs, target, no_resolve=True):
+        suffix = ",no-resolve" if no_resolve else ""
         for c in cidrs:
             kind = "IP-CIDR6" if ":" in c else "IP-CIDR"
-            add(f"{kind},{c},{target},no-resolve")
+            add(f"{kind},{c},{target}{suffix}")
 
     def text_geo_lines(spec_key, limit=4000):
         spec = geodata.GEO_SPECS.get(spec_key)
@@ -534,18 +644,20 @@ def adapt_rules_for_mihomo(rules, ip_tags=frozenset(), site_tags=frozenset()):
         kind, raw_tag, target = parts[0].upper(), parts[1].strip(), parts[2].strip()
         tag = raw_tag.lower()
         if kind == "GEOIP":
+            no_res = len(parts) >= 4 and parts[3].strip().lower() == "no-resolve"
+            suffix = ",no-resolve" if no_res else ""
             if tag in ("private", "lan"):
                 if "private" in ip_tags:
                     add(f"GEOIP,PRIVATE,{target},no-resolve")
                 else:
-                    add_cidrs(_PRIVATE_CIDRS, target)
+                    add_cidrs(_PRIVATE_CIDRS, target, no_resolve=True)
             elif tag == "cn":
                 if "cn" in ip_tags:
-                    add(f"GEOIP,CN,{target},no-resolve")
+                    add(f"GEOIP,CN,{target}{suffix}")
                 else:
-                    add_cidrs(text_geo_lines("geoip_cn", 6000) or _BUILTIN_CN_CIDRS, target)
+                    add_cidrs(text_geo_lines("geoip_cn", 6000) or _BUILTIN_CN_CIDRS, target, no_resolve=no_res)
             elif tag in ip_tags:
-                add(f"GEOIP,{tag.upper()},{target},no-resolve")
+                add(f"GEOIP,{tag.upper()},{target}{suffix}")
             else:
                 raise RuntimeError(
                     f"Mihomo 模式使用 geoip:{tag} 需要先在「分流规则」下载完整 Geo 数据库，或切换到 HarborWing Core 内核"
@@ -567,7 +679,8 @@ def adapt_rules_for_mihomo(rules, ip_tags=frozenset(), site_tags=frozenset()):
             elif _MIHOMO_SITE_ALIASES.get(tag) in site_tags:
                 add(f"GEOSITE,{_MIHOMO_SITE_ALIASES[tag]},{target}")
             elif tag in ("cn", "direct"):
-                add_domains(text_geo_lines("geosite_cn", 4000) or _BUILTIN_CN_DOMAINS, target)
+                add_domains(_BUILTIN_CN_DOMAINS, target)
+                add_domains(text_geo_lines("geosite_cn", 12000), target)
             elif tag in ("ads", "category-ads", "category-ads-all"):
                 add_domains(text_geo_lines("geosite_ads", 4000) or _BUILTIN_ADS_DOMAINS, target)
             elif tag in ("proxy", "geolocation-!cn", "!cn"):

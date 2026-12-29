@@ -14,7 +14,7 @@ use std::{
     net::IpAddr,
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -184,7 +184,7 @@ enum SpecialMatch {
     Keyword(String),
     NetworkProto(bool), // true = udp, false = tcp
     ProcessName(String),
-    GeoIp(GeoIpTag),
+    GeoIp(GeoIpTag, bool), // (tag, allow_dns_resolve)
     GeoSite(GeoSiteTag),
 }
 
@@ -194,6 +194,8 @@ struct SpecialRule {
     exit: Exit,
     kind: &'static str,
 }
+
+const MAX_GEO_DNS_CACHE: usize = 1024;
 
 pub struct Config {
     pub port: u16,
@@ -207,6 +209,7 @@ pub struct Config {
     node_peers: Vec<Arc<[usize]>>,
     pub nodes: Vec<Value>,
     rules: RwLock<Rules>,
+    geo_dns_cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
     has_group: bool,
     active: AtomicUsize,
 }
@@ -367,6 +370,7 @@ impl Config {
             failover: FailoverMemory::default(),
             node_peers,
             rules: RwLock::new(rules),
+            geo_dns_cache: Mutex::new(HashMap::new()),
             has_group: group.is_some(),
             active,
         })
@@ -376,6 +380,9 @@ impl Config {
         crate::dialer::invalidate();
         self.dns.clear_cache();
         self.failover.clear();
+        self.geo_dns_cache.lock().unwrap().clear();
+        self.grpc.clear();
+        self.hy2.clear();
     }
 
     pub fn peers_of(&self, i: usize) -> &[usize] {
@@ -413,19 +420,94 @@ impl Config {
         self.route_full(d, is_udp, None)
     }
 
-    pub fn route_connection(
-        &self, d: &Endpoint, udp: bool, src: std::net::SocketAddr, dst_port: Option<u16>,
-    ) -> ((Exit, &'static str), Option<String>) {
-        // Use one snapshot for both the process check and the no-process fast path.
-        // Never hold the rules lock during an OS process-table query.
+    async fn resolve_geo_ips(&self, host: &str) -> Vec<IpAddr> {
+        let now = Instant::now();
         {
-            let rules = self.rules.read().unwrap();
-            if !rules.has_proc_rules {
-                return (rules.lookup(d, udp, None, &self.active), None);
+            let cache = self.geo_dns_cache.lock().unwrap();
+            if let Some((exp, ips)) = cache.get(host) {
+                if *exp > now {
+                    return ips.clone();
+                }
             }
         }
-        let name = crate::process::find_process_name(src, dst_port, udp);
-        (self.route_full(d, udp, name.as_deref()), name)
+        let iface = self.outbound_if.load(Ordering::Relaxed);
+        let ips = match tokio::time::timeout(
+            Duration::from_millis(400),
+            crate::dialer::lookup(host, iface),
+        )
+        .await
+        {
+            Ok(Ok((addrs, _ttl, _cached))) => addrs,
+            _ => Vec::new(),
+        };
+        let ttl = if ips.is_empty() {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(120)
+        };
+        let mut cache = self.geo_dns_cache.lock().unwrap();
+        if cache.len() >= MAX_GEO_DNS_CACHE {
+            cache.retain(|_, (exp, _)| *exp > now);
+            if cache.len() >= MAX_GEO_DNS_CACHE {
+                if let Some(k) = cache.keys().next().cloned() {
+                    cache.remove(&k);
+                }
+            }
+        }
+        cache.insert(host.to_owned(), (now + ttl, ips.clone()));
+        ips
+    }
+
+    pub async fn route_connection_async(
+        &self,
+        d: &Endpoint,
+        udp: bool,
+        src: std::net::SocketAddr,
+        dst_port: Option<u16>,
+    ) -> ((Exit, &'static str), Option<String>) {
+        let has_proc = self.rules.read().unwrap().has_proc_rules;
+        let name = if has_proc {
+            crate::process::find_process_name(src, dst_port, udp)
+        } else {
+            None
+        };
+        let (exit, kind, need_dns) = {
+            let rules = self.rules.read().unwrap();
+            let (p, e, k) = rules.lookup_with_ips(d, udp, name.as_deref(), None, &self.active);
+            let need = rules
+                .first_resolve_geoip
+                .is_some_and(|gp| p > gp && d.host.parse::<IpAddr>().is_err());
+            (e, k, need)
+        };
+        if !need_dns {
+            return ((exit, kind), name);
+        }
+        let ips = self.resolve_geo_ips(&d.host).await;
+        if ips.is_empty() {
+            return ((exit, kind), name);
+        }
+        let (_, exit2, kind2) =
+            self.rules
+                .read()
+                .unwrap()
+                .lookup_with_ips(d, udp, name.as_deref(), Some(&ips), &self.active);
+        ((exit2, kind2), name)
+    }
+
+    #[cfg(test)]
+    pub fn route_with_resolved_ips(
+        &self,
+        d: &Endpoint,
+        is_udp: bool,
+        process: Option<&str>,
+        ips: &[IpAddr],
+    ) -> (Exit, &'static str) {
+        let (_, e, k) = self
+            .rules
+            .read()
+            .unwrap()
+            .lookup_with_ips(d, is_udp, process, Some(ips), &self.active);
+        (e, k)
     }
 
     pub fn route_full(
@@ -434,7 +516,12 @@ impl Config {
         is_udp: bool,
         process: Option<&str>,
     ) -> (Exit, &'static str) {
-        self.rules.read().unwrap().lookup(d, is_udp, process, &self.active)
+        let (_, e, k) = self
+            .rules
+            .read()
+            .unwrap()
+            .lookup_with_ips(d, is_udp, process, None, &self.active);
+        (e, k)
     }
 }
 
@@ -446,6 +533,7 @@ struct Rules {
     v6_nets: Vec<(Ipv6Net, usize, Exit, &'static str)>,
     special: Vec<SpecialRule>,
     has_proc_rules: bool,
+    first_resolve_geoip: Option<usize>,
 }
 
 impl Rules {
@@ -457,14 +545,18 @@ impl Rules {
         let mut v6_nets = Vec::new();
         let mut special = Vec::new();
         let mut has_proc_rules = false;
+        let mut first_resolve_geoip: Option<usize> = None;
 
         let raw_rules = rules.as_array().ok_or_else(bad)?;
         let mut last_is_match = false;
         for (prio, rule) in raw_rules.iter().enumerate() {
             let mut fields: Vec<_> = rule.as_str().ok_or_else(bad)?.split(',').collect();
-            if fields.last() == Some(&"no-resolve") {
+            let no_resolve = if fields.last() == Some(&"no-resolve") {
                 fields.pop();
-            }
+                true
+            } else {
+                false
+            };
             let exit = match fields.pop().ok_or_else(bad)? {
                 "DIRECT" => Exit::Direct,
                 "REJECT" => Exit::Reject,
@@ -546,9 +638,13 @@ impl Rules {
                 }
                 ["GEOIP", v] => {
                     let tag = GeoIpTag::parse(v).ok_or_else(bad)?;
+                    let allow_resolve = !no_resolve;
+                    if allow_resolve && first_resolve_geoip.is_none() {
+                        first_resolve_geoip = Some(prio);
+                    }
                     special.push(SpecialRule {
                         prio,
-                        matcher: SpecialMatch::GeoIp(tag),
+                        matcher: SpecialMatch::GeoIp(tag, allow_resolve),
                         exit,
                         kind: "GEOIP",
                     });
@@ -576,16 +672,18 @@ impl Rules {
             v6_nets,
             special,
             has_proc_rules,
+            first_resolve_geoip,
         })
     }
 
-    fn lookup(
+    fn lookup_with_ips(
         &self,
         d: &Endpoint,
         is_udp: bool,
         process: Option<&str>,
+        resolved_ips: Option<&[IpAddr]>,
         active: &AtomicUsize,
-    ) -> (Exit, &'static str) {
+    ) -> (usize, Exit, &'static str) {
         let mut best: (usize, Exit, &'static str) = (usize::MAX, Exit::Reject, "REJECT");
 
         if let Some(&hit) = self.exact.get(&d.host) {
@@ -667,9 +765,17 @@ impl Rules {
                 SpecialMatch::ProcessName(target) => process
                     .map(|p| p.eq_ignore_ascii_case(target))
                     .unwrap_or(false),
-                SpecialMatch::GeoIp(tag) => get_ip(&mut parsed_ip)
-                    .map(|ip| geo::match_geoip(*tag, ip))
-                    .unwrap_or(false),
+                SpecialMatch::GeoIp(tag, allow_resolve) => {
+                    if let Some(ip) = get_ip(&mut parsed_ip) {
+                        geo::match_geoip(*tag, ip)
+                    } else if *allow_resolve {
+                        resolved_ips
+                            .map(|ips| ips.iter().any(|ip| geo::match_geoip(*tag, *ip)))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
                 SpecialMatch::GeoSite(tag) => geo::match_geosite(*tag, &d.host),
             };
             if matched {
@@ -683,7 +789,7 @@ impl Rules {
             Exit::Pinned(i) | Exit::Regional(i) if is_udp => Exit::Node(i),
             exit => exit,
         };
-        (exit, best.2)
+        (best.0, exit, best.2)
     }
 }
 
@@ -875,5 +981,64 @@ mod tests {
         // Recovery clears cooldown
         c.failover.mark_good("site-a.test", 0);
         assert!(!c.failover.is_cooling("site-a.test", 0));
+    }
+
+    #[test]
+    fn geoip_domain_resolution_respects_no_resolve() {
+        let cn_ip: IpAddr = "114.114.114.114".parse().unwrap();
+        let overseas_ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let resolvable = Config::read(&json!({
+            "proxies": [{"name": "N0", "type": "http", "server": "127.0.0.1", "port": 10001}],
+            "rules": [
+                "GEOSITE,gfw,N0",
+                "GEOIP,PRIVATE,DIRECT,no-resolve",
+                "GEOIP,CN,DIRECT",
+                "MATCH,N0"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(resolvable.rules.read().unwrap().first_resolve_geoip, Some(2));
+        let unlisted_cn = Endpoint::new("unlisted-cn-game.example.net", 443).unwrap();
+        // Without resolved IPs, falls through to MATCH
+        assert_eq!(resolvable.route(&unlisted_cn), (Exit::Node(0), "MATCH"));
+        // With a resolved CN IP, GEOIP,CN matches DIRECT automatically
+        assert_eq!(
+            resolvable.route_with_resolved_ips(&unlisted_cn, false, None, &[cn_ip]),
+            (Exit::Direct, "GEOIP")
+        );
+        // With an overseas IP, still goes through MATCH proxy
+        assert_eq!(
+            resolvable.route_with_resolved_ips(&unlisted_cn, false, None, &[overseas_ip]),
+            (Exit::Node(0), "MATCH")
+        );
+        // Known GFW domain matches GEOSITE before GEOIP even if poisoned to a CN IP
+        assert_eq!(
+            resolvable.route_with_resolved_ips(
+                &Endpoint::new("www.youtube.com", 443).unwrap(),
+                false,
+                None,
+                &[cn_ip]
+            ),
+            (Exit::Node(0), "GEOSITE")
+        );
+
+        let no_resolve = Config::read(&json!({
+            "proxies": [{"name": "N0", "type": "http", "server": "127.0.0.1", "port": 10001}],
+            "rules": [
+                "GEOIP,CN,DIRECT,no-resolve",
+                "MATCH,N0"
+            ]
+        }))
+        .unwrap();
+        assert_eq!(no_resolve.rules.read().unwrap().first_resolve_geoip, None);
+        // no-resolve ignores resolved IPs for domains, only matching IP literals
+        assert_eq!(
+            no_resolve.route_with_resolved_ips(&unlisted_cn, false, None, &[cn_ip]),
+            (Exit::Node(0), "MATCH")
+        );
+        assert_eq!(
+            no_resolve.route(&Endpoint::new("114.114.114.114", 443).unwrap()),
+            (Exit::Direct, "GEOIP")
+        );
     }
 }

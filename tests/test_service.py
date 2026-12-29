@@ -66,11 +66,11 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
 
     async def test_private_subscription(self):
         with patch.object(inherit, "subscription_proxy", return_value={}), \
-             patch.object(service.nodes, "fetch", return_value="http://user:private@127.0.0.1:8787#Demo"):
+             patch.object(service.nodes, "fetch", return_value="http://user:privpass99@127.0.0.1:8787#Demo"):
             await self.s.action(dict(cmd="import", url="https://example.org/secret", remember=True))
             await self.s.action(dict(cmd="refresh", i=0))
         self.s.state()
-        self.assertNotIn("private", json.dumps(self.messages))
+        self.assertNotIn("privpass99", json.dumps(self.messages))
         self.assertNotIn("secret", json.dumps(self.messages))
         self.assertEqual(len(self.s.data["nodes"]), 1)
         self.assertEqual(sum(x["event"]=="imported" for x in self.messages), 1)

@@ -18,17 +18,18 @@ const prefGet=(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:v}ca
 const prefSet=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
 let compactNodes=prefGet('hw_compact_nodes','0')==='1';
 let channelsCollapsed=prefGet('hw_ch_collapsed','0')==='1';
+let activeGroup=prefGet('hw_active_grp','')||'';
 let chMonCollapsed=prefGet('hw_ch_chart_collapsed','1')==='1';
 let selectedMonCh=prefGet('hw_ch_mon_sel','')||'';
 let connFilterCh='';
 let liveRates={up:0,down:0};
 let chHistory={},chLatest={};
 const channelTemplates=[
- ['YouTube 流媒体','youtube.com\nyoutu.be\ngooglevideo.com\nytimg.com'],
- ['GitHub 开发者','github.com\ngithubusercontent.com\ngithubassets.com\nnpmjs.org\npypi.org'],
- ['Telegram 社交','telegram.org\nt.me\ntdesktop.com\ntelegra.ph'],
- ['Netflix / Disney+','netflix.com\nnflxvideo.net\ndisneyplus.com\nbamgrid.com'],
- ['Steam / 游戏','steampowered.com\nsteamcommunity.com\nsteamstatic.com\ndiscord.com\ndiscordapp.com']
+ ['Disney+ / 流媒体','disneyplus.com\nbamgrid.com\ndssott.com\nhbo.com\nmax.com'],
+ ['Discord / 游戏社区','discord.com\ndiscordapp.com\ndiscordapp.net\ndiscord.gg'],
+ ['Spotify 音乐','spotify.com\nscdn.co\nspoti.fi'],
+ ['开发者仓库镜像','npmjs.org\npypi.org\ndocker.io\ncrates.io\nhuggingface.co'],
+ ['Reddit / 社区','reddit.com\nredd.it\nredditmedia.com\nredditstatic.com']
 ];
 const uiStyles=[
  ['harbor','海港青','经典深海与翡翠','linear-gradient(135deg,#0a2239,#0f766e,#34d399)'],
@@ -87,8 +88,8 @@ function init(){
  $('waves').innerHTML=Array.from({length:18},(_,i)=>'<path d="M -10 '+(225+i*5)+' C 150 '+(148+i*3)+' 240 '+(300-i*6)+' 380 '+(136+i*4)+' S 555 '+(30-i*5)+' 630 '+(48+i*5)+'" fill="none" stroke="currentColor" stroke-width="1" opacity="'+(.06+i*.003)+'"/>').join('');
  for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback','autoTakeover'])$(field).oninput=()=>{settingsDirty=true;portHint()};
  $('autostart').onchange=()=>send('autostart',{enabled:$('autostart').checked});
- $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules()};
- $('default').onchange=()=>{ruleDirty=true;$('matched').textContent=''};
+ $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules();renderPresets()};
+ $('default').onchange=()=>{ruleDirty=true;$('matched').textContent='';renderPresets()};
  $('pattern').oninput=()=>$('matched').textContent='';
  for(const [code,label] of Object.entries(regionNames))$('autoRegion').add(new Option(label,code));
  $('portMode').onchange=portHint;
@@ -333,13 +334,16 @@ function drawChannelMonitor(){
  const chs=state.channels||[];
  const statOf=id=>chLatest[id]||{up:0,down:0,upRate:0,downRate:0,count:0,exits:[]};
  const isLive=st=>st.downRate>0||st.upRate>0||st.count>0;
- if(!chs.some(c=>c.id===selectedMonCh)){
-   const hot=chs.find(c=>isLive(statOf(c.id)))||chs.find(c=>c.enabled)||chs[0];
+ const hasData=st=>isLive(st)||st.down>0||st.up>0;
+ const coreIds=new Set(['chatgpt','gemini','claude','ai']);
+ const shownChs=chs.filter(c=>coreIds.has(c.id)||c.enabled||hasData(statOf(c.id))||c.id===selectedMonCh||!c.preset);
+ if(!shownChs.some(c=>c.id===selectedMonCh)){
+   const hot=shownChs.find(c=>isLive(statOf(c.id)))||shownChs.find(c=>c.enabled)||shownChs[0];
    selectedMonCh=hot?hot.id:'';
  }
  const liveCount=chs.filter(c=>isLive(statOf(c.id))).length;
  if(badge){
-   badge.textContent=liveCount?t('ch_mon_active',{on:liveCount,total:chs.length}):t('ch_total',{total:chs.length});
+   badge.textContent=liveCount?t('ch_mon_active',{on:liveCount,total:shownChs.length}):t('ch_total',{total:shownChs.length});
    badge.className='tag '+(liveCount?'green':'');
  }
  if(brief){
@@ -351,26 +355,26 @@ function drawChannelMonitor(){
    tog.innerHTML=(chMonCollapsed?t('ch_mon_expand'):t('ch_mon_collapse'))+icon('chevron',15);
  }
  if(body)body.hidden=false;
- if(!chs.length){
+ if(!shownChs.length){
    grid.innerHTML='<p class="small">'+esc(t('ch_mon_empty'))+'</p>';
    if(detail)detail.hidden=true;
    return;
  }
- grid.innerHTML=chs.map(c=>{
+ grid.innerHTML=shownChs.map(c=>{
    const st=statOf(c.id);
    const glyph=channelGlyphs[c.preset]||'rules';
    const sel=!chMonCollapsed&&c.id===selectedMonCh;
    const live=isLive(st);
    const routeLbl=c.enabled?(actionLabel(c.exit||'PROXY')||t('act_PROXY')):t('ch_mon_default');
    return '<button type="button" class="ch-mon-tile'+(sel?' selected':'')+(live?' live':'')+'" data-do="selectMonCh" data-ch="'+esc(c.id)+'" aria-pressed="'+sel+'">'
-     +'<div class="ch-mon-tile-top"><span class="ch-icon">'+icon(glyph,15)+'</span><span class="ch-mon-name">'+esc(c.name)+'</span><span class="ch-mon-route'+(c.enabled?' on':'')+'" title="'+esc(routeLbl)+'">'+esc(routeLbl)+'</span></div>'
+     +'<div class="ch-mon-tile-top"><span class="ch-icon">'+icon(glyph,15)+'</span><span class="ch-mon-name">'+esc(chDisplayName(c))+'</span><span class="ch-mon-route'+(c.enabled?' on':'')+'" title="'+esc(routeLbl)+'">'+esc(routeLbl)+'</span></div>'
      +'<div class="ch-mon-speeds"><span class="spd-d"><b>↓</b> '+esc(fmt(st.downRate,true))+'</span><span class="spd-u"><b>↑</b> '+esc(fmt(st.upRate,true))+'</span></div>'
      +'<div class="ch-mon-foot"><span>↓ '+esc(fmt(st.down))+' · ↑ '+esc(fmt(st.up))+'</span><span class="right">'+(live?'<i class="ch-live-dot" aria-hidden="true"></i>':'')+esc(t('ch_mon_conns',{n:st.count}))+'</span></div>'
      +'</button>';
  }).join('');
  if(detail)detail.hidden=chMonCollapsed;
  if(chMonCollapsed)return;
- const cur=chs.find(c=>c.id===selectedMonCh)||chs[0];
+ const cur=shownChs.find(c=>c.id===selectedMonCh)||shownChs[0];
  if(detail&&cur){
    detail.hidden=false;
    const st=statOf(cur.id);
@@ -647,6 +651,7 @@ function render(){
  $('recovery').hidden=!s.recovery;
  $('systemInfo').textContent=(s.upstream?'上游 · '+s.upstream+'   /   ':'')+(macDesktop?'菜单栏已就绪':tray?'托盘已注册':'当前使用任务栏')+'   /   '+(s.health||'代理变化每 4 秒检测一次');
  if(!ruleDirty){$('raw').value=s.lines||'';$('default').value=s.default;drawRules()}
+ renderPresets();
  if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true;$('autoTakeover').checked=s.autoTakeover??true}
  $('autostart').checked=!!s.autostart;
  if(previousStart!==s.started){
@@ -664,7 +669,17 @@ function render(){
  applyAppearance();paintTheme();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
  if(page==='connections'){drawChannelMonitor();drawConnections();}
 }
-const channelGlyphs={gemini:'spark',openai:'chat',claude:'brain',ai:'layers'};
+const channelGlyphs={
+ gemini:'spark',openai:'chat',claude:'brain',copilot:'spark',ai:'layers',
+ youtube:'pulse',netflix:'pulse',tiktok:'pulse',bilibili:'pulse',douyin:'pulse',
+ telegram:'chat',twitter:'chat',whatsapp:'chat',
+ steam:'bolt',github:'rules',microsoft:'pc',apple:'shield',google:'globe',download:'down'
+};
+const chEnNames={ai:'All AI',bilibili:'Bilibili',douyin:'Douyin',microsoft:'Microsoft',apple:'Apple',google:'Google',download:'Download'};
+function chDisplayName(c){
+ if(!c)return '';
+ return getLang()==='en'&&chEnNames[c.id]?chEnNames[c.id]:c.name;
+}
 function actionLabel(act){
  const up=String(act||'').toUpperCase();
  if(actions[up])return actions[up];
@@ -711,10 +726,12 @@ function fillActionSelect(){
  if(![...sel.options].some(o=>o.value===prev))sel.value='BLOCK';
 }
 function drawChannels(){
- const grid=$('channelGrid'),card=$('channelsCard'),badge=$('channelBadge'),tog=$('channelToggle');
- if(!grid)return;
+ const grid=$('channelGrid'),tabs=$('groupTabs'),card=$('channelsCard'),badge=$('channelBadge'),tog=$('channelToggle');
+ if(!grid||!tabs)return;
  const chs=state.channels||[];
- const enabledCount=chs.filter(c=>c.enabled).length;
+ if(activeGroup&&!chs.some(c=>c.id===activeGroup)){activeGroup='';prefSet('hw_active_grp','');}
+ const enabledChs=chs.filter(c=>c.enabled);
+ const enabledCount=enabledChs.length;
  if(badge){
   badge.textContent=enabledCount?t('ch_enabled',{on:enabledCount,total:chs.length}):t('ch_total',{total:chs.length});
   badge.className='tag '+(enabledCount?'green':'');
@@ -724,20 +741,50 @@ function drawChannels(){
   tog.setAttribute('aria-expanded',String(!channelsCollapsed));
   tog.innerHTML=(channelsCollapsed?t('ch_expand'):t('ch_collapse'))+icon('chevron',15);
  }
- grid.hidden=channelsCollapsed;
- grid.innerHTML=chs.map(c=>{
-   const glyph=channelGlyphs[c.preset]||'rules';
-   const on=!!c.enabled;
-   const selectHtml='<select data-ch-exit="'+esc(c.id)+'" aria-label="'+esc(c.name)+'">'+exitOptionsHtml(c.exit||'PROXY',false)+'</select>';
-   const rotBtn=state.nodes.length>=2?'<button class="bare" data-do="rotateChannel" data-ch="'+esc(c.id)+'">'+t('ch_rotate')+'</button>':'';
-   const removeBtn=c.preset?'':'<button class="bare" data-do="removeChannel" data-ch="'+esc(c.id)+'">'+t('ch_del')+'</button>';
-   const liveBtn='<button type="button" class="ch-card-live" id="chLive_'+esc(c.id)+'" data-do="inspectChannel" data-ch="'+esc(c.id)+'" hidden></button>';
-   return '<div class="ch-card '+(on?'on':'')+'"><div class="row"><span class="ch-icon">'+icon(glyph,17)+'</span><div class="ch-card-title"><strong>'+esc(c.name)+'</strong><small>'+(c.preset?t('ch_builtin'):t('ch_custom'))+'</small></div><button class="ch-toggle" role="switch" aria-checked="'+on+'" data-do="toggleChannel" data-ch="'+esc(c.id)+'"><i></i></button></div>'+liveBtn+'<div class="row">'+selectHtml+rotBtn+removeBtn+'</div></div>';
+ if(!tabs.dataset.wheelBound){
+  tabs.dataset.wheelBound='1';
+  tabs.addEventListener('wheel',e=>{if(Math.abs(e.deltaY)>Math.abs(e.deltaX)&&tabs.scrollWidth>tabs.clientWidth){e.preventDefault();tabs.scrollLeft+=e.deltaY;}},{passive:false});
+ }
+ const mainTab='<button type="button" role="tab" aria-selected="'+(activeGroup==='')+'" class="group-tab'+(activeGroup===''?' active':'')+'" data-do="pickGroup" data-arg="">'+(state.running?'<i class="gt-dot"></i>':'')+esc(t('grp_main'))+'</button>';
+ const chTabs=chs.map(c=>{
+  const sel=activeGroup===c.id;
+  const routeHint=c.enabled?(actionLabel(c.exit||'PROXY')||t('act_PROXY')):t('grp_follow');
+  return '<button type="button" role="tab" aria-selected="'+sel+'" class="group-tab'+(sel?' active':'')+(c.enabled?' on':'')+'" data-do="pickGroup" data-arg="'+esc(c.id)+'" title="'+esc(chDisplayName(c)+' · '+routeHint)+'">'+(c.enabled?'<i class="gt-dot"></i>':'')+esc(chDisplayName(c))+'</button>';
  }).join('');
+ tabs.innerHTML=mainTab+chTabs;
+ grid.hidden=channelsCollapsed;
+ if(channelsCollapsed)return;
+ if(!activeGroup){
+  if(enabledChs.length){
+   grid.innerHTML='<div class="gp-row"><span class="small">'+esc(t('grp_active_overrides'))+'</span><div class="gp-pills">'+enabledChs.map(c=>'<button type="button" class="gp-pill active" data-do="pickGroup" data-arg="'+esc(c.id)+'"><span>'+esc(chDisplayName(c))+'</span><span class="gp-exit">· '+esc(actionLabel(c.exit||'PROXY'))+'</span></button>').join('')+'</div></div>';
+  }else{
+   grid.innerHTML='<p class="gp-hint">'+esc(t('grp_main_hint'))+'</p>';
+  }
+  return;
+ }
+ const ch=chs.find(c=>c.id===activeGroup);
+ if(!ch)return;
+ const glyph=channelGlyphs[ch.preset]||'rules';
+ const on=!!ch.enabled;
+ const curExit=ch.exit||'PROXY';
+ const routeLbl=on?(actionLabel(curExit)||t('act_PROXY')):t('grp_follow');
+ const rotBtn=state.nodes.length>=2?'<button type="button" class="bare" data-do="rotateChannel" data-ch="'+esc(ch.id)+'">'+esc(t('ch_rotate'))+'</button>':'';
+ const editBtn='<button type="button" class="bare" data-do="editChDomains" data-ch="'+esc(ch.id)+'">'+esc(t('grp_edit_doms'))+'</button>';
+ const removeBtn=ch.preset?'':'<button type="button" class="bare" data-do="removeChannel" data-ch="'+esc(ch.id)+'">'+esc(t('ch_del'))+'</button>';
+ const liveBtn='<button type="button" class="ch-card-live" id="chLive_'+esc(ch.id)+'" data-do="inspectChannel" data-ch="'+esc(ch.id)+'" hidden></button>';
+ const regPills=(state.regions||[]).map(r=>{
+  const val='REGION:'+r.code;
+  const active=on&&curExit===val;
+  return '<button type="button" class="gp-pill'+(active?' active':'')+'" data-do="setGroupPolicy" data-arg="'+val+'">'+(regionFlags[r.code]?regionFlags[r.code]+' ':'')+esc(regionLabel(r.code))+'</button>';
+ }).join('');
+ const policyPills='<button type="button" class="gp-pill'+(!on?' active':'')+'" data-do="setGroupPolicy" data-arg="PROXY">'+esc(t('grp_follow'))+'</button>'
+  +'<button type="button" class="gp-pill'+(on&&curExit==='DIRECT'?' active-direct':'')+'" data-do="setGroupPolicy" data-arg="DIRECT">'+esc(t('grp_direct'))+'</button>'
+  +'<button type="button" class="gp-pill'+(on&&curExit==='BLOCK'?' active-block':'')+'" data-do="setGroupPolicy" data-arg="BLOCK">'+esc(t('grp_block'))+'</button>'
+  +regPills;
+ grid.innerHTML='<div class="gp-row"><span class="ch-icon" style="width:30px;height:30px">'+icon(glyph,16)+'</span><strong>'+esc(chDisplayName(ch))+'</strong><span class="tag '+(on?'green':'')+'">'+esc(routeLbl)+'</span><span class="right row">'+editBtn+rotBtn+removeBtn+'<button class="ch-toggle" role="switch" aria-checked="'+on+'" data-do="toggleChannel" data-ch="'+esc(ch.id)+'"><i></i></button></span></div>'
+  +liveBtn
+  +'<div class="gp-pills">'+policyPills+'</div>';
  updateChannelCardBadges();
- grid.querySelectorAll('select[data-ch-exit]').forEach(sel=>{
-   sel.onchange=()=>send('channel',{action:'update',id:sel.dataset.chExit,exit:sel.value});
- });
 }
 function portHint(){
  const mode=$('portMode').value;
@@ -860,11 +907,12 @@ function drawNodes(){
  }
  drawRegionChips();
  updateProbeBar();
- $('nodeCount').textContent=state.testing?progressText():t('nodes_summary',{shown:list.length,total:state.nodes.length});
+ const activeCh=activeGroup?(state.channels||[]).find(c=>c.id===activeGroup):null;
+ $('nodeCount').textContent=state.testing?progressText():(activeCh?t('grp_pick_summary',{name:chDisplayName(activeCh),shown:list.length,total:state.nodes.length}):t('nodes_summary',{shown:list.length,total:state.nodes.length}));
  const grid=$('nodeGrid');
  grid.classList.toggle('compact',compactNodes);
  grid.innerHTML=list.map(n=>{
-    const selected=n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY';
+    const selected=activeCh?(!!activeCh.enabled&&activeCh.exit==='N'+n.i):(n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY');
     const h=(state.nodeHealth||{})[String(n.i)];
     let stab='';
     if(h&&h.total>0){
@@ -878,7 +926,7 @@ function drawNodes(){
     const showRustWarn=(state.engine==='rust'||state.rustOnly)&&n.rustIssue;
     const rustWarn=showRustWarn?('<small class="rust-warning">'+(n.rustIssue.startsWith('Rust')?'':'Rust · ')+esc(n.rustIssue)+'</small>'):'';
     return '<article class="node '+(selected?'selected':'')+(n.pinned?' pinned':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
-      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+t('nodes_active')+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d)+'</span><span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div>'
+      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+(activeCh?t('grp_node_active'):t('nodes_active'))+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d)+'</span><span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div>'
       +'<div class="row node-title-row"><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3>'+tools+'</div>'
       +'<div class="node-meta"><span class="small">'+esc(n.server)+':'+n.port+'</span>'+rustWarn+'</div>'
       +'</article>';
@@ -1037,9 +1085,17 @@ function choose(mode){
    modal('启用'+modes[mode][0],'<p>'+modes[mode][1]+'。当前默认出口为'+actions[state.default]+'。请先确认分流规则和节点。</p>',()=>start());
  }else {$('modal').close();start()}
 }
+function renderPresets(){
+ const active=ruleDirty?'':(state&&state.activePreset||'');
+ for(const b of document.querySelectorAll('.preset-btn[data-arg]')){
+  const on=!!active&&b.dataset.arg===active;
+  b.classList.toggle('active',on);
+  b.setAttribute('aria-pressed',on?'true':'false');
+ }
+}
 function rules(){return {lines:$('raw').value,default:$('default').value}}
 function updateRules(lines){
- $('raw').value=lines.join('\n');ruleDirty=true;drawRules();$('matched').textContent='';
+ $('raw').value=lines.join('\n');ruleDirty=true;drawRules();renderPresets();$('matched').textContent='';
 }
 function click(op,i){
  const lines=$('raw').value.split('\n');
@@ -1075,6 +1131,7 @@ function click(op,i){
  }
  case 'bypassDel':send('bypass',{action:'remove',index:Number(i)});break;
  case 'bypassPresetCn':send('bypass',{action:'preset_cn'});break;
+ case 'bypassPresetGame':send('bypass',{action:'preset_game'});break;
  case 'bypassImportSys':send('bypass',{action:'import_system'});break;
  case 'bypassReset':send('bypass',{action:'reset'});break;
  case 'bypassBulk':{
@@ -1314,6 +1371,20 @@ function click(op,i){
    if(tpl&&$('chName')&&$('chDoms')){$('chName').value=tpl[0];$('chDoms').value=tpl[1];}
    break;
  }
+ case 'pickGroup':{
+   activeGroup=String(i||'');
+   prefSet('hw_active_grp',activeGroup);
+   if(activeGroup&&channelsCollapsed){channelsCollapsed=false;prefSet('hw_ch_collapsed','0');}
+   drawChannels();drawNodes();break;
+ }
+ case 'setGroupPolicy':{
+   const ch=(state.channels||[]).find(c=>c.id===activeGroup);
+   if(!ch)break;
+   const val=String(i||'PROXY');
+   if(val==='PROXY')send('channel',{action:'update',id:ch.id,exit:'PROXY',enabled:false});
+   else send('channel',{action:'update',id:ch.id,exit:val,enabled:true});
+   break;
+ }
  case 'toggleChannel':{
    const ch=(state.channels||[]).find(c=>c.id===i);
    if(ch)send('channel',{action:'update',id:ch.id,enabled:!ch.enabled});
@@ -1346,7 +1417,14 @@ document.addEventListener('click',e=>{
   return;
  }
  const card=e.target.closest('.node[data-select-node]');
- if(card&&!state.busy)click('select',Number(card.dataset.selectNode));
+ if(card&&!state.busy){
+  const idx=Number(card.dataset.selectNode);
+  if(activeGroup&&(state.channels||[]).some(c=>c.id===activeGroup)){
+    send('channel',{action:'update',id:activeGroup,exit:'N'+idx,enabled:true});
+  }else{
+    click('select',idx);
+  }
+ }
 });
 function checkView(){
  for(const p of Object.keys(nav)){

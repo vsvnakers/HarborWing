@@ -189,3 +189,38 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         saved2 = bridge.load()
         gem = next(c for c in saved2["channels"] if c["id"] == "gemini")
         self.assertEqual(gem["exit"], "N0")
+
+    async def test_cross_version_replace_event_and_instance_stamp(self):
+        import wing
+        bridge.write_instance_stamp(mode="desktop", build_hash="aabbcc112233", root="c:\\old")
+        stamp = bridge.read_instance_stamp()
+        self.assertEqual(stamp["hash"], "aabbcc112233")
+        self.assertEqual(stamp["activeMode"], "")
+        bridge.update_instance_mode("system")
+        self.assertEqual(bridge.read_instance_stamp()["activeMode"], "system")
+
+        other = dict(stamp, pid=stamp["pid"] + 99999)
+        self.assertFalse(wing._is_different_build(other, "aabbcc112233", "c:\\old"))
+        self.assertTrue(wing._is_different_build(other, "ddeeff445566", "c:\\new"))
+        self.assertTrue(wing._is_different_build(dict(other, hash=""), "", "c:\\new"))
+        self.assertFalse(wing._is_different_build(stamp, "ddeeff445566", "c:\\new"))
+
+        bridge.clear_instance_stamp()
+        self.assertIsNone(bridge.read_instance_stamp())
+
+        if bridge.WINDOWS:
+            p = panel.Panel(self.web.service)
+            task = asyncio.create_task(panel.reopen(p, lambda: asyncio.sleep(0)))
+            try:
+                await asyncio.sleep(0.1)
+                k = bridge.ct.windll.kernel32
+                k.OpenEventW.restype = bridge.ct.c_void_p
+                ev = k.OpenEventW(2, False, "Local\\HarborWingReplace")
+                self.assertTrue(ev)
+                k.SetEvent(bridge.ct.c_void_p(ev))
+                k.CloseHandle(bridge.ct.c_void_p(ev))
+                await asyncio.wait_for(p.closed.wait(), 2)
+                self.assertTrue(p.closed.is_set())
+            finally:
+                p.closed.set()
+                await asyncio.gather(task, return_exceptions=True)

@@ -992,6 +992,10 @@ impl Hy2Pool {
         Ok(sess)
     }
 
+    pub fn clear(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
+
     pub async fn invalidate(&self, node_idx: usize, old: &Arc<Hy2Session>) {
         let slot = self.slot(node_idx);
         let mut guard = slot.lock().await;

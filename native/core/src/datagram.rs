@@ -143,7 +143,7 @@ pub async fn associate(
                 if c.dns.restore(&mut d).is_err() {
                     continue;
                 }
-                let ((exit, rule), proc_name) = c.route_connection(&d, true, addr, None);
+                let ((exit, rule), proc_name) = c.route_connection_async(&d, true, addr, None).await;
                 if exit == Exit::Reject {
                     stats.rejected.fetch_add(1, Relaxed);
                     continue;

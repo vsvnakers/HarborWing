@@ -3,7 +3,7 @@
 use crate::{
     bad, dns,
     route::{Config, Exit},
-    sniff, tunnel, upstream, ConnMeta, Endpoint, Meter, Stats, Traffic, COPY_BUF_SIZE,
+    sniff, tunnel, upstream, ConnMeta, Endpoint, Meter, Stats, Traffic,
 };
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
@@ -466,7 +466,7 @@ async fn handle_tun_tcp(
         }
     }
 
-    let ((exit, rule), proc_name) = c.route_connection(&d, false, src, Some(dst.port()));
+    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, src, Some(dst.port())).await;
     let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
@@ -499,14 +499,14 @@ async fn handle_tun_tcp(
         return Err(bad());
     }
     let mut remote = Meter { pipe, stats, id, t };
-    if !initial.is_empty() {
-        remote.write_all(&initial).await?;
-    }
-    let _ = tokio::io::copy_bidirectional_with_sizes(
+    let _ = crate::relay_with_handshake_failover(
         &mut stream,
         &mut remote,
-        COPY_BUF_SIZE,
-        COPY_BUF_SIZE,
+        initial,
+        &c,
+        &d,
+        exit,
+        used_exit,
     )
     .await;
     Ok(())
@@ -524,7 +524,7 @@ async fn handle_tun_udp(
     if c.dns.restore(&mut d).is_err() {
         return Ok(());
     }
-    let ((exit, rule), proc_name) = c.route_connection(&d, true, src, None);
+    let ((exit, rule), proc_name) = c.route_connection_async(&d, true, src, None).await;
     let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);

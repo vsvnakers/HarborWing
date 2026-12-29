@@ -321,13 +321,13 @@ class TestP012Features(unittest.TestCase):
             {"id": "yt", "name": "YouTube", "preset": "", "domains": "youtube.com\ngooglevideo.com", "exit": "REGION:US", "enabled": True}
         ]
         matchers = filters.compile_channel_matchers(chs)
-        self.assertEqual(filters.match_channel_ids("generativelanguage.googleapis.com", matchers), ("gemini", "ai"))
-        self.assertEqual(filters.match_channel_ids("daily-cloudcode-pa.googleapis.com", matchers), ("gemini", "ai"))
-        self.assertEqual(filters.match_channel_ids("alkalimakersuite-pa.clients6.google.com", matchers), ("gemini", "ai"))
-        self.assertEqual(filters.match_channel_ids("robinfrontend-pa.googleapis.com", matchers), ("gemini", "ai"))
+        self.assertEqual(filters.match_channel_ids("generativelanguage.googleapis.com", matchers), ("gemini", "ai", "google"))
+        self.assertEqual(filters.match_channel_ids("daily-cloudcode-pa.googleapis.com", matchers), ("gemini", "ai", "google"))
+        self.assertEqual(filters.match_channel_ids("alkalimakersuite-pa.clients6.google.com", matchers), ("gemini", "ai", "google"))
+        self.assertEqual(filters.match_channel_ids("robinfrontend-pa.googleapis.com", matchers), ("gemini", "ai", "google"))
         self.assertEqual(filters.match_channel_ids("api.openai.com", matchers), ("chatgpt", "ai"))
         self.assertEqual(filters.match_channel_ids("claude.ai", matchers), ("claude", "ai"))
-        self.assertEqual(filters.match_channel_ids("rr1---sn.googlevideo.com", matchers), ("yt",))
+        self.assertEqual(filters.match_channel_ids("rr1---sn.googlevideo.com", matchers), ("youtube", "yt"))
         self.assertEqual(filters.match_channel_ids("example.org", matchers), ())
 
         tracker = processes.ChannelTracker()
@@ -344,7 +344,7 @@ class TestP012Features(unittest.TestCase):
             names=names,
             now=100.0,
         )
-        self.assertEqual(cc1["1"], ["gemini", "ai"])
+        self.assertEqual(cc1["1"], ["gemini", "ai", "google"])
         self.assertEqual(cc1["2"], ["chatgpt", "ai"])
         self.assertEqual(s1["gemini"]["down"], 400)
         self.assertEqual(s1["gemini"]["count"], 1)
@@ -414,6 +414,24 @@ class TestP012Features(unittest.TestCase):
 
         bridge.raise_fd_limit()
 
+    def test_game_bypass_preset_and_priority(self):
+        import bridge
+        import inherit
+
+        self.assertIn("*wegame.com", inherit.GAME_CN_BYPASS)
+        self.assertIn("*riotgames.com", inherit.GAME_CN_BYPASS)
+        self.assertIn("*anticheatexpert.com", inherit.GAME_CN_BYPASS)
+        self.assertIn("*playvalorant.com", inherit.GAME_CN_BYPASS)
+        cfg = bridge.config(
+            [{"name": "US", "type": "http", "server": "198.51.100.1", "port": 8080}],
+            0, 7890, "PROXY", "BLOCK ads.example.org", bypass=inherit.GAME_CN_BYPASS,
+        )
+        self.assertIn("DOMAIN-SUFFIX,wegame.com,DIRECT", cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,riotgames.com,DIRECT", cfg["rules"])
+        self.assertIn("DOMAIN-SUFFIX,anticheatexpert.com,DIRECT", cfg["rules"])
+        self.assertLess(cfg["rules"].index("DOMAIN-SUFFIX,ads.example.org,REJECT"),
+                        cfg["rules"].index("DOMAIN-SUFFIX,wegame.com,DIRECT"))
+
     def test_stale_backup_auto_recovers_without_blocking_start(self):
         import tempfile
         from pathlib import Path
@@ -448,6 +466,118 @@ class TestP012Features(unittest.TestCase):
                     svc._auto_recover_stale_backup()
                     self.assertFalse(bak.exists())
                     self.assertTrue(any(e.get("event") == "notice" and e.get("kind") == "error" for e in events))
+
+    def test_detect_rule_preset_tracks_active_preset(self):
+        import diagnose
+        for key, tpl in diagnose.RULE_PRESETS.items():
+            self.assertEqual(diagnose.detect_rule_preset(tpl["lines"], tpl["default"], has_nodes=True), key)
+        self.assertEqual(diagnose.detect_rule_preset("DIRECT example.com", "PROXY", has_nodes=True), "")
+        self.assertEqual(
+            diagnose.detect_rule_preset(diagnose.RULE_PRESETS["cn_smart"]["lines"], "DIRECT", has_nodes=False),
+            "cn_smart",
+        )
+        events = []
+        with mock.patch("service.b.load", return_value={}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False):
+            svc = service.Service(events.append)
+            svc.data["nodes"] = [{"name": "N", "type": "http", "server": "198.51.100.1", "port": 80}]
+            asyncio.run(svc.execute({"cmd": "rulePreset", "preset": "ai_light"}))
+            states = [e for e in events if e.get("event") == "state"]
+            self.assertTrue(states)
+            self.assertEqual(states[-1]["activePreset"], "ai_light")
+
+    def test_subscription_formats_system_proxy_fetch_and_rust_hints(self):
+        import base64, json, cores, diagnose
+        # 1. URL extraction: sub:// base64 + wrapped text
+        raw_url = "https://sub.example.org/api/v1?token=abc"
+        sub_link = "sub://" + base64.urlsafe_b64encode(raw_url.encode()).decode().rstrip("=")
+        self.assertEqual(nodes.extract_subscribe_url(sub_link), raw_url)
+        self.assertEqual(nodes.extract_subscribe_url(f"订阅地址：{raw_url}（点击导入）"), raw_url)
+
+        # 2. SIP008 JSON + sing-box JSON parsing
+        sip008 = json.dumps({"servers": [
+            {"remarks": "JP-SS", "server": "198.51.100.1", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "pw1"}
+        ]})
+        parsed_sip, _ = nodes.parse_report(sip008)
+        self.assertEqual(len(parsed_sip), 1)
+        self.assertEqual(parsed_sip[0]["type"], "ss")
+        self.assertEqual(cores.node_issue(parsed_sip[0]), "")
+
+        sb = json.dumps({"outbounds": [
+            {"type": "direct", "tag": "direct"},
+            {"type": "trojan", "tag": "SG-Trojan", "server": "198.51.100.2", "server_port": 443,
+             "password": "pw2", "tls": {"enabled": True, "server_name": "s.example.org", "utls": {"fingerprint": "chrome"}},
+             "transport": {"type": "ws", "path": "ws", "headers": {"Host": "s.example.org"}}}
+        ]})
+        parsed_sb, _ = nodes.parse_report(sb)
+        self.assertEqual(len(parsed_sb), 1)
+        self.assertEqual(parsed_sb[0]["ws-opts"]["path"], "/ws")
+        self.assertEqual(parsed_sb[0]["client-fingerprint"], "chrome")
+        self.assertEqual(cores.node_issue(parsed_sb[0]), "")
+
+        # 3. Harmless Clash Meta hints accepted on SS / Trojan / Hysteria2 in Rust core
+        for nd in (
+            {"name": "SS", "type": "ss", "server": "198.51.100.1", "port": 443, "cipher": "aes-256-gcm", "password": "p", "tfo": True},
+            {"name": "TJ", "type": "trojan", "server": "198.51.100.2", "port": 443, "password": "p", "client-fingerprint": "chrome", "tfo": False},
+            {"name": "HY", "type": "hysteria2", "server": "198.51.100.3", "port": 443, "password": "p", "fast-open": True},
+        ):
+            self.assertEqual(cores.node_issue(nd), "", f"Unexpected issue for {nd['name']}")
+
+        # 4. System-proxy-on subscription import falls back cleanly to active proxy & initializes cn_smart
+        events = []
+        calls = []
+        def fake_fetch(addr, px):
+            calls.append(px)
+            if not px:
+                raise OSError("direct blocked")
+            return "http://user:pw@198.51.100.9:8080#Node-1"
+        with mock.patch("service.b.load", return_value={}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False), \
+             mock.patch.object(service.nodes, "fetch", side_effect=fake_fetch):
+            svc = service.Service(events.append)
+            svc.system = True
+            svc.mode = "system"
+            svc.core = object()
+            svc.port = 17890
+            with mock.patch.object(svc, "commit", new=mock.AsyncMock()) as m_commit:
+                asyncio.run(svc.merge(svc.data, {"cmd": "import", "url": raw_url, "remember": True}))
+                m_commit.assert_awaited_once()
+            self.assertEqual(calls, [{}, {"https": "http://127.0.0.1:17890"}])
+            self.assertEqual(diagnose.detect_rule_preset(svc.data["lines"], svc.data["default"], True), "cn_smart")
+
+    def test_expanded_strategy_groups_priority_and_migration(self):
+        import filters
+        ids = [c["id"] for c in filters.DEFAULT_CHANNELS]
+        for expected in ("chatgpt", "gemini", "claude", "copilot", "youtube", "netflix",
+                         "tiktok", "telegram", "twitter", "whatsapp", "bilibili", "douyin",
+                         "steam", "github", "microsoft", "apple", "google", "download"):
+            self.assertIn(expected, ids)
+        # Specific channels precede broad parent platforms
+        self.assertLess(ids.index("gemini"), ids.index("google"))
+        self.assertLess(ids.index("youtube"), ids.index("google"))
+        self.assertLess(ids.index("copilot"), ids.index("microsoft"))
+
+        # Legacy 4-channel saved profile automatically gains all new presets without losing settings
+        legacy = [
+            {"id": "gemini", "name": "Gemini", "preset": "gemini", "domains": "", "exit": "N0", "enabled": True},
+            {"id": "custom-1", "name": "MySite", "preset": "", "domains": "mysite.example", "exit": "DIRECT", "enabled": True},
+        ]
+        events = []
+        with mock.patch("service.b.load", return_value={"channels": legacy}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False):
+            svc = service.Service(events.append)
+            merged_ids = [c["id"] for c in svc.data["channels"]]
+            self.assertIn("custom-1", merged_ids)
+            self.assertIn("netflix", merged_ids)
+            self.assertIn("bilibili", merged_ids)
+            self.assertIn("steam", merged_ids)
+            gem = next(c for c in svc.data["channels"] if c["id"] == "gemini")
+            self.assertTrue(gem["enabled"])
+            self.assertEqual(gem["exit"], "N0")
 
 
 if __name__ == "__main__":

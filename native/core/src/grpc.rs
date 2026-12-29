@@ -10,6 +10,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex as StdMutex},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -34,6 +35,10 @@ impl GrpcPool {
             .entry(node_idx)
             .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
             .clone()
+    }
+
+    pub fn clear(&self) {
+        self.slots.lock().unwrap().clear();
     }
 
     pub async fn try_open_cached(
@@ -69,12 +74,36 @@ impl GrpcPool {
             .initial_window_size(2 * 1024 * 1024)
             .initial_connection_window_size(8 * 1024 * 1024)
             .max_frame_size(32 * 1024);
-        let (client, conn) = builder
+        let (client, mut conn) = builder
             .handshake::<_, Bytes>(pipe)
             .await
             .map_err(|_| bad())?;
+        let ping_pong = conn.ping_pong();
         tokio::spawn(async move {
-            let _ = conn.await;
+            let keepalive = async {
+                if let Some(mut pp) = ping_pong {
+                    let mut interval = tokio::time::interval(Duration::from_secs(20));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            pp.ping(h2::Ping::opaque()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            _ => return,
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = conn => {}
+                _ = keepalive => {}
+            }
         });
         let mut ready = client.clone().ready().await.map_err(|_| bad())?;
         let stream = open_stream_on(&mut ready, opts, None)?;

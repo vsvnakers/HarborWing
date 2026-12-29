@@ -117,6 +117,11 @@ class Service:
         self.data["engine"]=cores.preferred_engine(self.data["engine"])
         if not isinstance(self.data.get("channels"), list) or not self.data["channels"]:
             self.data["channels"]=[dict(c) for c in filters.DEFAULT_CHANNELS]
+        else:
+            existing_ids={c.get("id") for c in self.data["channels"] if isinstance(c,dict)}
+            for tpl in filters.DEFAULT_CHANNELS:
+                if tpl["id"] not in existing_ids:
+                    self.data["channels"].append(dict(tpl))
         if not isinstance(self.data.get("ruleSources"), list):
             self.data["ruleSources"]=[]
         if not self.data["nodes"] and self.data.get("server"):
@@ -150,6 +155,8 @@ class Service:
         self.channel_tracker=processes.ChannelTracker()
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
+        self.next_geo_sync=0
+        self.geo_sync_task=None
         self.retries=0
         self.guard_task=None
         self.lock=aio.Lock()
@@ -298,6 +305,7 @@ class Service:
             count=len(s["names"]),auto=s["auto"],usage=s.get("usage")) for s in d["sources"]],
             channels=d["channels"],
             bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
+            activePreset=diagnose.detect_rule_preset(d["lines"],d["default"],bool(d["nodes"])),
             **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",True)),preferredPort=d["port"]))
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
@@ -445,6 +453,7 @@ class Service:
             if self.system: b.restore()
         finally:
             self.system=False
+            b.update_instance_mode("")
             try: await aio.to_thread(apphost.on_service_stop)
             except Exception: pass
             if core:
@@ -524,6 +533,7 @@ class Service:
         self.port=cfg["mixed-port"]
         self.port_target=preferred
         self.ports.remember(original,self.port)
+        b.update_instance_mode(mode)
         try: await aio.to_thread(apphost.sync_active_port,self.port)
         except Exception: pass
         self.names={f"N{i}":n["name"] for i,n in enumerate(d["nodes"])} if snap is None else {n["name"]:n["server"]+":"+str(n["port"]) for n in cfg["proxies"]}
@@ -716,11 +726,25 @@ class Service:
         if msg.get("offlineText") is not None:
             raw=msg["offlineText"]
         elif url:
-            if self.system: raise ValueError("请先退出系统代理模式再更新订阅，避免本机转发回环")
-            try:
-                raw=await aio.to_thread(nodes.fetch,url,inherit.subscription_proxy())
-                meta={"userinfo":nodes.last_userinfo(url)}
-            except Exception: raise ValueError("订阅获取失败，请检查网络和 HTTPS 地址") from None
+            if self.system and self.mode=="follow":
+                raise ValueError("请先退出跟随系统代理模式再更新订阅，避免本机转发回环")
+            # Try direct first when HarborWing is running (no loopback); if blocked, fallback to our own proxy.
+            attempts=[]
+            if self.core and self.port and self.mode!="follow":
+                attempts=[{},{"https":f"http://127.0.0.1:{self.port}"}]
+            else:
+                ext=inherit.subscription_proxy()
+                attempts=[ext,{}] if ext else [{}]
+            raw=None
+            for px in attempts:
+                try:
+                    raw=await aio.to_thread(nodes.fetch,url,px)
+                    meta={"userinfo":nodes.last_userinfo(url)}
+                    break
+                except Exception:
+                    continue
+            if raw is None:
+                raise ValueError("订阅获取失败，请检查网络、代理状态和 HTTPS 地址") from None
         else: raw=msg["text"]
         try: entries,counts=await aio.to_thread(nodes.parse_report,raw,allow_insecure)
         except ValueError as exc: raise ValueError(str(exc)[:140] or "没有可导入的节点，请检查订阅格式") from None
@@ -756,10 +780,14 @@ class Service:
                 added+=1
             if src: owned.add(fingerprint(n))
         if src: src["owned"]=sorted(owned.intersection(map(fingerprint,pool)))
-        if len(pool)>500: raise ValueError("最多支持 500 个节点")
+        if len(pool)>1500: raise ValueError("最多支持 1500 个节点")
         if pool and (not had_nodes or not 0<=d["selected"]<len(pool) or nodes.is_info_node(pool[d["selected"]])):
             first_real=next((idx for idx,nd in enumerate(pool) if not nodes.is_info_node(nd)),0)
             d["selected"]=first_real
+        if not had_nodes and pool and d.get("lines")=="BLOCK ads.example.org" and d.get("default")=="DIRECT":
+            tpl=diagnose.RULE_PRESETS["cn_smart"]
+            d["lines"]=tpl["lines"]
+            d["default"]=tpl["default"]
         await self.commit(d,reload=bool(added or updated))
         if added or updated: self.delays.clear()
         reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
@@ -1320,6 +1348,9 @@ class Service:
             elif act=="preset_cn":
                 d["bypass"]=inherit.normalize_bypass_list(inherit.COMMON_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
                 note=f"已添加常用国内与局域网排除项（共 {len(d['bypass'])} 项）"
+            elif act=="preset_game":
+                d["bypass"]=inherit.normalize_bypass_list(inherit.GAME_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
+                note=f"已添加常见游戏与平台直连排除项（共 {len(d['bypass'])} 项）"
             elif act=="import_system":
                 snap=inherit.read_system()
                 if not snap[1]: raise ValueError("当前系统代理未设置排除域名")
@@ -1408,7 +1439,7 @@ class Service:
                 ex=filters.normalize_action(msg.get("exit","PROXY"))
                 if not ex or (filters.is_node_action(ex) and not 0<=int(ex[1:])<len(d["nodes"])):
                     raise ValueError("无效出口节点")
-                if len(chs)>=24: raise ValueError("最多创建 24 个分流频道")
+                if len(chs)>=48: raise ValueError("最多创建 48 个分流频道")
                 cid="custom-"+hashlib.sha256((name+str(time.time())).encode()).hexdigest()[:8]
                 chs.append(dict(id=cid,name=name,preset="",domains="\n".join(parsed),exit=ex,enabled=True))
             elif act=="remove":
@@ -1635,10 +1666,26 @@ class Service:
                 self.state()
         except Exception: self.log("健康检查未获响应","error")
 
+    async def _bg_geo_sync(self, proxy):
+        try:
+            res = await aio.to_thread(geodata.update_geo_all, proxy or None)
+            if not self.closing and res:
+                total = sum(res.values())
+                self.log(f"已自动同步完整 Geo 规则库（共 {total:,} 条，下次重载或重启生效）")
+                self.state()
+        except Exception:
+            pass
+
     async def loop(self):
         self._auto_recover_stale_backup()
         self.state()
-        if not b.BACKUP.exists():
+        resume_mode=os.getenv("HARBORWING_RESUME_MODE","").strip()
+        if resume_mode in ("system","local","follow") and not b.BACKUP.exists():
+            os.environ.pop("HARBORWING_RESUME_MODE",None)
+            await self.execute(dict(cmd="start",mode=resume_mode))
+            if self.core:
+                self.log("已无缝接替旧版本并恢复"+diagnose.MODE_LABELS.get(resume_mode,resume_mode))
+        if not self.core and not b.BACKUP.exists():
             if b.WINDOWS and self.data.get("autoTakeover",True):
                 await self.execute(dict(cmd="takeover",mode="system",importNodes=True,startup=True))
                 if not self.core:
@@ -1675,8 +1722,14 @@ class Service:
                 if now>=self.next_refresh:
                     self.next_refresh=now+900
                     for msg in self.refresh_due():
-                        if self.system and msg["cmd"]!="ruleSource": continue
+                        if self.system and self.mode=="follow" and msg["cmd"]!="ruleSource": continue
                         self.task(self.execute(msg))
+                if (core and self.started and self.mode!="follow" and now>=self.next_geo_sync
+                        and (not self.geo_sync_task or self.geo_sync_task.done())):
+                    self.next_geo_sync=now+21600
+                    if geodata.geo_needs_refresh():
+                        px={"https":f"http://127.0.0.1:{self.port}"} if self.port else None
+                        self.geo_sync_task=self.task(self._bg_geo_sync(px))
                 g=self.guard
                 if g and now>=g.next_at and (not self.guard_task or self.guard_task.done()):
                     self.guard_task=aio.create_task(self.probe(g))
