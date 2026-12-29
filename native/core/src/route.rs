@@ -310,7 +310,7 @@ impl Config {
             }
             if let Some(flow) = n["flow"].as_str().filter(|s| !s.is_empty()) {
                 if n["type"] != "vless"
-                    || flow != "xtls-rprx-vision"
+                    || !matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
                     || n.get("reality-opts").is_none()
                     || n["network"].as_str().unwrap_or("tcp") != "tcp"
                 {

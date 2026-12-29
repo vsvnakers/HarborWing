@@ -220,7 +220,7 @@ struct Hy2BrutalFactory {
 impl ControllerFactory for Hy2BrutalFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         let mut cubic = CubicConfig::default();
-        cubic.initial_window(256 * 1024);
+        cubic.initial_window(512 * 1024);
         let fallback = Arc::new(cubic).build(now, current_mtu);
         Box::new(Hy2BrutalController {
             target_bps: self.target_bps.clone(),
@@ -330,7 +330,7 @@ impl Controller for Hy2BrutalController {
             return self.fallback.window();
         }
         let tx_bps = (bps as f64) / self.ack_rate();
-        let cwnd = (tx_bps * self.last_rtt_secs.clamp(0.005, 2.0) * 1.5) as u64;
+        let cwnd = (tx_bps * self.last_rtt_secs.clamp(0.005, 2.0) * 2.0) as u64;
         cwnd.clamp(4 * self.mtu.max(1200), 64 * 1024 * 1024)
     }
 
@@ -479,7 +479,10 @@ impl BatchSocket {
         Ok(Self {
             inner,
             mask,
-            state: StdMutex::new(BatchState { scratch: Vec::new(), salts: SaltStream::new()? }),
+            state: StdMutex::new(BatchState {
+                scratch: Vec::with_capacity(64 * 1024),
+                salts: SaltStream::new()?,
+            }),
         })
     }
 }
@@ -1099,14 +1102,15 @@ async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
     // Only a fixed destination can safely share one OS-segmented send.
     let mut endpoint = if hop_ranges.is_empty() {
         let socket = quinn::Runtime::wrap_udp_socket(&TokioRuntime, std_sock)?;
-        let mask = obfs_pass.map(|password| {
+        let udp_sock: Arc<dyn AsyncUdpSocket> = if let Some(password) = obfs_pass {
             let mut base = Blake2b256::new();
             base.update(password);
-            base
-        });
-        let wrapped = BatchSocket::new(socket, mask)?;
+            Arc::new(BatchSocket::new(socket, Some(base))?)
+        } else {
+            socket
+        };
         QuicEndpoint::new_with_abstract_socket(
-            EndpointConfig::default(), None, Arc::new(wrapped), Arc::new(TokioRuntime),
+            EndpointConfig::default(), None, udp_sock, Arc::new(TokioRuntime),
         )?
     } else {
         let connected = hop_ranges.is_empty() && std_sock.connect(server_addr).is_ok();

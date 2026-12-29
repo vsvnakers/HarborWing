@@ -4,6 +4,7 @@ using System.IO;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -11,6 +12,14 @@ using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Web.WebView2.Core;
+
+class TrayNodeItem {
+    public int index;
+    public string name = "";
+    public int delay = -1; // -1 untested, 0 timeout, >0 ms
+    public bool active;
+    public bool pinned;
+}
 
 class TraySnap {
     public bool running;
@@ -23,6 +32,256 @@ class TraySnap {
     public string lang = "zh";
     public int nodesCount;
     public string sysOwner = "";
+    public List<TrayNodeItem> topNodes = new List<TrayNodeItem>();
+}
+
+static class TrayGfx {
+    public static GraphicsPath RoundRect(RectangleF r, float rad) {
+        GraphicsPath p = new GraphicsPath();
+        float d = rad * 2f;
+        if (d > r.Width) d = r.Width;
+        if (d > r.Height) d = r.Height;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    public static void FillRound(Graphics g, Brush b, RectangleF r, float rad) {
+        using (var path = RoundRect(r, rad)) g.FillPath(b, path);
+    }
+
+    public static void DrawRound(Graphics g, Pen pen, RectangleF r, float rad) {
+        using (var path = RoundRect(r, rad)) g.DrawPath(pen, path);
+    }
+}
+
+class TrayNodesForm : Form {
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hAfter, int x, int y, int cx, int cy, uint flags);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle, int key, ref int value, int size);
+
+    struct RowHit {
+        public string id;
+        public Rectangle rect;
+        public TrayNodeItem node;
+    }
+
+    readonly TrayMenuForm ownerMenu;
+    readonly Action<string> onAction;
+    readonly List<RowHit> rows = new List<RowHit>();
+    TraySnap snap = new TraySnap();
+    bool night = true;
+    string hoverId;
+    float sc = 1f;
+
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams cp = base.CreateParams;
+            cp.ClassStyle |= 0x00020000;
+            cp.ExStyle |= 0x00000080;
+            return cp;
+        }
+    }
+
+    public TrayNodesForm(TrayMenuForm parent, Action<string> actionHandler) {
+        ownerMenu = parent;
+        onAction = actionHandler;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) {
+            sc = Math.Max(1f, g.DpiX / 96f);
+        }
+        Deactivate += (s, e) => {
+            if (!ownerMenu.IsFocusedOrSelf(GetForegroundWindow())) ownerMenu.Dismiss();
+        };
+        MouseMove += OnHoverMove;
+        MouseLeave += (s, e) => { if (hoverId != null) { hoverId = null; Invalidate(); } };
+        MouseUp += OnRowClick;
+    }
+
+    int Px(float v) { return (int)Math.Round(v * sc); }
+    bool En() { return snap != null && string.Equals(snap.lang, "en", StringComparison.OrdinalIgnoreCase); }
+    string T(string zh, string en) { return En() ? en : zh; }
+
+    void ApplyChrome() {
+        if (!IsHandleCreated) return;
+        int dark = night ? 1 : 0;
+        if (DwmSetWindowAttribute(Handle, 20, ref dark, 4) != 0)
+            DwmSetWindowAttribute(Handle, 19, ref dark, 4);
+        int corner = 2;
+        DwmSetWindowAttribute(Handle, 33, ref corner, 4);
+        int border = night ? 0x004a3224 : 0x00e8dfd7;
+        DwmSetWindowAttribute(Handle, 34, ref border, 4);
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        ApplyChrome();
+    }
+
+    int ComputeLayout(int w) {
+        rows.Clear();
+        int pad = Px(7);
+        int innerW = w - pad * 2;
+        int y = Px(7);
+        int rowH = Px(32);
+        rows.Add(new RowHit { id = "fast", rect = new Rectangle(pad, y, innerW, rowH), node = null });
+        y += rowH + Px(8);
+        if (snap != null && snap.topNodes != null) {
+            int max = Math.Min(12, snap.topNodes.Count);
+            for (int i = 0; i < max; i++) {
+                TrayNodeItem it = snap.topNodes[i];
+                rows.Add(new RowHit { id = "node:" + it.index, rect = new Rectangle(pad, y, innerW, rowH), node = it });
+                y += rowH + Px(1);
+            }
+        }
+        return y + Px(6);
+    }
+
+    public void ShowBeside(Rectangle anchorRowScreen, Rectangle parentBounds, TraySnap nextSnap, bool isNight) {
+        snap = nextSnap ?? new TraySnap();
+        night = isNight;
+        hoverId = null;
+        int w = Px(252);
+        int h = ComputeLayout(w);
+        Size = new Size(w, h);
+        Rectangle area = Screen.FromPoint(new Point(parentBounds.Left, parentBounds.Top)).WorkingArea;
+        int gap = Px(4);
+        int x = parentBounds.Left - w - gap;
+        if (x < area.Left + Px(6)) x = parentBounds.Right + gap;
+        if (x + w > area.Right - Px(6)) x = area.Right - w - Px(6);
+        int y = anchorRowScreen.Top - Px(8);
+        if (y + h > area.Bottom - Px(6)) y = area.Bottom - h - Px(6);
+        if (y < area.Top + Px(6)) y = area.Top + Px(6);
+        Location = new Point(x, y);
+        ApplyChrome();
+        if (!Visible) Show();
+        SetWindowPos(Handle, new IntPtr(-1), x, y, w, h, 0x0010); // HWND_TOPMOST | SWP_NOACTIVATE
+        Invalidate();
+    }
+
+    public void HideQuiet() {
+        hoverId = null;
+        if (Visible) Hide();
+    }
+
+    string HitAt(Point p) {
+        for (int i = 0; i < rows.Count; i++) {
+            if (rows[i].rect.Contains(p)) return rows[i].id;
+        }
+        return null;
+    }
+
+    void OnHoverMove(object sender, MouseEventArgs e) {
+        string next = HitAt(e.Location);
+        if (next != hoverId) {
+            hoverId = next;
+            Cursor = next != null ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    void OnRowClick(object sender, MouseEventArgs e) {
+        if (e.Button != MouseButtons.Left) return;
+        string id = HitAt(e.Location);
+        if (id == null) return;
+        ownerMenu.Dismiss();
+        if (onAction != null) onAction(id);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
+        if (keyData == Keys.Escape) {
+            ownerMenu.Dismiss();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        Color bg = night ? Color.FromArgb(15, 23, 42) : Color.FromArgb(255, 255, 255);
+        Color border = night ? Color.FromArgb(38, 52, 77) : Color.FromArgb(226, 232, 240);
+        Color divider = night ? Color.FromArgb(30, 44, 68) : Color.FromArgb(238, 242, 247);
+        Color hoverBg = night ? Color.FromArgb(27, 41, 66) : Color.FromArgb(241, 245, 249);
+        Color txt = night ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+        Color sub = night ? Color.FromArgb(148, 163, 184) : Color.FromArgb(100, 116, 139);
+        Color emerald = night ? Color.FromArgb(16, 185, 129) : Color.FromArgb(5, 150, 105);
+        Color emeraldSoft = night ? Color.FromArgb(34, 16, 185, 129) : Color.FromArgb(26, 5, 150, 105);
+        Color amber = night ? Color.FromArgb(251, 191, 36) : Color.FromArgb(217, 119, 6);
+        Color danger = night ? Color.FromArgb(248, 113, 113) : Color.FromArgb(220, 38, 38);
+
+        g.Clear(bg);
+        using (var bp = new Pen(border, 1f)) g.DrawRectangle(bp, 0, 0, Width - 1, Height - 1);
+
+        using (var fRow = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Regular))
+        using (var fBold = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold))
+        using (var fMono = new Font("Consolas", 8f, FontStyle.Regular))
+        using (var sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap }) {
+            for (int i = 0; i < rows.Count; i++) {
+                RowHit rh = rows[i];
+                bool hov = hoverId == rh.id;
+                if (rh.id == "fast") {
+                    if (hov) {
+                        using (var hb = new SolidBrush(hoverBg)) TrayGfx.FillRound(g, hb, rh.rect, 7f * sc);
+                    }
+                    // Lightning icon
+                    using (var pen = new Pen(emerald, 1.55f * sc)) {
+                        pen.LineJoin = LineJoin.Round;
+                        float ix = rh.rect.X + Px(10), iy = rh.rect.Y + (rh.rect.Height - Px(14)) / 2f, iw = Px(14), ih = Px(14);
+                        g.DrawLines(pen, new PointF[] {
+                            new PointF(ix + iw * 0.56f, iy + ih * 0.06f),
+                            new PointF(ix + iw * 0.16f, iy + ih * 0.56f),
+                            new PointF(ix + iw * 0.52f, iy + ih * 0.56f),
+                            new PointF(ix + iw * 0.44f, iy + ih * 0.94f),
+                            new PointF(ix + iw * 0.84f, iy + ih * 0.44f),
+                            new PointF(ix + iw * 0.48f, iy + ih * 0.44f)
+                        });
+                    }
+                    using (var tb = new SolidBrush(emerald)) {
+                        g.DrawString(T("一键测速选最快", "Pick Fastest Node"), fBold, tb, new RectangleF(rh.rect.X + Px(31), rh.rect.Y, rh.rect.Width - Px(40), rh.rect.Height), sfLeft);
+                    }
+                    using (var dp = new Pen(divider, 1f)) g.DrawLine(dp, Px(10), rh.rect.Bottom + Px(4f), Width - Px(10), rh.rect.Bottom + Px(4f));
+                    continue;
+                }
+                TrayNodeItem n = rh.node;
+                if (n.active) {
+                    using (var ab = new SolidBrush(hov ? hoverBg : emeraldSoft)) TrayGfx.FillRound(g, ab, rh.rect, 7f * sc);
+                } else if (hov) {
+                    using (var hb = new SolidBrush(hoverBg)) TrayGfx.FillRound(g, hb, rh.rect, 7f * sc);
+                }
+                // Dot or Star
+                float cx = rh.rect.X + Px(14), cy = rh.rect.Y + rh.rect.Height / 2f;
+                if (n.active) {
+                    using (var db = new SolidBrush(emerald)) g.FillEllipse(db, cx - Px(3.5f), cy - Px(3.5f), Px(7f), Px(7f));
+                } else if (n.pinned) {
+                    using (var sb = new SolidBrush(amber)) g.FillEllipse(sb, cx - Px(3f), cy - Px(3f), Px(6f), Px(6f));
+                } else {
+                    using (var dp = new Pen(sub, 1.2f * sc)) g.DrawEllipse(dp, cx - Px(3f), cy - Px(3f), Px(6f), Px(6f));
+                }
+                string dText = n.delay > 0 ? (n.delay + "ms") : (n.delay == 0 ? T("超时", "Err") : "-");
+                Color dCol = n.delay > 0 ? (n.delay < 180 ? emerald : (n.delay < 450 ? amber : danger)) : (n.delay == 0 ? danger : sub);
+                RectangleF nameRect = new RectangleF(rh.rect.X + Px(26), rh.rect.Y, rh.rect.Width - Px(78), rh.rect.Height);
+                using (var tb = new SolidBrush(n.active ? emerald : txt)) {
+                    g.DrawString(n.name, n.active ? fBold : fRow, tb, nameRect, sfLeft);
+                }
+                using (var db = new SolidBrush(dCol)) {
+                    g.DrawString(dText, fMono, db, new RectangleF(rh.rect.Right - Px(50), rh.rect.Y, Px(42), rh.rect.Height), sfRight);
+                }
+            }
+        }
+    }
 }
 
 class TrayMenuForm : Form {
@@ -42,6 +301,7 @@ class TrayMenuForm : Form {
     readonly Image birdIcon;
     readonly System.Windows.Forms.Timer watchTimer = new System.Windows.Forms.Timer();
     readonly List<HitItem> hits = new List<HitItem>();
+    readonly TrayNodesForm subMenu;
     TraySnap snap = new TraySnap();
     bool night = true;
     string hoverId;
@@ -64,6 +324,7 @@ class TrayMenuForm : Form {
     public TrayMenuForm(Action<string> actionHandler, Image bird) {
         onAction = actionHandler;
         birdIcon = bird;
+        subMenu = new TrayNodesForm(this, actionHandler);
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -75,10 +336,19 @@ class TrayMenuForm : Form {
         }
         watchTimer.Interval = 100;
         watchTimer.Tick += WatchFocusTick;
-        Deactivate += (s, e) => Dismiss();
+        Deactivate += (s, e) => {
+            if (!IsFocusedOrSelf(GetForegroundWindow())) Dismiss();
+        };
         MouseMove += OnHoverMove;
-        MouseLeave += (s, e) => { if (hoverId != null) { hoverId = null; Invalidate(); } };
+        MouseLeave += (s, e) => { if (hoverId != null && hoverId != "switchNode") { hoverId = null; Invalidate(); } };
         MouseUp += OnMenuMouseUp;
+    }
+
+    public bool IsFocusedOrSelf(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return false;
+        if (IsHandleCreated && hwnd == Handle) return true;
+        if (subMenu != null && !subMenu.IsDisposed && subMenu.IsHandleCreated && hwnd == subMenu.Handle) return true;
+        return false;
     }
 
     int Px(float v) { return (int)Math.Round(v * sc); }
@@ -120,6 +390,7 @@ class TrayMenuForm : Form {
 
     public void ShowAt(Point cursor) {
         hoverId = null;
+        subMenu.HideQuiet();
         int w = Px(274);
         int h = ComputeLayout(w);
         Size = new Size(w, h);
@@ -144,14 +415,14 @@ class TrayMenuForm : Form {
         Activate();
         Focus();
         initialFg = GetForegroundWindow();
-        hadFocus = (initialFg == Handle);
+        hadFocus = IsFocusedOrSelf(initialFg);
         if (!hadFocus) {
             BeginInvoke(new Action(delegate {
                 if (!Visible || IsDisposed) return;
                 SetForegroundWindow(Handle);
                 Activate();
                 IntPtr fgNow = GetForegroundWindow();
-                if (fgNow == Handle) hadFocus = true;
+                if (IsFocusedOrSelf(fgNow)) hadFocus = true;
                 else initialFg = fgNow;
             }));
         }
@@ -164,6 +435,7 @@ class TrayMenuForm : Form {
         hoverId = null;
         hadFocus = false;
         initialFg = IntPtr.Zero;
+        if (subMenu != null && !subMenu.IsDisposed) subMenu.HideQuiet();
         if (Visible) {
             lastDismissTick = Environment.TickCount;
             Hide();
@@ -174,10 +446,10 @@ class TrayMenuForm : Form {
         if (!Visible || IsDisposed) { watchTimer.Stop(); return; }
         IntPtr fg = GetForegroundWindow();
         if (hadFocus) {
-            if (fg != Handle) Dismiss();
+            if (!IsFocusedOrSelf(fg)) Dismiss();
             return;
         }
-        if (fg == Handle) {
+        if (IsFocusedOrSelf(fg)) {
             hadFocus = true;
             return;
         }
@@ -185,7 +457,9 @@ class TrayMenuForm : Form {
             Dismiss();
             return;
         }
-        if (Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position)) {
+        Point cur = Cursor.Position;
+        bool inAny = Bounds.Contains(cur) || (subMenu.Visible && subMenu.Bounds.Contains(cur));
+        if (Control.MouseButtons != MouseButtons.None && !inAny) {
             Dismiss();
         }
     }
@@ -204,7 +478,8 @@ class TrayMenuForm : Form {
         } else if (m.Msg == 0x001C && m.WParam == IntPtr.Zero) { // WM_ACTIVATEAPP false
             Dismiss();
         } else if (m.Msg == 0x0006 && ((m.WParam.ToInt32() & 0xFFFF) == 0)) { // WM_ACTIVATE WA_INACTIVE
-            Dismiss();
+            IntPtr activating = m.LParam;
+            if (!IsFocusedOrSelf(activating)) Dismiss();
         }
         base.WndProc(ref m);
     }
@@ -230,13 +505,16 @@ class TrayMenuForm : Form {
         y += segH + Px(9);
 
         // Quick toggles
-        int swH = Px(35);
+        int swH = Px(34);
         hits.Add(new HitItem { id = "system", rect = new Rectangle(padX, y, innerW, swH), disabled = snap.busy }); y += swH + Px(2);
         hits.Add(new HitItem { id = "tun", rect = new Rectangle(padX, y, innerW, swH), disabled = snap.busy }); y += swH + Px(2);
-        hits.Add(new HitItem { id = "power", rect = new Rectangle(padX, y, innerW, Px(33)), disabled = snap.busy }); y += Px(33) + Px(9);
+        hits.Add(new HitItem { id = "power", rect = new Rectangle(padX, y, innerW, Px(32)), disabled = snap.busy }); y += Px(32) + Px(9);
 
         // Navigation & tools
-        int rowH = Px(33);
+        int rowH = Px(32);
+        if (snap.topNodes != null && snap.topNodes.Count > 0) {
+            hits.Add(new HitItem { id = "switchNode", rect = new Rectangle(padX, y, innerW, rowH), disabled = snap.busy }); y += rowH + Px(1);
+        }
         hits.Add(new HitItem { id = "open2", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(1);
         hits.Add(new HitItem { id = "nodes", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(1);
         hits.Add(new HitItem { id = "connections", rect = new Rectangle(padX, y, innerW, rowH) }); y += rowH + Px(1);
@@ -247,6 +525,13 @@ class TrayMenuForm : Form {
         return y;
     }
 
+    Rectangle FindRect(string id) {
+        for (int i = 0; i < hits.Count; i++) {
+            if (hits[i].id == id) return hits[i].rect;
+        }
+        return Rectangle.Empty;
+    }
+
     string HitAt(Point p) {
         for (int i = 0; i < hits.Count; i++) {
             if (!hits[i].disabled && hits[i].rect.Contains(p)) return hits[i].id;
@@ -254,11 +539,20 @@ class TrayMenuForm : Form {
         return null;
     }
 
+    void OpenNodesSubmenu() {
+        Rectangle r = FindRect("switchNode");
+        if (r.IsEmpty) return;
+        Rectangle screenR = RectangleToScreen(r);
+        subMenu.ShowBeside(screenR, Bounds, snap, night);
+    }
+
     void OnHoverMove(object sender, MouseEventArgs e) {
         string next = HitAt(e.Location);
         if (next != hoverId) {
             hoverId = next;
             Cursor = next != null ? Cursors.Hand : Cursors.Default;
+            if (next == "switchNode") OpenNodesSubmenu();
+            else if (next != null) subMenu.HideQuiet();
             Invalidate();
         }
     }
@@ -267,29 +561,13 @@ class TrayMenuForm : Form {
         if (e.Button != MouseButtons.Left) return;
         string id = HitAt(e.Location);
         if (id == null) return;
+        if (id == "switchNode") {
+            if (subMenu.Visible) subMenu.HideQuiet();
+            else OpenNodesSubmenu();
+            return;
+        }
         Dismiss();
         if (onAction != null) onAction(id);
-    }
-
-    static GraphicsPath RoundRect(RectangleF r, float rad) {
-        GraphicsPath p = new GraphicsPath();
-        float d = rad * 2f;
-        if (d > r.Width) d = r.Width;
-        if (d > r.Height) d = r.Height;
-        p.AddArc(r.X, r.Y, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
-    }
-
-    static void FillRound(Graphics g, Brush b, RectangleF r, float rad) {
-        using (var path = RoundRect(r, rad)) g.FillPath(b, path);
-    }
-
-    static void DrawRound(Graphics g, Pen pen, RectangleF r, float rad) {
-        using (var path = RoundRect(r, rad)) g.DrawPath(pen, path);
     }
 
     void DrawRowIcon(Graphics g, string kind, RectangleF r, Color c) {
@@ -299,7 +577,7 @@ class TrayMenuForm : Form {
             pen.LineJoin = LineJoin.Round;
             float x = r.X, y = r.Y, w = r.Width, h = r.Height;
             if (kind == "system") {
-                DrawRound(g, pen, new RectangleF(x + w * 0.08f, y + h * 0.14f, w * 0.84f, h * 0.54f), 2f * sc);
+                TrayGfx.DrawRound(g, pen, new RectangleF(x + w * 0.08f, y + h * 0.14f, w * 0.84f, h * 0.54f), 2f * sc);
                 g.DrawLine(pen, x + w * 0.34f, y + h * 0.86f, x + w * 0.66f, y + h * 0.86f);
                 g.DrawLine(pen, x + w * 0.5f, y + h * 0.68f, x + w * 0.5f, y + h * 0.86f);
             } else if (kind == "tun") {
@@ -315,12 +593,25 @@ class TrayMenuForm : Form {
             } else if (kind == "power") {
                 g.DrawArc(pen, x + w * 0.16f, y + h * 0.18f, w * 0.68f, h * 0.68f, -52f, 284f);
                 g.DrawLine(pen, x + w * 0.5f, y + h * 0.08f, x + w * 0.5f, y + h * 0.48f);
+            } else if (kind == "switchNode") {
+                g.DrawLine(pen, x + w * 0.12f, y + h * 0.32f, x + w * 0.86f, y + h * 0.32f);
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + w * 0.66f, y + h * 0.14f),
+                    new PointF(x + w * 0.86f, y + h * 0.32f),
+                    new PointF(x + w * 0.66f, y + h * 0.50f)
+                });
+                g.DrawLine(pen, x + w * 0.86f, y + h * 0.68f, x + w * 0.12f, y + h * 0.68f);
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + w * 0.32f, y + h * 0.50f),
+                    new PointF(x + w * 0.12f, y + h * 0.68f),
+                    new PointF(x + w * 0.32f, y + h * 0.86f)
+                });
             } else if (kind == "open2") {
                 float box = w * 0.34f;
-                DrawRound(g, pen, new RectangleF(x + w * 0.1f, y + h * 0.1f, box, box), 1.6f * sc);
-                DrawRound(g, pen, new RectangleF(x + w * 0.56f, y + h * 0.1f, box, box), 1.6f * sc);
-                DrawRound(g, pen, new RectangleF(x + w * 0.1f, y + h * 0.56f, box, box), 1.6f * sc);
-                DrawRound(g, pen, new RectangleF(x + w * 0.56f, y + h * 0.56f, box, box), 1.6f * sc);
+                TrayGfx.DrawRound(g, pen, new RectangleF(x + w * 0.1f, y + h * 0.1f, box, box), 1.6f * sc);
+                TrayGfx.DrawRound(g, pen, new RectangleF(x + w * 0.56f, y + h * 0.1f, box, box), 1.6f * sc);
+                TrayGfx.DrawRound(g, pen, new RectangleF(x + w * 0.1f, y + h * 0.56f, box, box), 1.6f * sc);
+                TrayGfx.DrawRound(g, pen, new RectangleF(x + w * 0.56f, y + h * 0.56f, box, box), 1.6f * sc);
             } else if (kind == "nodes") {
                 g.DrawEllipse(pen, x + w * 0.12f, y + h * 0.12f, w * 0.76f, h * 0.76f);
                 PointF[] tri = new PointF[] {
@@ -341,7 +632,7 @@ class TrayMenuForm : Form {
                 };
                 g.DrawLines(pen, pts);
             } else if (kind == "copy") {
-                DrawRound(g, pen, new RectangleF(x + w * 0.32f, y + h * 0.30f, w * 0.56f, h * 0.58f), 1.8f * sc);
+                TrayGfx.DrawRound(g, pen, new RectangleF(x + w * 0.32f, y + h * 0.30f, w * 0.56f, h * 0.58f), 1.8f * sc);
                 g.DrawLines(pen, new PointF[] {
                     new PointF(x + w * 0.66f, y + h * 0.28f),
                     new PointF(x + w * 0.66f, y + h * 0.14f),
@@ -369,7 +660,7 @@ class TrayMenuForm : Form {
     void DrawTogglePill(Graphics g, RectangleF r, bool on, Color accentOn) {
         Color trackOff = night ? Color.FromArgb(47, 62, 87) : Color.FromArgb(203, 213, 225);
         using (var tb = new SolidBrush(on ? accentOn : trackOff)) {
-            FillRound(g, tb, r, r.Height / 2f);
+            TrayGfx.FillRound(g, tb, r, r.Height / 2f);
         }
         float knob = r.Height - 4f * sc;
         float kx = on ? (r.Right - knob - 2f * sc) : (r.X + 2f * sc);
@@ -424,9 +715,8 @@ class TrayMenuForm : Form {
             // 1. Header card
             Rectangle hdr = hits[0].rect;
             using (var hb = new SolidBrush(hoverId == "open" ? hoverBg : cardBg)) {
-                FillRound(g, hb, hdr, 8f * sc);
+                TrayGfx.FillRound(g, hb, hdr, 8f * sc);
             }
-            // Orb icon
             RectangleF orb = new RectangleF(hdr.X + Px(10), hdr.Y + (hdr.Height - Px(30)) / 2f, Px(30), Px(30));
             using (var rp = new Pen(stateCol, 2f * sc)) g.DrawEllipse(rp, orb);
             RectangleF innerOrb = RectangleF.Inflate(orb, -2.2f * sc, -2.2f * sc);
@@ -447,15 +737,13 @@ class TrayMenuForm : Form {
             using (var rim = new SolidBrush(cardBg)) g.FillEllipse(rim, orb.Right - Px(8.5f), orb.Bottom - Px(8.5f), Px(9.5f), Px(9.5f));
             using (var db = new SolidBrush(stateCol)) g.FillEllipse(db, orb.Right - Px(7f), orb.Bottom - Px(7f), Px(6.5f), Px(6.5f));
 
-            // Status pill badge top-right
             string badgeTxt = snap.busy ? T("处理中", "Busy") : (isTun ? "TUN" : (snap.running ? (T("运行中", "On") + " :" + snap.port) : T("已停止", "Off")));
             SizeF bSz = g.MeasureString(badgeTxt, fSmallBold);
             float bw = Math.Min(Px(106), bSz.Width + Px(12));
             RectangleF badgeRect = new RectangleF(hdr.Right - bw - Px(9), hdr.Y + Px(8), bw, Px(18));
-            using (var bb = new SolidBrush(stateSoft)) FillRound(g, bb, badgeRect, 9f * sc);
+            using (var bb = new SolidBrush(stateSoft)) TrayGfx.FillRound(g, bb, badgeRect, 9f * sc);
             using (var bt = new SolidBrush(stateCol)) g.DrawString(badgeTxt, fSmallBold, bt, badgeRect, sfCenter);
 
-            // Title & subtitle
             float tx = orb.Right + Px(10);
             float twTitle = Math.Max(Px(50), badgeRect.X - tx - Px(4));
             using (var tb = new SolidBrush(txt)) {
@@ -469,12 +757,11 @@ class TrayMenuForm : Form {
                 g.DrawString(subLine, fSmall, sb, new RectangleF(tx, hdr.Y + Px(27), hdr.Right - tx - Px(10), Px(18)), sfLeft);
             }
 
-            // Divider 1
             DrawDivider(g, divider, hdr.Bottom + Px(4.5f));
 
             // 2. 3-way outbound policy bar
             Rectangle segTrack = new Rectangle(hits[0].rect.X, hits[1].rect.Y - Px(3), hits[0].rect.Width, Px(32));
-            using (var tb = new SolidBrush(trackBg)) FillRound(g, tb, segTrack, 8f * sc);
+            using (var tb = new SolidBrush(trackBg)) TrayGfx.FillRound(g, tb, segTrack, 8f * sc);
             string[] polVals = new string[] { "PROXY", "DIRECT", "BLOCK" };
             string[] polNames = new string[] { T("代理", "Proxy"), T("直连", "Direct"), T("拦截", "Block") };
             bool polMuted = snap.mode == "follow";
@@ -486,10 +773,10 @@ class TrayMenuForm : Form {
                 Color actFg = i == 0 ? emerald : (i == 1 ? sky : danger);
                 if (active) {
                     using (var ab = new SolidBrush(polMuted ? (night ? Color.FromArgb(24, 148, 163, 184) : Color.FromArgb(26, 148, 163, 184)) : actBg)) {
-                        FillRound(g, ab, hi.rect, 6f * sc);
+                        TrayGfx.FillRound(g, ab, hi.rect, 6f * sc);
                     }
                 } else if (hov) {
-                    using (var hb = new SolidBrush(hoverBg)) FillRound(g, hb, hi.rect, 6f * sc);
+                    using (var hb = new SolidBrush(hoverBg)) TrayGfx.FillRound(g, hb, hi.rect, 6f * sc);
                 }
                 Color fg = polMuted ? Color.FromArgb(130, sub) : (active ? actFg : (hov ? txt : sub));
                 using (var fb = new SolidBrush(fg)) {
@@ -497,23 +784,23 @@ class TrayMenuForm : Form {
                 }
             }
 
-            // Divider 2
             DrawDivider(g, divider, segTrack.Bottom + Px(4.5f));
 
             // 3. Toggles & Actions
             for (int i = 4; i < hits.Count; i++) {
                 HitItem hi = hits[i];
-                bool hov = hoverId == hi.id;
+                bool hov = hoverId == hi.id || (hi.id == "switchNode" && subMenu.Visible);
                 bool isQuit = hi.id == "quit";
                 if (hov) {
                     using (var hb = new SolidBrush(isQuit ? dangerSoft : hoverBg)) {
-                        FillRound(g, hb, hi.rect, 7f * sc);
+                        TrayGfx.FillRound(g, hb, hi.rect, 7f * sc);
                     }
                 }
                 Color icCol = isQuit ? (hov ? danger : sub)
                     : (hi.id == "system" && isSys) ? emerald
                     : (hi.id == "tun" && isTun) ? sky
                     : (hi.id == "power") ? (snap.running ? amber : emerald)
+                    : (hi.id == "switchNode" && hov) ? emerald
                     : (hov ? txt : sub);
                 Color txtCol = isQuit ? (hov ? danger : txt)
                     : (hi.disabled ? Color.FromArgb(120, sub) : txt);
@@ -525,13 +812,14 @@ class TrayMenuForm : Form {
                 if (hi.id == "system") label = T("系统代理", "System Proxy");
                 else if (hi.id == "tun") label = T("TUN 模式", "TUN Mode");
                 else if (hi.id == "power") label = snap.running ? T("停止代理", "Stop Proxy") : T("启动代理", "Start Proxy");
+                else if (hi.id == "switchNode") label = T("切换节点", "Switch Node");
                 else if (hi.id == "open2") label = T("打开工作台", "Open Dashboard");
                 else if (hi.id == "nodes") label = T("代理节点", "Proxy Nodes");
                 else if (hi.id == "connections") label = T("流量与进程", "Traffic & Processes");
                 else if (hi.id == "copy") label = T("复制代理地址", "Copy Proxy");
                 else if (hi.id == "quit") label = T("退出 HarborWing", "Quit HarborWing");
 
-                float rightPad = (hi.id == "system" || hi.id == "tun") ? Px(48) : (hi.id == "copy" ? Px(72) : Px(38));
+                float rightPad = (hi.id == "system" || hi.id == "tun") ? Px(48) : (hi.id == "copy" ? Px(72) : (hi.id == "switchNode" ? Px(92) : Px(38)));
                 RectangleF lblRect = new RectangleF(icRect.Right + Px(10), hi.rect.Y, hi.rect.Width - (icRect.Right - hi.rect.X) - Px(12) - rightPad, hi.rect.Height);
                 using (var tb = new SolidBrush(txtCol)) {
                     g.DrawString(label, fRow, tb, lblRect, sfLeft);
@@ -547,6 +835,11 @@ class TrayMenuForm : Form {
                         using (var sb = new SolidBrush(sub)) {
                             g.DrawString(T("管理员", "Admin"), fSmall, sb, new RectangleF(hi.rect.X, hi.rect.Y, pill.X - hi.rect.X - Px(6), hi.rect.Height), sfRight);
                         }
+                    }
+                } else if (hi.id == "switchNode") {
+                    using (var sb = new SolidBrush(sub)) {
+                        string hint = string.IsNullOrEmpty(snap.node) ? "▸" : (snap.node + " ▸");
+                        g.DrawString(hint, fSmall, sb, new RectangleF(hi.rect.Right - Px(98), hi.rect.Y, Px(88), hi.rect.Height), sfRight);
                     }
                 } else if (hi.id == "nodes" && snap.nodesCount > 0) {
                     using (var sb = new SolidBrush(sub)) {
@@ -572,7 +865,10 @@ class TrayMenuForm : Form {
     }
 
     protected override void Dispose(bool disposing) {
-        if (disposing) watchTimer.Dispose();
+        if (disposing) {
+            watchTimer.Dispose();
+            if (subMenu != null) subMenu.Dispose();
+        }
         base.Dispose(disposing);
     }
 }
@@ -614,6 +910,14 @@ class WingView : Form {
     string trayState = "off";
     int lastTheme = -1;
     int lastLeftClickTick;
+    System.Windows.Forms.Timer resumeTimer;
+    NetworkAddressChangedEventHandler netHandler;
+
+    void ScheduleNetworkResume() {
+        if (test || IsDisposed || resumeTimer == null) return;
+        resumeTimer.Stop();
+        resumeTimer.Start();
+    }
 
     void ApplyTitleBarTheme(bool night, bool force = false) {
         int dark = night ? 1 : 0;
@@ -676,7 +980,6 @@ class WingView : Form {
                         g.DrawLine(p, 32f, 15f, 32f, 30f);
                     }
                 }
-                // Bottom-right status indicator dot tucked cleanly inside icon bounds
                 var dotRect = new RectangleF(S - 19.5f, S - 19.5f, 14.5f, 14.5f);
                 using (var rim = new SolidBrush(Color.FromArgb(10, 22, 40))) {
                     g.FillEllipse(rim, dotRect.X - 2.3f, dotRect.Y - 2.3f, dotRect.Width + 4.6f, dotRect.Height + 4.6f);
@@ -762,6 +1065,21 @@ class WingView : Form {
             next.lang = ReadStr(d, "lang", "zh");
             next.nodesCount = ReadInt(d, "nodesCount", 0);
             next.sysOwner = ReadStr(d, "sysOwner", "");
+            object rawNodes;
+            if (d.TryGetValue("topNodes", out rawNodes) && rawNodes is System.Collections.ArrayList) {
+                var arr = (System.Collections.ArrayList)rawNodes;
+                foreach (object o in arr) {
+                    var nd = o as Dictionary<string, object>;
+                    if (nd == null) continue;
+                    next.topNodes.Add(new TrayNodeItem {
+                        index = ReadInt(nd, "i", -1),
+                        name = ReadStr(nd, "name", ""),
+                        delay = ReadInt(nd, "delay", -1),
+                        active = ReadBool(nd, "active", false),
+                        pinned = ReadBool(nd, "pinned", false)
+                    });
+                }
+            }
             snap = next;
             if (trayMenu != null && !trayMenu.IsDisposed) {
                 trayMenu.UpdateState(snap, lastTheme != 0);
@@ -792,6 +1110,13 @@ class WingView : Form {
             Post("{\"trayAction\":\"system\"}");
         } else if (id == "tun") {
             Post("{\"trayAction\":\"tun\"}");
+        } else if (id == "fast") {
+            Post("{\"trayAction\":\"pickFastest\"}");
+        } else if (id.StartsWith("node:")) {
+            int idx;
+            if (int.TryParse(id.Substring(5), out idx) && idx >= 0) {
+                Post("{\"trayAction\":\"selectNode\",\"index\":" + idx + "}");
+            }
         } else if (id.StartsWith("pol:")) {
             string pol = id.Substring(4);
             Post("{\"trayAction\":\"policy\",\"value\":\"" + pol + "\"}");
@@ -832,6 +1157,12 @@ class WingView : Form {
                 }
             }
             return;
+        }
+        if (m.Msg == 0x0218 && !test) { // WM_POWERBROADCAST
+            int wp = m.WParam.ToInt32();
+            if (wp == 0x0007 || wp == 0x0012) { // PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
+                ScheduleNetworkResume();
+            }
         }
         if (taskbar != 0 && m.Msg == taskbar && !test) RegisterTray();
         base.WndProc(ref m);
@@ -882,6 +1213,19 @@ class WingView : Form {
         Controls.Add(view);
 
         trayMenu = new TrayMenuForm(HandleTrayAction, birdImg);
+        if (!test) {
+            resumeTimer = new System.Windows.Forms.Timer() { Interval = 1800 };
+            resumeTimer.Tick += (s, e) => {
+                resumeTimer.Stop();
+                Post("{\"trayAction\":\"networkResume\"}");
+            };
+            netHandler = (s, e) => {
+                try {
+                    if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(ScheduleNetworkResume));
+                } catch { }
+            };
+            try { NetworkChange.NetworkAddressChanged += netHandler; } catch { }
+        }
 
         FormClosing += (s, e) => {
             if (!test && !quitting && trayLive && e.CloseReason == CloseReason.UserClosing) {
@@ -890,6 +1234,8 @@ class WingView : Form {
             }
         };
         FormClosed += (s, e) => {
+            if (netHandler != null) { try { NetworkChange.NetworkAddressChanged -= netHandler; } catch { } }
+            if (resumeTimer != null) resumeTimer.Dispose();
             if (trayLive) Shell_NotifyIcon(2, ref tray);
             if (restore != null) restore.Dispose();
             if (trayMenu != null) trayMenu.Dispose();
