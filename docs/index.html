@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="HarborWing — 双内核轻量 Windows 网络代理工作台：自研 Rust 高性能内核 + Mihomo 兼容模式，支持 VLESS Reality/Vision、Hysteria2、AI 专用分流频道与自定义外观壁纸。">
+<meta name="description" content="HarborWing · 港翼 — 轻盈、直观、开箱即用的本地网络代理工作台，支持现代托盘快控、AI 专用分流频道实时监控、排除域名、原图标应用托管与中英双语外观。">
 <link rel="icon" href="harbor.png">
 <link rel="apple-touch-icon" href="harbor.png">
-<title>HarborWing · 双内核轻量网络代理工作台</title>
+<title>HarborWing · 港翼 — 轻盈直观的本地代理工作台</title>
 <style>
 :root{
   --bg:#f4f7fb;--paper:#ffffff;--soft:#edf2f8;--ink:#0f172a;--sub:#475569;--line:#dbe4f0;
@@ -22,20 +22,21 @@ body.night{
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--ink);font:15.5px/1.75 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
 a{color:var(--brand);text-decoration:none}
-code{font:13.5px/1.5 Consolas,monospace;background:var(--soft);padding:2px 7px;border-radius:6px;color:var(--brand)}
+code{font:13.5px/1.5 Consolas,ui-monospace,monospace;background:var(--soft);padding:2px 7px;border-radius:6px;color:var(--brand)}
 
 /* Top Navigation */
 .nav{position:sticky;top:0;z-index:30;backdrop-filter:blur(12px);background:color-mix(in srgb,var(--paper) 86%,transparent);border-bottom:1px solid var(--line)}
-.nav-in{max-width:1160px;margin:auto;padding:12px 22px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.nav-in{max-width:1160px;margin:auto;padding:12px 22px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:18px;color:var(--ink);letter-spacing:-.4px}
 .brand img{width:34px;height:34px;border-radius:50%;box-shadow:0 2px 10px rgba(15,118,110,.28)}
 .links{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto;align-items:center}
 .links a{padding:6px 12px;border-radius:999px;font-size:13.5px;font-weight:600;color:var(--sub);transition:.15s}
 .links a:hover{background:var(--tint);color:var(--brand)}
-.theme-sel{border:1px solid var(--line);background:var(--paper);color:var(--ink);padding:6px 11px;border-radius:999px;font:600 13px inherit;cursor:pointer}
+.theme-sel,.lang-btn{border:1px solid var(--line);background:var(--paper);color:var(--ink);padding:6px 11px;border-radius:999px;font:600 13px inherit;cursor:pointer;transition:.15s}
+.lang-btn:hover{border-color:var(--brand);color:var(--brand);background:var(--tint)}
 
 /* Layout */
-.wrap{max-width:1160px;margin:auto;padding:28px 22px 84px;display:grid;gap:34px}
+.wrap{max-width:1160px;margin:auto;padding:28px 22px 84px;display:grid;gap:36px}
 
 /* Hero */
 .hero{
@@ -48,17 +49,17 @@ code{font:13.5px/1.5 Consolas,monospace;background:var(--soft);padding:2px 7px;b
 .badge{display:inline-flex;align-items:center;gap:8px;padding:5px 13px;border-radius:999px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);font-size:12.5px;font-weight:600;margin-bottom:16px}
 .badge i{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 8px #34d399}
 .hero h1{margin:0 0 12px;font-size:clamp(30px,4.2vw,48px);line-height:1.18;letter-spacing:-1px}
-.hero p{margin:0;max-width:740px;font-size:16.5px;opacity:.92}
+.hero p{margin:0;max-width:760px;font-size:16.5px;opacity:.92}
 .cta-row{display:flex;flex-wrap:wrap;gap:12px;margin-top:26px}
 .btn{display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:12px;font-weight:700;font-size:14.5px;transition:.18s;cursor:pointer;border:1px solid transparent}
 .btn-primary{background:#ffffff;color:#0a2e36;box-shadow:0 6px 18px rgba(4,47,46,.3)}
 .btn-primary:hover{transform:translateY(-1px);background:#ecfdf5}
 .btn-ghost{background:rgba(255,255,255,.13);color:#ffffff;border-color:rgba(255,255,255,.28)}
 .btn-ghost:hover{background:rgba(255,255,255,.24)}
-.hero-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:32px;padding-top:24px;border-top:1px solid rgba(255,255,255,.18)}
-.hm{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:12px 16px}
-.hm b{display:block;font-size:22px;letter-spacing:-.5px;color:#5eead4}
-.hm span{font-size:12.5px;opacity:.86}
+.hero-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-top:32px;padding-top:24px;border-top:1px solid rgba(255,255,255,.18)}
+.hm{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:13px 16px}
+.hm b{display:block;font-size:18px;letter-spacing:-.3px;color:#5eead4;margin-bottom:2px}
+.hm span{font-size:12.5px;opacity:.88;display:block;line-height:1.45}
 
 /* Section Titles */
 .sec-title{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:14px}
@@ -82,19 +83,27 @@ body.night .pill.active{color:#042022}
 .card h3{margin:0 0 8px;font-size:17px}
 .card p{margin:0;color:var(--sub);font-size:14px}
 
-/* Benchmark Table */
-.table-card{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:22px 24px;box-shadow:var(--shadow);overflow:auto}
-table{width:100%;border-collapse:collapse;font-size:14.5px}
-th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}
-th{font-size:13px;color:var(--sub);font-weight:700}
-td strong{color:var(--brand)}
-tr:last-child td{border-bottom:0}
+/* Changelog Highlights */
+.changelog{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:22px 24px;box-shadow:var(--shadow);display:grid;gap:16px}
+.rel-row{display:grid;gap:6px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.rel-row:last-child{padding-bottom:0;border-bottom:0}
+.rel-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ver-pill{display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:var(--tint);color:var(--brand)}
+.ver-pill.beta{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}
+.rel-row ul{margin:4px 0 0;padding-left:20px;color:var(--sub);font-size:14px}
+.rel-row li{margin:4px 0}
 
 /* Editions & Quick Links */
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
 .ed-tag{display:inline-block;font-size:12px;font-weight:700;padding:3px 9px;border-radius:999px;background:var(--tint);color:var(--brand);margin-bottom:10px}
 .steps{margin:12px 0 0;padding-left:20px;color:var(--sub);font-size:14px}
 .steps li{margin:6px 0}
+.dl-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.dl-btn{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:10px;font-size:13px;font-weight:700;background:var(--brand);color:#fff;transition:.15s}
+body.night .dl-btn{color:#042022}
+.dl-btn:hover{filter:brightness(1.08)}
+.dl-btn.sec{background:var(--soft);color:var(--ink);border:1px solid var(--line)}
+.dl-btn.sec:hover{border-color:var(--brand);color:var(--brand)}
 
 footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;border-top:1px solid var(--line);display:grid;gap:8px}
 .foot-links{display:flex;justify-content:center;gap:16px;flex-wrap:wrap}
@@ -111,16 +120,17 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
   <div class="nav-in">
     <a class="brand" href="#"><img src="harbor.png" alt="HarborWing Logo">HarborWing</a>
     <div class="links">
-      <a href="#features">核心特性</a>
-      <a href="#bench">性能对比</a>
-      <a href="#editions">下载与使用</a>
-      <a href="lab.html">原理实验室 ↗</a>
-      <a href="mobile.html">随身规则台 ↗</a>
+      <a href="#features" data-i18n="nav_features">核心功能</a>
+      <a href="#changelog" data-i18n="nav_updates">版本动态</a>
+      <a href="#editions" data-i18n="nav_download">下载与开始</a>
+      <a href="lab.html" data-i18n="nav_lab">交互实验室 ↗</a>
+      <a href="mobile.html" data-i18n="nav_mobile">随身规则台 ↗</a>
       <a href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener">GitHub</a>
+      <button type="button" class="lang-btn" id="langToggle" aria-label="Switch language">EN</button>
       <select class="theme-sel" id="theme" aria-label="外观模式">
-        <option value="auto">跟随系统</option>
-        <option value="light">浅色</option>
-        <option value="dark">深色</option>
+        <option value="auto" data-i18n="theme_auto">跟随系统</option>
+        <option value="light" data-i18n="theme_light">浅色</option>
+        <option value="dark" data-i18n="theme_dark">深色</option>
       </select>
     </div>
   </div>
@@ -129,35 +139,35 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
 <main class="wrap">
   <!-- HERO -->
   <section class="hero">
-    <div class="badge"><i></i>开源 Windows 双内核代理工作台 · Rust 自研内核 + Mihomo 兼容模式</div>
-    <h1>管理代理，也看懂每一次请求</h1>
-    <p>在桌面或本机浏览器中选择节点、配置分流并观察实时连接。想知道流量去了哪里？打开交互实验室，沿着一条请求查看 DNS、规则匹配、内核转发和远端连接。</p>
+    <div class="badge"><i></i><span data-i18n="hero_badge">最新正式版 v0.6.3 · 最新体验版 v0.6.4-beta.2 已发布</span></div>
+    <h1 data-i18n="hero_title">管理代理，也看懂每一次请求</h1>
+    <p data-i18n="hero_desc">轻盈、直观、开箱即用的本地网络代理工作台。支持现代系统托盘快控、多代理无缝接管、AI 专用频道 60 秒实时流量监控、排除域名与原图标无感应用托管。</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">下载正式版</a>
-      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing/releases" target="_blank" rel="noopener">查看双内核体验版</a>
-      <a class="btn btn-ghost" href="lab.html">打开原理实验室 →</a>
+      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener" data-i18n="cta_stable">下载 v0.6.3 正式版</a>
+      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.4-beta.2" target="_blank" rel="noopener" data-i18n="cta_beta">体验 v0.6.4-beta.2</a>
+      <a class="btn btn-ghost" href="lab.html" data-i18n="cta_lab">打开交互实验室 →</a>
     </div>
     <div class="hero-metrics">
-      <div class="hm"><b>01</b><span>应用发起请求</span></div>
-      <div class="hm"><b>02</b><span>本机入口与 DNS</span></div>
-      <div class="hm"><b>03</b><span>内核匹配分流规则</span></div>
-      <div class="hm"><b>04</b><span>直连、代理或拦截</span></div>
+      <div class="hm"><b data-i18n="hm1_t">单文件免安装</b><span data-i18n="hm1_d">下载即用，无需另装 Python 或运行环境</span></div>
+      <div class="hm"><b data-i18n="hm2_t">固定目录秒开</b><span data-i18n="hm2_d">按内容哈希原子缓存，告别防火墙反复弹窗</span></div>
+      <div class="hm"><b data-i18n="hm3_t">完整中英双语</b><span data-i18n="hm3_d">一键切换简体中文 / English 与 6 套主题风格</span></div>
+      <div class="hm"><b data-i18n="hm4_t">本地隐私优先</b><span data-i18n="hm4_d">凭据本机加密存储，零遥测、零云端上传</span></div>
     </div>
   </section>
 
   <!-- SCREENSHOT PREVIEW -->
-  <section>
+  <section id="preview">
     <div class="sec-title">
       <div>
-        <h2>界面预览</h2>
-        <p>圆形状态指示开关、实时流量曲线、AI 专用频道卡片与深浅主题自适应（界面使用模拟演示数据）。</p>
+        <h2 data-i18n="prev_title">界面预览</h2>
+        <p data-i18n="prev_desc">圆形动态状态拨盘、平滑实时流量曲线、AI 专用分流频道与深浅主题自适应（截图使用模拟演示数据）。</p>
       </div>
     </div>
     <div class="preview-card">
       <div class="shot-bar">
-        <button class="pill active" id="shotLight">☀️ 浅色工作台</button>
-        <button class="pill" id="shotDark">🌙 深色工作台</button>
-        <span style="margin-left:auto;font-size:13px;color:var(--sub)">支持 6 套预设配色风格 + 自定义本地背景图与毛玻璃调节</span>
+        <button class="pill active" id="shotLight" data-i18n="shot_light">☀️ 浅色工作台</button>
+        <button class="pill" id="shotDark" data-i18n="shot_dark">🌙 深色工作台</button>
+        <span style="margin-left:auto;font-size:13px;color:var(--sub)" data-i18n="shot_hint">支持 6 套预设风格 + 自定义本地壁纸与毛玻璃调节</span>
       </div>
       <div class="shot-frame">
         <img id="shotImg" src="dashboard.png" alt="HarborWing 工作台界面截图">
@@ -169,65 +179,75 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
   <section id="features">
     <div class="sec-title">
       <div>
-        <h2>核心特性</h2>
-        <p>以下功能以双内核体验版为例，各平台与发行版本的功能有所不同。</p>
+        <h2 data-i18n="feat_title">核心功能</h2>
+        <p data-i18n="feat_desc">覆盖从导入订阅、精细分流到实时流量观测与应用托管的完整桌面代理体验。</p>
       </div>
     </div>
     <div class="grid">
       <article class="card">
-        <div class="card-ico">⚡</div>
-        <h3>按需切换内核</h3>
-        <p>默认保留 Mihomo 保证全面兼容，同时内置纯 Rust 编写的 <strong>HarborWing Core</strong>，可在设置页切换。</p>
-      </article>
-      <article class="card">
-        <div class="card-ico">🔐</div>
-        <h3>现代协议全栈支持</h3>
-        <p>覆盖 VLESS Reality（5 种 uTLS 浏览器指纹 + XTLS-Vision 零双重加密）、Hysteria2（Salamander 混淆 / 端口跳跃 / Brutal 拥塞控制）、VMess、Trojan、SS/SS-2022 与 gRPC HTTP/2 连接池。</p>
+        <div class="card-ico">🪟</div>
+        <h3 data-i18n="f1_t">现代系统托盘 &amp; 无缝接管</h3>
+        <p data-i18n="f1_d">Win11 圆角阴影托盘快捷面板（自动同步深浅色与双语、外点自动关闭），支持后台切策略、系统代理、TUN 与快捷选节点；启动自动无缝接管本机代理端口，休眠唤醒与网络切换自动自愈。</p>
       </article>
       <article class="card">
         <div class="card-ico">✨</div>
-        <h3>AI 专用分流频道 &amp; 智能分流</h3>
-        <p>内置 Gemini、ChatGPT、Claude、AI 综合与自定义分流频道，独立绑定专属节点；支持进程名（<code>proc:</code>）、离线 GeoIP/GeoSite，及流量表一键添加规则。</p>
-      </article>
-      <article class="card">
-        <div class="card-ico">🛡️</div>
-        <h3>双栈 TUN 与 Fake-IP</h3>
-        <p>纯 Rust <code>smoltcp</code> IPv4/IPv6 虚拟网卡协议栈、Fake-IP 读写锁并发加速、SNI 嗅探兜底、物理网卡防回环与退出自动清理路由。启用 TUN 需要管理员权限，会改变路由和 DNS。</p>
+        <h3 data-i18n="f2_t">专用频道分流 &amp; 60 秒实时监控</h3>
+        <p data-i18n="f2_d">内置 Gemini、ChatGPT、Claude、AI 综合与自定义分流频道，独立绑定地区或节点；在「流量与进程」页常驻显示各频道实时速率与连接数，点击展开 60 秒曲线、一键筛选对应连接并支持随时补充域名。</p>
       </article>
       <article class="card">
         <div class="card-ico">🧭</div>
-        <h3>稳定度加权自动优选</h3>
-        <p>滚动统计每个节点近 10 次探测成功率并展示丢包率徽标，按「延迟 + 丢包惩罚」综合评分自动挑选又快又稳的节点，避开“低延迟高丢包”线路。</p>
+        <h3 data-i18n="f3_t">全格式订阅兼容 &amp; 节点优选</h3>
+        <p data-i18n="f3_d">支持主流 HTTPS 订阅（自动适配 UA、gzip 与 8 MiB 大配置）、深链、本地客户端迁移；解析剩余流量与到期进度条，支持节点 ★ 收藏置顶、地区快筛药丸、协议分色、三格信号条与稳定度加权测速。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">🛡️</div>
+        <h3 data-i18n="f4_t">排除域名 &amp; 可视化分流规则</h3>
+        <p data-i18n="f4_d">独立「排除域名（绕过代理）」列表同步写入系统绕过与即时生效的直连规则；概览页一键切换代理 / 直连 / 拦截，支持小白一键方案、进程分流、远程规则集自动更新与离线 Geo 数据库。</p>
+      </article>
+      <article class="card">
+        <div class="card-ico">🚀</div>
+        <h3 data-i18n="f5_t">应用原图标无感托管</h3>
+        <p data-i18n="f5_d">告别手动启动脚本：原地托管桌面或开始菜单快捷方式，直接双击原软件图标即可自动走代理，停止服务自动直连不报错；内置用户级环境变量与常见开发/AI 工具代理一键同步。</p>
       </article>
       <article class="card">
         <div class="card-ico">🎨</div>
-        <h3>预设风格与自定义毛玻璃背景</h3>
-        <p>内置海港青、极光紫、樱粉霞、森系翠、赛博霓虹、极简墨白 6 套预设风格 + 5 种艺术背景 + 本地壁纸上传，实时调节模糊度与卡片毛玻璃通透度。</p>
+        <h3 data-i18n="f6_t">双语外观、备份与内置更新</h3>
+        <p data-i18n="f6_d">内置海港青、极光紫、樱粉霞等 6 套风格与本地壁纸毛玻璃调节；完整简体中文 / English 双语切换；支持 JSON 配置一键备份与换机还原（不含敏感订阅密钥），以及零限流内置版本检查更新。</p>
       </article>
     </div>
   </section>
 
-  <!-- BENCHMARK -->
-  <section id="bench">
+  <!-- CHANGELOG -->
+  <section id="changelog">
     <div class="sec-title">
       <div>
-        <h2>早期版本的本机测试</h2>
-        <p>下表记录了 Windows 回环测试，数据随版本、硬件和负载变化。详见<a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/PHASE4_RESULTS.md">实验报告</a>。</p>
+        <h2 data-i18n="chg_title">近期版本动态</h2>
+        <p data-i18n="chg_desc">正式版永久保留，体验版持续迭代新功能与兼容性改进。</p>
       </div>
     </div>
-    <div class="table-card">
-      <table>
-        <thead>
-          <tr><th>测试维度</th><th>HarborWing Core (Rust)</th><th>Mihomo (Go v1.19.20)</th><th>说明</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>内核二进制体积</td><td><strong>4.20 MiB</strong></td><td>33.02 MiB</td><td>轻量约 8 倍，零外部运行时依赖</td></tr>
-          <tr><td>冷启动耗时</td><td><strong>56.6 ms</strong></td><td>742.9 ms</td><td>内核冷启动时间</td></tr>
-          <tr><td>空闲私有内存</td><td><strong>1.58 MiB</strong></td><td>22.22 MiB</td><td>仅统计内核进程</td></tr>
-          <tr><td>VLESS Reality + Vision 吞吐</td><td><strong>80.68 MiB/s</strong></td><td>75.94 MiB/s</td><td>配对比值 1.19×，零双重加密直通</td></tr>
-          <tr><td>15 分钟混合压测残留连接</td><td><strong>0 条残留</strong></td><td>10 条残留</td><td>测试结束时的连接快照</td></tr>
-        </tbody>
-      </table>
+    <div class="changelog">
+      <div class="rel-row">
+        <div class="rel-head">
+          <span class="ver-pill beta">v0.6.4-beta.2 · 体验版</span>
+          <a href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.4-beta.2" target="_blank" rel="noopener" data-i18n="view_release">查看发布详情 ↗</a>
+        </div>
+        <ul>
+          <li data-i18n="b2_1">「流量与进程」页新增专用频道实时流量监控：常驻展示 Gemini / ChatGPT / Claude / AI 综合与自定义频道实时速率、累计流量与连接数，支持可折叠 60 秒曲线、一键筛选连接与补充域名。</li>
+          <li data-i18n="b2_2">扩充 AI 专用域名库，完整覆盖 Antigravity、CloudCode、AI Studio、Gemini Web、ChatGPT、Claude、Cursor、DeepSeek 等常见接口，并补齐旧版 VMess 节点兼容。</li>
+          <li data-i18n="b2_3">修复浏览器控制台模式「退出后台服务」按钮文案被静态覆盖的问题，新增 Web → Desktop 无缝切回桌面窗口交接。</li>
+        </ul>
+      </div>
+      <div class="rel-row">
+        <div class="rel-head">
+          <span class="ver-pill">v0.6.3 · 最新正式版</span>
+          <a href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.3" target="_blank" rel="noopener" data-i18n="view_release">查看发布详情 ↗</a>
+        </div>
+        <ul>
+          <li data-i18n="s3_1">现代 Win11 托盘快捷面板与「切换节点 ▸」二级菜单，彻底修复外点挂死问题；固定哈希运行目录实现二次秒开、告别防火墙重复授权。</li>
+          <li data-i18n="s3_2">订阅与协议兼容性大幅扩展，新增订阅流量/到期进度条、节点 ★ 收藏置顶、休眠唤醒与网络切换自愈。</li>
+          <li data-i18n="s3_3">完整中英双语界面、内置零限流 GitHub 更新检查与 JSON 配置一键备份还原。</li>
+        </ul>
+      </div>
     </div>
   </section>
 
@@ -235,44 +255,52 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
   <section id="editions">
     <div class="sec-title">
       <div>
-        <h2>双版本发行与快速开始</h2>
-        <p>两种形态均已打包独立运行时，无需预先安装 Python，配置文件采用当前 Windows 账户 DPAPI 加密保护。</p>
+        <h2 data-i18n="ed_title">双形态发行与快速开始</h2>
+        <p data-i18n="ed_desc">Windows x64 版本均为单文件独立包，下载后双击即可运行，无需预先安装运行环境。普通模式无需管理员权限。</p>
       </div>
     </div>
     <div class="two">
       <article class="card">
-        <span class="ed-tag">推荐 · 原生桌面</span>
-        <h3>HarborWing-Desktop.exe（桌面版）</h3>
-        <p>基于原生 Windows WebView2 窗口与圆形动态系统托盘图标，支持开机自启、系统代理安全回滚与一键切换浏览器控制台。</p>
+        <span class="ed-tag" data-i18n="ed1_tag">推荐 · 原生桌面</span>
+        <h3>HarborWing-Desktop.exe</h3>
+        <p data-i18n="ed1_desc">独立原生桌面窗口与现代圆形飞鸟系统托盘，关闭窗口自动最小化到后台维持代理不断网，支持开机自启与一键切换浏览器控制台。</p>
         <ol class="steps">
-          <li>前往 GitHub Releases 下载并双击运行。</li>
-          <li>默认以「跟随系统」无侵入模式启动，不擅自修改系统设置。</li>
-          <li>导入节点后即可选择「本地代理 / 系统代理 / TUN 模式」。</li>
+          <li data-i18n="ed1_s1">下载单文件 EXE 并双击启动，支持自动识别并平滑接管本机已有代理端口。</li>
+          <li data-i18n="ed1_s2">在「订阅管理」粘贴链接、导入本地文件，或一键扫描迁移已有客户端节点。</li>
+          <li data-i18n="ed1_s3">按地区筛选并测速，点击节点卡片即可启用；需要单独代理软件时使用「应用托管」。</li>
         </ol>
+        <div class="dl-row">
+          <a class="dl-btn" href="https://github.com/vsvnakers/HarborWing/releases/download/v0.6.3/HarborWing-Desktop.exe" target="_blank" rel="noopener" data-i18n="dl_desk_stable">下载 v0.6.3 桌面版</a>
+          <a class="dl-btn sec" href="https://github.com/vsvnakers/HarborWing/releases/download/v0.6.4-beta.2/HarborWing-Desktop.exe" target="_blank" rel="noopener" data-i18n="dl_desk_beta">v0.6.4-beta.2 桌面版</a>
+        </div>
       </article>
       <article class="card">
-        <span class="ed-tag">轻量 · 浏览器管理</span>
-        <h3>HarborWing-Web.exe（浏览器版）</h3>
-        <p>通过仅限本机 <code>127.0.0.1</code> 的令牌鉴权管理页控制后台内核，关闭标签页后服务继续静默运行，兼容全部功能与自定义壁纸。</p>
+        <span class="ed-tag" data-i18n="ed2_tag">轻量 · 浏览器控制台</span>
+        <h3>HarborWing-Web.exe</h3>
+        <p data-i18n="ed2_desc">在默认浏览器打开仅限本机 <code>127.0.0.1</code> 的令牌鉴权控制台，关闭标签页后服务继续静默运行，兼容全部外观与分流管理功能。</p>
         <ol class="steps">
-          <li>双击后自动使用默认浏览器打开一次性会话管理页。</li>
-          <li>支持在任意现代浏览器中管理节点、AI 频道、规则与实时流量。</li>
-          <li>凭据不写入 URL 查询串，不生成明文临时密钥文件。</li>
+          <li data-i18n="ed2_s1">双击启动后自动打开本机受保护会话页，凭据不写入明文文件或查询参数。</li>
+          <li data-i18n="ed2_s2">关闭标签页不会中断代理，需要停止时在「设置」中点击「退出后台服务」。</li>
+          <li data-i18n="ed2_s3">如需改用桌面窗口，直接双击 <code>HarborWing-Desktop.exe</code> 即可无缝切回（v0.6.4-beta.2+）。</li>
         </ol>
+        <div class="dl-row">
+          <a class="dl-btn" href="https://github.com/vsvnakers/HarborWing/releases/download/v0.6.3/HarborWing-Web.exe" target="_blank" rel="noopener" data-i18n="dl_web_stable">下载 v0.6.3 网页版</a>
+          <a class="dl-btn sec" href="https://github.com/vsvnakers/HarborWing/releases/download/v0.6.4-beta.2/HarborWing-Web.exe" target="_blank" rel="noopener" data-i18n="dl_web_beta">v0.6.4-beta.2 网页版</a>
+        </div>
       </article>
     </div>
   </section>
 
   <footer>
     <div class="foot-links">
-      <a href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener">GitHub 项目主页</a>
-      <a href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener">最新发布版本</a>
-      <a href="lab.html">在线原理实验室</a>
-      <a href="mobile.html">随身规则台</a>
-      <a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/ARCHITECTURE.md">架构文档</a>
-      <a href="https://github.com/vsvnakers/HarborWing/blob/develop/docs/CORE.md">自研内核设计</a>
+      <a href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener" data-i18n="ft_home">GitHub 项目主页</a>
+      <a href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener" data-i18n="ft_latest">最新正式版 (v0.6.3)</a>
+      <a href="https://github.com/vsvnakers/HarborWing/releases" target="_blank" rel="noopener" data-i18n="ft_all">全部发布记录</a>
+      <a href="lab.html" data-i18n="ft_lab">在线交互实验室</a>
+      <a href="mobile.html" data-i18n="ft_mobile">随身规则台</a>
+      <a href="https://github.com/vsvnakers/HarborWing/blob/main/THIRD_PARTY.md" target="_blank" rel="noopener" data-i18n="ft_license">第三方许可说明</a>
     </div>
-    <div>HarborWing · 仅用于合法合规的网络学习、开发调试与代理管理</div>
+    <div data-i18n="ft_note">HarborWing · 港翼 · 仅用于合法合规的网络学习、开发调试与本地代理管理（下载后请核对 SHA256SUMS.txt）</div>
   </footer>
 </main>
 
@@ -289,6 +317,109 @@ function setShot(dark){
 }
 shotLight.onclick=()=>setShot(false);
 shotDark.onclick=()=>setShot(true);
+
+const COPY={
+  zh:{
+    langBtn:'EN',
+    nav_features:'核心功能',nav_updates:'版本动态',nav_download:'下载与开始',nav_lab:'交互实验室 ↗',nav_mobile:'随身规则台 ↗',
+    theme_auto:'跟随系统',theme_light:'浅色',theme_dark:'深色',
+    hero_badge:'最新正式版 v0.6.3 · 最新体验版 v0.6.4-beta.2 已发布',
+    hero_title:'管理代理，也看懂每一次请求',
+    hero_desc:'轻盈、直观、开箱即用的本地网络代理工作台。支持现代系统托盘快控、多代理无缝接管、AI 专用频道 60 秒实时流量监控、排除域名与原图标无感应用托管。',
+    cta_stable:'下载 v0.6.3 正式版',cta_beta:'体验 v0.6.4-beta.2',cta_lab:'打开交互实验室 →',
+    hm1_t:'单文件免安装',hm1_d:'下载即用，无需另装 Python 或运行环境',
+    hm2_t:'固定目录秒开',hm2_d:'按内容哈希原子缓存，告别防火墙反复弹窗',
+    hm3_t:'完整中英双语',hm3_d:'一键切换简体中文 / English 与 6 套主题风格',
+    hm4_t:'本地隐私优先',hm4_d:'凭据本机加密存储，零遥测、零云端上传',
+    prev_title:'界面预览',prev_desc:'圆形动态状态拨盘、平滑实时流量曲线、AI 专用分流频道与深浅主题自适应（截图使用模拟演示数据）。',
+    shot_light:'☀️ 浅色工作台',shot_dark:'🌙 深色工作台',shot_hint:'支持 6 套预设风格 + 自定义本地壁纸与毛玻璃调节',
+    feat_title:'核心功能',feat_desc:'覆盖从导入订阅、精细分流到实时流量观测与应用托管的完整桌面代理体验。',
+    f1_t:'现代系统托盘 & 无缝接管',f1_d:'Win11 圆角阴影托盘快捷面板（自动同步深浅色与双语、外点自动关闭），支持后台切策略、系统代理、TUN 与快捷选节点；启动自动无缝接管本机代理端口，休眠唤醒与网络切换自动自愈。',
+    f2_t:'专用频道分流 & 60 秒实时监控',f2_d:'内置 Gemini、ChatGPT、Claude、AI 综合与自定义分流频道，独立绑定地区或节点；在「流量与进程」页常驻显示各频道实时速率与连接数，点击展开 60 秒曲线、一键筛选对应连接并支持随时补充域名。',
+    f3_t:'全格式订阅兼容 & 节点优选',f3_d:'支持主流 HTTPS 订阅（自动适配 UA、gzip 与 8 MiB 大配置）、深链、本地客户端迁移；解析剩余流量与到期进度条，支持节点 ★ 收藏置顶、地区快筛药丸、协议分色、三格信号条与稳定度加权测速。',
+    f4_t:'排除域名 & 可视化分流规则',f4_d:'独立「排除域名（绕过代理）」列表同步写入系统绕过与即时生效的直连规则；概览页一键切换代理 / 直连 / 拦截，支持小白一键方案、进程分流、远程规则集自动更新与离线 Geo 数据库。',
+    f5_t:'应用原图标无感托管',f5_d:'告别手动启动脚本：原地托管桌面或开始菜单快捷方式，直接双击原软件图标即可自动走代理，停止服务自动直连不报错；内置用户级环境变量与常见开发/AI 工具代理一键同步。',
+    f6_t:'双语外观、备份与内置更新',f6_d:'内置海港青、极光紫、樱粉霞等 6 套风格与本地壁纸毛玻璃调节；完整简体中文 / English 双语切换；支持 JSON 配置一键备份与换机还原（不含敏感订阅密钥），以及零限流内置版本检查更新。',
+    chg_title:'近期版本动态',chg_desc:'正式版永久保留，体验版持续迭代新功能与兼容性改进。',view_release:'查看发布详情 ↗',
+    b2_1:'「流量与进程」页新增专用频道实时流量监控：常驻展示 Gemini / ChatGPT / Claude / AI 综合与自定义频道实时速率、累计流量与连接数，支持可折叠 60 秒曲线、一键筛选连接与补充域名。',
+    b2_2:'扩充 AI 专用域名库，完整覆盖 Antigravity、CloudCode、AI Studio、Gemini Web、ChatGPT、Claude、Cursor、DeepSeek 等常见接口，并补齐旧版 VMess 节点兼容。',
+    b2_3:'修复浏览器控制台模式「退出后台服务」按钮文案被静态覆盖的问题，新增 Web → Desktop 无缝切回桌面窗口交接。',
+    s3_1:'现代 Win11 托盘快捷面板与「切换节点 ▸」二级菜单，彻底修复外点挂死问题；固定哈希运行目录实现二次秒开、告别防火墙重复授权。',
+    s3_2:'订阅与协议兼容性大幅扩展，新增订阅流量/到期进度条、节点 ★ 收藏置顶、休眠唤醒与网络切换自愈。',
+    s3_3:'完整中英双语界面、内置零限流 GitHub 更新检查与 JSON 配置一键备份还原。',
+    ed_title:'双形态发行与快速开始',ed_desc:'Windows x64 版本均为单文件独立包，下载后双击即可运行，无需预先安装运行环境。普通模式无需管理员权限。',
+    ed1_tag:'推荐 · 原生桌面',ed1_desc:'独立原生桌面窗口与现代圆形飞鸟系统托盘，关闭窗口自动最小化到后台维持代理不断网，支持开机自启与一键切换浏览器控制台。',
+    ed1_s1:'下载单文件 EXE 并双击启动，支持自动识别并平滑接管本机已有代理端口。',
+    ed1_s2:'在「订阅管理」粘贴链接、导入本地文件，或一键扫描迁移已有客户端节点。',
+    ed1_s3:'按地区筛选并测速，点击节点卡片即可启用；需要单独代理软件时使用「应用托管」。',
+    dl_desk_stable:'下载 v0.6.3 桌面版',dl_desk_beta:'v0.6.4-beta.2 桌面版',
+    ed2_tag:'轻量 · 浏览器控制台',ed2_desc:'在默认浏览器打开仅限本机 127.0.0.1 的令牌鉴权控制台，关闭标签页后服务继续静默运行，兼容全部外观与分流管理功能。',
+    ed2_s1:'双击启动后自动打开本机受保护会话页，凭据不写入明文文件或查询参数。',
+    ed2_s2:'关闭标签页不会中断代理，需要停止时在「设置」中点击「退出后台服务」。',
+    ed2_s3:'如需改用桌面窗口，直接双击 HarborWing-Desktop.exe 即可无缝切回（v0.6.4-beta.2+）。',
+    dl_web_stable:'下载 v0.6.3 网页版',dl_web_beta:'v0.6.4-beta.2 网页版',
+    ft_home:'GitHub 项目主页',ft_latest:'最新正式版 (v0.6.3)',ft_all:'全部发布记录',ft_lab:'在线交互实验室',ft_mobile:'随身规则台',ft_license:'第三方许可说明',
+    ft_note:'HarborWing · 港翼 · 仅用于合法合规的网络学习、开发调试与本地代理管理（下载后请核对 SHA256SUMS.txt）'
+  },
+  en:{
+    langBtn:'中',
+    nav_features:'Features',nav_updates:'Releases',nav_download:'Download',nav_lab:'Interactive Lab ↗',nav_mobile:'Rule Tester ↗',
+    theme_auto:'Auto Theme',theme_light:'Light',theme_dark:'Dark',
+    hero_badge:'Stable v0.6.3 · Preview v0.6.4-beta.2 Now Available',
+    hero_title:'Manage Your Proxy, See Every Request',
+    hero_desc:'A clean, portable local proxy workbench for Windows, macOS, and Linux — featuring a modern tray quick-panel, seamless port takeover, live 60s AI channel traffic monitoring, bypass lists, and zero-script app hosting.',
+    cta_stable:'Download v0.6.3 Stable',cta_beta:'Try v0.6.4-beta.2',cta_lab:'Open Interactive Lab →',
+    hm1_t:'Single-File Portable',hm1_d:'Double-click to run with zero runtime setup required',
+    hm2_t:'Instant Cache Startup',hm2_d:'Fixed content-hash runtime eliminates repeated firewall prompts',
+    hm3_t:'Full Bilingual UI',hm3_d:'Switch Chinese / English and 6 curated themes in one click',
+    hm4_t:'Local Privacy First',hm4_d:'Account-encrypted local profiles with zero telemetry',
+    prev_title:'Interface Preview',prev_desc:'Circular live power dial, smooth traffic curves, dedicated AI channels, and adaptive light/dark themes (simulated demo data).',
+    shot_light:'☀️ Light Workbench',shot_dark:'🌙 Dark Workbench',shot_hint:'6 style presets + custom local wallpaper & glass blur controls',
+    feat_title:'Core Capabilities',feat_desc:'Everything from subscription migration and visual routing to real-time channel monitoring and app proxy hosting.',
+    f1_t:'Modern System Tray & Seamless Takeover',f1_d:'Rounded Win11 tray panel synced with theme & language for quick policy, system proxy, TUN, and node switching; seamlessly takes over existing local proxy ports and auto-recovers after sleep or network changes.',
+    f2_t:'Dedicated Channels & Live 60s Monitor',f2_d:'Built-in Gemini, ChatGPT, Claude, AI All, and custom channels pinned to regions or nodes; persistent live rate cards in Connections with collapsible 60s charts, one-click connection filtering, and custom domain editing.',
+    f3_t:'Universal Subscriptions & Smart Selection',f3_d:'Imports HTTPS subscriptions (UA fallback, gzip, 8 MiB configs), share links, and local client profiles; shows usage/expiry bars, ★ pinned favorites, region chips, signal bars, compact grid, and stability-weighted speed tests.',
+    f4_t:'Bypass Domains & Visual Routing',f4_d:'Dedicated bypass domain list synced to OS ProxyOverride and instant direct rules; one-click Proxy / Direct / Block policy bar, starter presets, process rules, 24h remote rulesets, and offline Geo databases.',
+    f5_t:'Zero-Script App Icon Hosting',f5_d:'Host Desktop or Start Menu shortcuts without changing app icons — double-click apps normally to route through proxy, reverting cleanly to direct when stopped; includes user env vars and dev/AI tool proxy sync.',
+    f6_t:'Themes, Config Backup & Built-in Updates',f6_d:'6 preset palettes, 5 generative backdrops, and custom wallpaper blur; full Chinese / English UI; one-click JSON config backup/restore (excluding subscription secrets) and zero-rate-limit GitHub update checks.',
+    chg_title:'Recent Releases',chg_desc:'Stable releases are permanently preserved; beta releases continuously iterate new features.',view_release:'Release Notes ↗',
+    b2_1:'Added collapsible 60s Dedicated Channel Live Traffic monitor in Connections with persistent Gemini / ChatGPT / Claude / AI All / custom cards, one-click connection filtering, and custom domain additions.',
+    b2_2:'Expanded built-in AI domain sets (Antigravity, CloudCode, AI Studio, Gemini Web, ChatGPT, Claude, Cursor, DeepSeek, etc.) and added full legacy VMess compatibility.',
+    b2_3:'Fixed browser-mode Quit Background Service button text overwrite and added seamless Web → Desktop handoff when launching HarborWing-Desktop.exe.',
+    s3_1:'Modern Win11 tray menu with Quick Node Picker submenu and auto-dismiss fix; fixed content-hash runtime directory for fast restarts and one-time firewall approval.',
+    s3_2:'Broad subscription & protocol compatibility expansion, Subscription-Userinfo usage/expiry bars, ★ pinned nodes, and Windows sleep/network auto-recovery.',
+    s3_3:'100% bilingual Chinese/English UI, zero-rate-limit built-in update checker, and JSON config backup & restore.',
+    ed_title:'Two Editions & Quick Start',ed_desc:'Windows x64 builds are standalone single-file executables — no runtime install needed. Standard proxy modes require no Administrator privileges.',
+    ed1_tag:'Recommended · Native Desktop',ed1_desc:'Native desktop window with circular dynamic tray icon. Closing minimizes cleanly to tray to keep forwarding active, with optional browser console.',
+    ed1_s1:'Download and double-click the single EXE; detects and smoothly takes over existing local proxy ports.',
+    ed1_s2:'Paste subscription links, import local files, or scan existing local proxy clients in Subscriptions.',
+    ed1_s3:'Filter by region, test latency, and click any node card to connect; use App Proxy for per-app routing.',
+    dl_desk_stable:'Download v0.6.3 Desktop',dl_desk_beta:'v0.6.4-beta.2 Desktop',
+    ed2_tag:'Lightweight · Browser Console',ed2_desc:'Opens a localhost-only 127.0.0.1 token-authenticated console in your default browser; stays running in the background after closing tabs.',
+    ed2_s1:'Double-click to launch a protected local session — credentials are never stored in query strings or temp files.',
+    ed2_s2:'Closing browser tabs keeps proxy running; click Quit Background Service in Settings to stop completely.',
+    ed2_s3:'Double-click HarborWing-Desktop.exe anytime to hand off seamlessly into the desktop window (v0.6.4-beta.2+).',
+    dl_web_stable:'Download v0.6.3 Web',dl_web_beta:'v0.6.4-beta.2 Web',
+    ft_home:'GitHub Repository',ft_latest:'Latest Stable (v0.6.3)',ft_all:'All Releases',ft_lab:'Interactive Lab',ft_mobile:'Rule Tester',ft_license:'Third-Party Licenses',
+    ft_note:'HarborWing · For lawful networking education, development, and local proxy management (verify SHA256SUMS.txt after download)'
+  }
+};
+let lang=(()=>{try{return localStorage.getItem('hw_pages_lang')==='en'?'en':'zh'}catch{return 'zh'}})();
+function applyLang(){
+  const pack=COPY[lang]||COPY.zh;
+  document.documentElement.lang=lang==='en'?'en':'zh-CN';
+  document.getElementById('langToggle').textContent=pack.langBtn;
+  document.querySelectorAll('[data-i18n]').forEach(el=>{
+    const k=el.dataset.i18n;
+    if(pack[k])el.textContent=pack[k];
+  });
+}
+document.getElementById('langToggle').onclick=()=>{
+  lang=lang==='zh'?'en':'zh';
+  try{localStorage.setItem('hw_pages_lang',lang)}catch{}
+  applyLang();
+};
+applyLang();
 </script>
 </body>
 </html>
