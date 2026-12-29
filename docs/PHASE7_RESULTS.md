@@ -84,3 +84,33 @@ cargo test --locked --release --manifest-path native/core/Cargo.toml --target-di
 .venv/bin/python tests/long_run.py --seconds 100 --pause 0.05
 .venv/bin/python tests/bench_udp_sessions.py --sessions 250
 ```
+
+## 后续专项优化（Windows x64 · SS-2022 / AEAD 吞吐与 VMess UDP 加固）
+
+针对上文留下的两项待排查问题（Shadowsocks / SS-2022 TCP 吞吐与 VMess UDP 首包超时），在 Windows x64 本机回环环境（对照组 Mihomo v1.19.20，均无需管理员权限）完成了根因定位、优化与复测。
+
+### 根因与改动
+
+1. **Shadowsocks AEAD / SS-2022 TCP（`native/core/src/main.rs`、`native/core/src/tunnel.rs`）**：
+   - `COPY_BUF_SIZE` 原为 `65536`（64 KiB），比 SS-2022 单片上限 `0xFFFF`（65,535 字节）多 1 字节，导致每 64 KiB 写入都会拆成 `65535 + 1` 字节两帧；SS v1（上限 `0x3FFF = 16383`）也会拆成 `4 × 16383 + 4` 字节五帧。将其调整为 `65532`（`4 × 16383`，且 `<= 65535`），彻底消除 1–4 字节尾帧。
+   - `ProxyClientStream` 原先直接包裹无缓冲 `Pipe`，每个分片都要单独触发 `read(18)` 长度头和 `read(len)` 载荷两次系统调用，且 SS v1 写入无法合并。新增 `SsPipe`（80 KiB 懒分配读写缓冲）并在 `SsStream` 上实现读写合并与写前反压刷盘，单次 64 KiB 传输降至 1 次写入并显著减少读系统调用。
+2. **VMess UDP 首包与边界处理（`native/core/src/tunnel.rs`）**：
+   - `VmessUdp` 原先在建立会话时单独 `write_all(&head)` 且未 `flush()`，随后再单独写出首个数据包，在经过 TLS / WebSocket / gRPC 等缓冲传输时存在拆分与未刷盘风险。改为将请求头暂存在 `VmessUdpTx::pending_head`，与首个 UDP 载荷合并为单次连续写出并立即 `flush()`（同时为 VLESS UDP 补齐请求头 `flush()`）。
+   - `VmessUdpRx` 解析响应头与分片后由 `raw.clear()` 改为 `raw.drain(..consumed)`，避免多字节黏连场景下误清尾随数据。
+   - 新增独立非 Mihomo 的 `marmo_proto::vmess` 服务端单元测试（`duplex(257)` 极限拆包 + 100 轮连续会话）与 Shadowsocks AEAD / SS-2022 `duplex(257)` 极限分片单元测试，交叉验证客户端行为无异常。
+
+### Windows x64 复测结果
+
+- 单元测试与回归：Rust **43/43 通过**（1 项需 OpenSSL CLI 忽略），Python **127 项通过**（9 项因平台或权限跳过）。
+- **单轮标准基准（`tests/bench_cores.py`，12 MiB × 3 取中位数，单位 MiB/s）**：
+  - `ss-aes256` TCP：HarborWing Core 由优化前 `132.8` 提升至 **`265.9`**（优化前落后 Mihomo `141.3`，优化后对比 Mihomo `94.4`）。
+  - `ss-2022-128` TCP：HarborWing Core **`290.6`**（单次峰值 `338.1`）对比 Mihomo `198.4`。
+  - `vmess-aes128` UDP：HarborWing Core 由 `3,584 pps` 提升至 **`4,560 pps`**（Mihomo `2,640 pps`）。
+  - 96 路高并发：HarborWing Core **`60.7 MiB/s`**（结束后残留连接 `0`，私有内存 `1.95 MiB`）对比 Mihomo `36.3 MiB/s`（残留 `1`，私有内存 `30.67 MiB`）。
+- **10 轮交替配对复测（每轮 12 MiB，交替先手消除桌面波动）**：
+  - `ss-aes256` TCP：HarborWing Core 中位数 **`194.9 MiB/s`**（最高 `328.5`，10 轮赢 8 轮）对比 Mihomo **`139.1 MiB/s`**（领先 **+40.1%**）。
+  - `ss-2022-128` TCP：HarborWing Core 中位数 **`230.4 MiB/s`**（最高 `347.9`）对比 Mihomo **`226.4 MiB/s`**（已接近本机单线程 Python 回环上限，macOS 端高带宽场景下消除 `65535 + 1` 拆帧与 `read(18)` 系统调用后的最终涨幅仍待在 Apple Silicon 真机复测确认）。
+- **1,200 轮 SOCKS5 UDP 会话复测（`tests/bench_udp_sessions.py --sessions 1200`）**：
+  - `direct`：HarborWing Core **`1200 / 1200`**，Mihomo **`1200 / 1200`**。
+  - `vmess`：HarborWing Core **`1200 / 1200`**，Mihomo **`1200 / 1200`**，零超时。
+  - 结合 Phase 7 中 macOS 上 Mihomo 客户端自身也出现 `3/250` 超时且本次独立服务端 100 轮与 Windows 1,200 轮均零超时，先前 macOS 的偶发首包超时更可能与共用 Mihomo 入站或 macOS 端并发回收行为相关，待 macOS 环境复跑确认。

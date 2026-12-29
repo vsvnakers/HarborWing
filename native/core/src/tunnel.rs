@@ -35,6 +35,9 @@ use tokio::{
 const FIRST_FRAME: usize = 4096;
 const VMESS_TCP_CHUNK: usize = 15000;
 const VMESS_WRITE_BATCH: usize = 65536;
+const SS_PIPE_READ_BUF: usize = 80 * 1024;
+const SS_PIPE_WRITE_BUF: usize = 80 * 1024;
+const SS_WRITE_BATCH: usize = 65532;
 
 fn ss(n: &Value, d: &Endpoint) -> io::Result<(ServerConfig, Address)> {
     let method = n["cipher"].as_str().ok_or_else(bad)?;
@@ -495,10 +498,160 @@ impl AsyncWrite for VmessStream {
     }
 }
 
-/// Leave space for the destination address within the first AEAD record.
+/// Buffered transport underneath `ProxyClientStream` so Shadowsocks AEAD and
+/// AEAD-2022 avoid per-record `read(18)` / `read(len)` syscalls and coalesce
+/// multiple encrypted chunks into a single underlying write syscall.
+struct SsPipe {
+    inner: Pipe,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+}
+
+impl SsPipe {
+    fn new(inner: Pipe) -> Self {
+        Self {
+            inner,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_len: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
+        }
+    }
+
+    fn has_buffered_read(&self) -> bool {
+        self.read_pos < self.read_len
+    }
+
+    fn has_pending_write(&self) -> bool {
+        self.write_pos < self.write_buf.len()
+    }
+
+    fn poll_flush_write(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ss write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_pos += n;
+                }
+            }
+        }
+        if !self.write_buf.is_empty() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for SsPipe {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        if this.read_pos < this.read_len {
+            let avail = &this.read_buf[this.read_pos..this.read_len];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            this.read_pos += n;
+            if this.read_pos >= this.read_len {
+                this.read_pos = 0;
+                this.read_len = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if this.read_buf.is_empty() {
+            this.read_buf.resize(SS_PIPE_READ_BUF, 0);
+        }
+        let mut rb = ReadBuf::new(&mut this.read_buf);
+        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let filled = rb.filled().len();
+                if filled == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let n = filled.min(buf.remaining());
+                buf.put_slice(&this.read_buf[..n]);
+                if n < filled {
+                    this.read_pos = n;
+                    this.read_len = filled;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsPipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.write_buf.capacity() == 0 {
+            self.write_buf.reserve(SS_PIPE_WRITE_BUF);
+        }
+        self.write_buf.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.poll_flush_write(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.poll_flush_write(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Leave space for the destination address within the first AEAD record while
+/// coalescing reads and writes across buffered AEAD / AEAD-2022 chunks.
 struct SsStream {
-    inner: ProxyClientStream<Pipe>,
+    inner: ProxyClientStream<SsPipe>,
     first_write: bool,
+    pending_read_err: Option<io::Error>,
+}
+
+impl SsStream {
+    fn new(pipe: Pipe, cfg: &ServerConfig, addr: Address) -> Self {
+        Self {
+            inner: ProxyClientStream::from_stream(
+                Context::new_shared(ServerType::Local),
+                SsPipe::new(pipe),
+                cfg,
+                addr,
+            ),
+            first_write: true,
+            pending_read_err: None,
+        }
+    }
 }
 
 impl AsyncRead for SsStream {
@@ -507,7 +660,43 @@ impl AsyncRead for SsStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        if let Some(err) = self.pending_read_err.take() {
+            return Poll::Ready(Err(err));
+        }
+        if self.inner.get_ref().has_pending_write() {
+            if let Poll::Ready(Err(e)) = self.inner.get_mut().poll_flush_write(cx) {
+                return Poll::Ready(Err(e));
+            }
+        }
+        let start = buf.filled().len();
+        loop {
+            let before = buf.filled().len();
+            match Pin::new(&mut self.inner).poll_read(cx, buf) {
+                Poll::Pending => {
+                    return if buf.filled().len() > start {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    };
+                }
+                Poll::Ready(Err(e)) => {
+                    if buf.filled().len() > start {
+                        self.pending_read_err = Some(e);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {
+                    let added = buf.filled().len() - before;
+                    if added == 0
+                        || buf.remaining() < 16384
+                        || !self.inner.get_ref().has_buffered_read()
+                    {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -517,16 +706,52 @@ impl AsyncWrite for SsStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let slice = if self.first_write && buf.len() > 16000 {
-            &buf[..16000]
-        } else {
-            buf
-        };
-        let res = Pin::new(&mut self.inner).poll_write(cx, slice);
-        if matches!(res, Poll::Ready(Ok(_))) {
-            self.first_write = false;
+        if self.inner.get_ref().has_pending_write() {
+            match self.inner.get_mut().poll_flush_write(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
         }
-        res
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(SS_WRITE_BATCH);
+        let mut written = 0;
+        while written < take {
+            let slice = if self.first_write && take - written > 16000 {
+                &buf[written..written + 16000]
+            } else {
+                &buf[written..take]
+            };
+            match Pin::new(&mut self.inner).poll_write(cx, slice) {
+                Poll::Ready(Ok(n)) => {
+                    self.first_write = false;
+                    if n == 0 {
+                        break;
+                    }
+                    written += n;
+                }
+                Poll::Ready(Err(e)) => {
+                    return if written > 0 {
+                        Poll::Ready(Ok(written))
+                    } else {
+                        Poll::Ready(Err(e))
+                    };
+                }
+                Poll::Pending => {
+                    return if written > 0 {
+                        Poll::Ready(Ok(written))
+                    } else {
+                        Poll::Pending
+                    };
+                }
+            }
+        }
+        match self.inner.get_mut().poll_flush_write(cx) {
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(written)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
@@ -540,15 +765,7 @@ pub async fn connect(mut pipe: Pipe, n: &Value, d: &Endpoint) -> io::Result<Pipe
     match n["type"].as_str() {
         Some("ss") => {
             let (cfg, addr) = ss(n, d)?;
-            Ok(Box::new(SsStream {
-                inner: ProxyClientStream::from_stream(
-                    Context::new_shared(ServerType::Local),
-                    pipe,
-                    &cfg,
-                    addr,
-                ),
-                first_write: true,
-            }))
+            Ok(Box::new(SsStream::new(pipe, &cfg, addr)))
         }
         Some("trojan") => {
             let pass = n["password"].as_str().ok_or_else(bad)?;
@@ -592,6 +809,8 @@ pub async fn connect(mut pipe: Pipe, n: &Value, d: &Endpoint) -> io::Result<Pipe
 pub(crate) struct VmessUdpTx {
     writer: tokio::io::WriteHalf<Pipe>,
     encoder: vm::ChunkEncoder,
+    pending_head: Option<Vec<u8>>,
+    chunk_tmp: Vec<u8>,
     out: Vec<u8>,
 }
 
@@ -712,7 +931,7 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                     })
                 }
                 Some("vmess") => {
-                    let mut pipe = open_node_idx(c, Some(i), n).await?;
+                    let pipe = open_node_idx(c, Some(i), n).await?;
                     let dest = match d.host.parse() {
                         Ok(ip) => marmo_net::Endpoint::from_ip(ip, d.port),
                         Err(_) => {
@@ -722,7 +941,6 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                     let uuid =
                         vl::Uuid::parse(n["uuid"].as_str().ok_or_else(bad)?).map_err(|_| bad())?;
                     let (head, req) = vm_request(n, &uuid, &dest, vm::COMMAND_UDP)?;
-                    pipe.write_all(&head).await?;
                     let encoder = vm::ChunkEncoder::new(
                         req.security,
                         &req.body_key,
@@ -735,6 +953,8 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                         tokio::sync::Mutex::new(VmessUdpTx {
                             writer: w,
                             encoder,
+                            pending_head: Some(head),
+                            chunk_tmp: Vec::with_capacity(2048),
                             out: Vec::with_capacity(2048),
                         }),
                         tokio::sync::Mutex::new(VmessUdpRx {
@@ -758,6 +978,7 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                     let mut head = [0; vl::REQUEST_HEADER_MAX];
                     let len = vl::encode_request(&uuid, &dest, 2, &mut head).map_err(|_| bad())?;
                     pipe.write_all(&head[..len]).await?;
+                    pipe.flush().await?;
                     let vless_pipe: Pipe = Box::new(VlessStream::new(pipe));
                     let (r, w) = tokio::io::split(vless_pipe);
                     Ok(Datagram::Stream(
@@ -855,9 +1076,19 @@ impl Datagram {
                 let VmessUdpTx {
                     writer,
                     encoder,
+                    pending_head,
+                    chunk_tmp,
                     out,
                 } = &mut *tx;
-                encoder.encode(data, out).map_err(|_| bad())?;
+                if let Some(head) = pending_head.take() {
+                    encoder.encode(data, chunk_tmp).map_err(|_| bad())?;
+                    out.clear();
+                    out.reserve(head.len() + chunk_tmp.len());
+                    out.extend_from_slice(&head);
+                    out.extend_from_slice(chunk_tmp);
+                } else {
+                    encoder.encode(data, out).map_err(|_| bad())?;
+                }
                 writer.write_all(out).await?;
                 writer.flush().await?;
             }
@@ -916,19 +1147,18 @@ impl Datagram {
                     buf: raw,
                 } = &mut *rx;
                 if decoder.is_none() {
-                    raw.clear();
-                    loop {
+                    let consumed = loop {
                         match vm::response_progress(raw, req) {
-                            vm::ResponseProgress::Complete { .. } => break,
+                            vm::ResponseProgress::Complete { consumed } => break consumed,
                             vm::ResponseProgress::NeedMore { needed } => {
                                 extend_buf(reader, raw, needed).await?;
                             }
                             _ => return Err(bad()),
                         }
-                    }
+                    };
                     let (key, iv) = vm::response_keys(&req.body_key, &req.body_iv);
                     *decoder = Some(vm::ChunkDecoder::new(req.security, &key, &iv, req.option));
-                    raw.clear();
+                    raw.drain(..consumed);
                 }
                 let dec = decoder.as_mut().unwrap();
                 loop {
@@ -936,8 +1166,8 @@ impl Datagram {
                         vm::ChunkProgress::NeedMore { needed } => {
                             extend_buf(reader, raw, needed).await?;
                         }
-                        vm::ChunkProgress::Complete { data, .. } => {
-                            raw.clear();
+                        vm::ChunkProgress::Complete { consumed, data } => {
+                            raw.drain(..consumed);
                             if data.is_empty() {
                                 return Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
@@ -1090,5 +1320,189 @@ mod tests {
         let mut out = Vec::new();
         s.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"payload-ok");
+    }
+
+    #[tokio::test]
+    async fn ss_stream_coalesces_aead_and_2022_round_trip() {
+        use shadowsocks::relay::tcprelay::proxy_stream::ProxyServerStream;
+        let cases = [
+            ("aes-256-gcm", "test-secret-password".to_string()),
+            (
+                "2022-blake3-aes-128-gcm",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x42u8; 16]),
+            ),
+        ];
+        for (method, password) in cases {
+            let (local, server_io) = tokio::io::duplex(257);
+            let cfg = ServerConfig::new(
+                ("127.0.0.1", 8388),
+                password,
+                method.parse::<CipherKind>().unwrap(),
+            )
+            .unwrap();
+            let addr = Address::SocketAddress("127.0.0.1:443".parse().unwrap());
+            let client = SsStream::new(Box::new(local), &cfg, addr.clone());
+            let (mut cr, mut cw) = tokio::io::split(client);
+            let payload: Vec<u8> = (0..(131072 + 123)).map(|i| (i % 251) as u8).collect();
+            let send_buf = payload.clone();
+            let send = async move {
+                // Force a 65536-byte write (> 65535 SS-2022 limit) plus remainder.
+                cw.write_all(&send_buf[..65536]).await.unwrap();
+                cw.write_all(&send_buf[65536..]).await.unwrap();
+                cw.shutdown().await.unwrap();
+            };
+            let recv = async {
+                let mut got = Vec::with_capacity(payload.len());
+                cr.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, payload);
+            };
+            let serve = async {
+                let mut srv = ProxyServerStream::from_stream(
+                    Context::new_shared(ServerType::Server),
+                    server_io,
+                    cfg.method(),
+                    cfg.key(),
+                );
+                let target = srv.handshake().await.unwrap();
+                assert_eq!(target, addr);
+                let mut buf = vec![0u8; 16384];
+                loop {
+                    let n = srv.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        srv.shutdown().await.unwrap();
+                        break;
+                    }
+                    srv.write_all(&buf[..n]).await.unwrap();
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(serve, send, recv);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn vmess_udp_coalesces_header_and_round_trips_independent_server() {
+        let uuid = vl::Uuid::parse("00000000-0000-4000-8000-000000000002").unwrap();
+        let key = vm::CmdKey::derive(&uuid);
+        let target = marmo_net::Endpoint::from_ip("127.0.0.1".parse().unwrap(), 5353);
+        for session_idx in 0..100u32 {
+            let (local, mut server) = tokio::io::duplex(257);
+            let (head, req) =
+                vm_request(&serde_json::json!({"cipher": "aes-128-gcm"}), &uuid, &target, vm::COMMAND_UDP)
+                    .unwrap();
+            let encoder = vm::ChunkEncoder::new(
+                req.security,
+                &req.body_key,
+                &req.body_iv,
+                req.option,
+                random().unwrap(),
+            );
+            let (r, w) = tokio::io::split(Box::new(local) as Pipe);
+            let dgram = Datagram::VmessUdp(
+                tokio::sync::Mutex::new(VmessUdpTx {
+                    writer: w,
+                    encoder,
+                    pending_head: Some(head),
+                    chunk_tmp: Vec::with_capacity(2048),
+                    out: Vec::with_capacity(2048),
+                }),
+                tokio::sync::Mutex::new(VmessUdpRx {
+                    reader: BufReader::with_capacity(8192, r),
+                    req,
+                    decoder: None,
+                    buf: Vec::with_capacity(2048),
+                }),
+            );
+            let packets = [
+                format!("pkt-first-{session_idx}-{}", "a".repeat(900)).into_bytes(),
+                format!("pkt-second-{session_idx}-{}", "b".repeat(400)).into_bytes(),
+            ];
+            let serve = async {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 64];
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let parsed = loop {
+                    let n = server.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&tmp[..n]);
+                    match vm::request_progress(&raw, &key, now) {
+                        vm::RequestProgress::Complete(r) => break r,
+                        vm::RequestProgress::NeedMore => continue,
+                        other => panic!("unexpected vmess udp request state: {other:?}"),
+                    }
+                };
+                assert_eq!(parsed.command, vm::COMMAND_UDP);
+                // Re-read how many bytes the request header consumed by finding the
+                // exact prefix that completes `request_progress`.
+                let head_len = (1..=raw.len())
+                    .find(|&i| matches!(vm::request_progress(&raw[..i], &key, now), vm::RequestProgress::Complete(_)))
+                    .unwrap();
+                // Coalesced write guarantees chunk bytes arrive right alongside the header.
+                let mut tail = raw.split_off(head_len);
+                let mut dec = vm::ChunkDecoder::new(
+                    parsed.security,
+                    &parsed.body_key,
+                    &parsed.body_iv,
+                    parsed.option,
+                );
+                let (rk, riv) = vm::response_keys(&parsed.body_key, &parsed.body_iv);
+                let mut enc = vm::ChunkEncoder::new(
+                    parsed.security,
+                    &rk,
+                    &riv,
+                    parsed.option,
+                    random().unwrap(),
+                );
+                let mut resp = [0u8; 128];
+                let rlen = vm::encode_response(&parsed, &mut resp).unwrap();
+                let mut sent_header = false;
+                let mut out = Vec::new();
+                for _ in 0..2 {
+                    let data = loop {
+                        match dec.progress(&tail).unwrap() {
+                            vm::ChunkProgress::NeedMore { needed } => {
+                                extend_buf(&mut server, &mut tail, needed).await.unwrap();
+                            }
+                            vm::ChunkProgress::Complete { consumed, data } => {
+                                tail.drain(..consumed);
+                                break data;
+                            }
+                        }
+                    };
+                    enc.encode(&data, &mut out).unwrap();
+                    if !sent_header {
+                        // Send response header + first chunk together, split across small writes.
+                        let mut combined = Vec::with_capacity(rlen + out.len());
+                        combined.extend_from_slice(&resp[..rlen]);
+                        combined.extend_from_slice(&out);
+                        for part in combined.chunks(17) {
+                            server.write_all(part).await.unwrap();
+                        }
+                        sent_header = true;
+                    } else {
+                        server.write_all(&out).await.unwrap();
+                    }
+                }
+            };
+            let client_task = async {
+                let mut buf = vec![0u8; 4096];
+                for pkt in &packets {
+                    dgram.send(pkt).await.unwrap();
+                    let n = dgram.recv(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], pkt.as_slice());
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve, client_task);
+            })
+            .await
+            .unwrap();
+        }
     }
 }

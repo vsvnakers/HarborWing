@@ -11,6 +11,7 @@
 <div class="brand-text"><strong>HarborWing</strong><small id="brandState">准备就绪</small></div>
 </div>
 <nav id="nav"></nav>
+<div id="railCard" class="rail-card" aria-live="polite"></div>
 <div class="foot"><button data-page="settings" id="settingsLink"></button><div id="trayInfo"></div></div>
 </aside>
 <main>
@@ -21,13 +22,13 @@
 <article class="hero">
 <svg class="waves" viewBox="0 0 600 220" preserveAspectRatio="none" aria-hidden="true" id="waves"></svg>
 <div class="hero-copy">
-<div class="eyeline"><span class="lamp"></span><span id="online">连接中</span><span id="clock"></span></div>
+<div class="eyeline"><span class="lamp"></span><span id="online">连接中</span><span id="clock"></span><span id="heroDelay" class="hero-delay" hidden></span></div>
 <h2 id="active">跟随系统</h2><div id="route"></div>
 <div class="heroBottom"><button data-do="copy" id="local"></button><button data-do="mode" id="modeBtn"></button><button data-do="importSystem" id="importSysBtn" hidden></button><button data-do="rotate" id="rotateBtn" hidden></button><button data-do="diagnose" id="diagnoseBtn"></button></div>
 </div>
 <button class="power" data-do="toggle" id="power" title="启动或停止代理"></button>
 </article>
-<article class="quick"><h3>快速设置</h3><div id="switches"></div></article>
+<article class="quick"><div class="row"><h3>快速设置</h3><span class="small right" id="policyHint"></span></div><div id="policyBar" class="seg-bar" role="group" aria-label="默认出口策略"></div><div id="switches"></div></article>
 </div>
 <div class="split">
 <article class="traffic"><div class="row"><h3>实时流量</h3><div class="small right">最近 60 秒</div></div>
@@ -39,12 +40,17 @@
 <article class="recent"><div class="row"><h3>最近活动</h3><button data-page="logs" class="bare right">全部日志 ↗</button></div><div id="last"></div></article>
 </section>
 <section hidden id="nodes">
-<article class="channels-card">
-<div class="row wrap"><h3>专用分流频道</h3><span class="small">为 Gemini、ChatGPT、Claude 或自定义网站单独指定地区或具体节点（双内核通用）</span><button data-do="addChannel" class="right">＋ 自定义频道</button></div>
+<article class="channels-card" id="channelsCard">
+<div class="row wrap"><h3>专用分流频道</h3><span id="channelBadge" class="tag"></span><span class="small">为 Gemini、ChatGPT、Claude 或自定义网站单独指定地区或具体节点</span><button data-do="addChannel" class="right">＋ 自定义频道</button><button id="channelToggle" class="bare ch-collapse" data-do="toggleChannelsBox" aria-expanded="true"></button></div>
 <div id="channelGrid" class="channel-grid"></div>
 </article>
+<div class="nodes-bar">
 <div class="row wrap"><input id="query" placeholder="搜索节点、地址或协议    Ctrl + F" type="search"><select id="speedArea" aria-label="按节点名称识别地区" title="根据节点名称识别地区，可结合地址搜索"><option value="">全部地区</option></select><select id="sort"><option>默认顺序</option><option>延迟优先</option><option>按名称</option></select>
+<button id="densityBtn" type="button" class="icon-btn" data-do="density" title="切换卡片紧凑度"></button>
 <button id="speedButton" data-do="speed" class="right probe" aria-label="全部测速"></button><button data-do="fast">选最快</button><button class="primary" data-page="subs">＋ 添加节点</button></div>
+<div id="regionChips" class="region-chips" role="tablist" aria-label="按地区快速筛选"></div>
+<div id="probeBar" class="probe-bar" hidden><i id="probeBarFill"></i></div>
+</div>
 <p id="nodeCount"></p><div id="nodeGrid" class="grid"></div>
 </section>
 <section hidden id="subs">
@@ -60,6 +66,7 @@
 </article><article><h3>已保存的订阅</h3><p>自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
 <section hidden id="connections">
 <div class="row wrap"><input type="search" id="filter" placeholder="进程、目标、规则或出口"><label class="check"><input type="checkbox" id="group">按进程汇总</label><button id="pause" data-do="pause">暂停更新</button></div>
+<div id="connStats" class="conn-stats"></div>
 <p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></section>
 <section hidden id="rules">
 <article class="preset-card"><div class="row wrap"><h3>小白一键分流方案</h3><span class="small">不知道怎么写规则？选一套常用方案，一键配置并立即生效</span></div>
@@ -78,7 +85,7 @@
 <button data-do="ruleSet">检查并追加到草稿</button></details>
 <p id="matched"></p><div id="ruleList"></div><details><summary>批量编辑规则文本</summary><textarea rows="6" id="raw"></textarea></details></article>
 <article><div class="row wrap"><h3>远程规则集（自动更新）与完整 Geo 数据库</h3><button class="right" data-do="geoUpdate">更新文本库</button><button data-do="geoDat">下载 / 更新完整 DAT 库</button><button class="primary" data-do="addRuleSource">＋ 添加远程规则集</button></div>
-<p>远程规则默认每 24 小时更新。完整 DAT 库从 GitHub 下载并校验，保存在本机。Rust 内核优先使用同名 DAT 标签，例如 <code>geoip:us</code>、<code>geosite:github</code>。更新会重启正在运行的 Rust 内核。</p></p>
+<p>远程规则默认每 24 小时更新。完整 DAT 库从 GitHub 下载并校验，保存在本机。Rust 内核优先使用同名 DAT 标签，例如 <code>geoip:us</code>、<code>geosite:github</code>。更新会重启正在运行的 Rust 内核。</p>
 <div id="geoStatusList" class="row wrap" style="margin:8px 0 12px"></div>
 <div id="ruleSourceList"></div></article></section>
 <section hidden id="apps">

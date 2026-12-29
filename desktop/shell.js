@@ -13,6 +13,12 @@ if(macDesktop){
 }
 const actions={DIRECT:'直连',BLOCK:'拦截',PROXY:'代理'};
 const regionNames={HK:'香港',TW:'台湾',JP:'日本',SG:'新加坡',US:'美国',UK:'英国',KR:'韩国',DE:'德国',CA:'加拿大',AU:'澳大利亚',EU:'欧洲'};
+const regionFlags={HK:'🇭🇰',TW:'🇹🇼',JP:'🇯🇵',SG:'🇸🇬',US:'🇺🇸',UK:'🇬🇧',KR:'🇰🇷',DE:'🇩🇪',CA:'🇨🇦',AU:'🇦🇺',EU:'🇪🇺'};
+const prefGet=(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:v}catch{return d}};
+const prefSet=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
+let compactNodes=prefGet('hw_compact_nodes','0')==='1';
+let channelsCollapsed=prefGet('hw_ch_collapsed','0')==='1';
+let liveRates={up:0,down:0};
 const channelTemplates=[
  ['YouTube 流媒体','youtube.com\nyoutu.be\ngooglevideo.com\nytimg.com'],
  ['GitHub 开发者','github.com\ngithubusercontent.com\ngithubassets.com\nnpmjs.org\npypi.org'],
@@ -228,26 +234,67 @@ function drawLogs(){
  $('last').innerHTML=lines.slice(0,3).join('')||'<p>暂无运行记录</p>';
  $('logList').innerHTML=lines.join('')||'<p>暂无运行记录</p>';
 }
+function smoothPath(pts,top,bottom){
+ if(pts.length<2)return '';
+ const clamp=v=>Math.max(top,Math.min(bottom,v));
+ let d='M'+pts[0][0].toFixed(1)+' '+pts[0][1].toFixed(1);
+ for(let i=0;i<pts.length-1;i++){
+  const p0=pts[Math.max(0,i-1)],p1=pts[i],p2=pts[i+1],p3=pts[Math.min(pts.length-1,i+2)];
+  const cp1x=p1[0]+(p2[0]-p0[0])/6,cp1y=clamp(p1[1]+(p2[1]-p0[1])/6);
+  const cp2x=p2[0]-(p3[0]-p1[0])/6,cp2y=clamp(p2[1]-(p3[1]-p1[1])/6);
+  d+=' C'+cp1x.toFixed(1)+' '+cp1y.toFixed(1)+','+cp2x.toFixed(1)+' '+cp2y.toFixed(1)+','+p2[0].toFixed(1)+' '+p2[1].toFixed(1);
+ }
+ return d;
+}
 function plot(){
  const w=$('plot').clientWidth,h=$('plot').clientHeight;
  if(w<100||h<50)return;
  const left=55,end=w-9,bottom=h-23,top=10;
- const max=Math.max(1024,...history.flatMap(s=>[s.down,s.up]))*1.1;
+ const max=Math.max(1024,...history.flatMap(s=>[s.down,s.up]))*1.12;
  const x=t=>end-(end-left)*t/60,y=v=>bottom-(bottom-top)*v/max;
  let output='';
  for(const v of [0,max/2,max]){
-    output+='<text x="0" y="'+(y(v)+4)+'">'+fmt(v)+'</text><path d="M'+left+' '+y(v)+'H'+end+'" stroke="var(--line)" stroke-dasharray="4 4"/>';
+    output+='<text x="0" y="'+(y(v)+4)+'">'+fmt(v)+'</text><path d="M'+left+' '+y(v).toFixed(1)+'H'+end+'" stroke="var(--line)" stroke-opacity=".65" stroke-dasharray="3 4"/>';
  }
- for(const t of [60,45,30,15,0])output+='<text text-anchor="middle" x="'+x(t)+'" y="'+(h-3)+'">'+(t?'-'+t+'s':'现在')+'</text>';
+ for(const t of [60,45,30,15,0])output+='<text text-anchor="middle" x="'+x(t).toFixed(1)+'" y="'+(h-3)+'">'+(t?'-'+t+'s':'现在')+'</text>';
  for(const [k,c] of [['down','var(--blue)'],['up','var(--aqua)']]){
     if(!history.length)continue;
     const points=history.map(s=>[x(history.at(-1).at-s.at),y(s[k])]);
-    const path='M'+points.map(p=>p.join(' ')).join(' L');
-    output+='<defs><linearGradient id="g'+k+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+c+'" stop-opacity=".22"/><stop offset="1" stop-color="'+c+'" stop-opacity=".01"/></linearGradient></defs>';
-    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0]+'Z" fill="url(#g'+k+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="2.3" stroke-linejoin="round" fill="none"/>';
-    output+='<circle cx="'+end+'" cy="'+points.at(-1)[1]+'" fill="'+c+'" r="3.5"/>';
+    const path=smoothPath(points,top,bottom);
+    output+='<defs><linearGradient id="g'+k+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+c+'" stop-opacity=".26"/><stop offset=".85" stop-color="'+c+'" stop-opacity=".03"/><stop offset="1" stop-color="'+c+'" stop-opacity="0"/></linearGradient></defs>';
+    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#g'+k+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
+    const last=points.at(-1);
+    output+='<circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity=".25" r="7"/><circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" r="3.5"/>';
  }
  $('plot').innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="过去六十秒的上传与下载曲线">'+output+'</svg>';
+}
+function drawRailCard(){
+ const el=$('railCard');if(!el)return;
+ const rust=state.engine==='rust';
+ const port=state.port||state.preferredPort||7890;
+ el.className='rail-card '+(state.running?'is-on':'');
+ el.innerHTML='<div class="rail-top"><span class="rail-dot"></span><strong>'+(rust?'HarborWing Core':'Mihomo')+'</strong><span class="rail-port">:'+(port)+'</span></div>'
+  +'<div class="rail-rates"><span><b>↓</b> '+esc(fmt(liveRates.down,true))+'</span><span><b>↑</b> '+esc(fmt(liveRates.up,true))+'</span></div>';
+}
+function updateHeroDelay(){
+ const el=$('heroDelay');if(!el)return;
+ const active=state.active;
+ const show=state.running&&state.mode!=='follow'&&state.default==='PROXY'&&active>=0&&active<state.nodes.length;
+ const d=show?state.delays[active]:undefined;
+ if(!show||!(d>0||d===-1)){el.hidden=true;return;}
+ el.hidden=false;
+ el.className='hero-delay '+(d>0?(d<120?'fast':d<280?'mid':'slow'):'slow');
+ el.textContent=d>0?(d+' ms'):'超时';
+}
+function drawPolicyBar(){
+ const bar=$('policyBar'),hint=$('policyHint');if(!bar)return;
+ const follow=state.mode==='follow';
+ const items=[['PROXY','默认代理','未命中规则走代理'],['DIRECT','默认直连','仅命中规则走代理'],['BLOCK','默认拦截','未命中规则拦截']];
+ bar.innerHTML=items.map(([val,lbl,tip])=>{
+  const active=!follow&&state.default===val;
+  return '<button type="button" class="seg-btn '+(active?'active':'')+'" data-do="quickPolicy" data-arg="'+val+'" title="'+(follow?'跟随系统模式下由原机代理决定':tip)+'" '+(state.busy||follow?'disabled':'')+'>'+lbl+'</button>';
+ }).join('');
+ if(hint)hint.textContent=follow?'跟随系统':actions[state.default]||'';
 }
 function stats(sample){
  data=sample;
@@ -275,12 +322,14 @@ function stats(sample){
  const dt=oldSample?sample.at-oldSample.at:0;
  const delta=k=>dt>0?Math.max(0,(sample[k]-oldSample[k])/dt):0;
  const up=delta('up'),down=delta('down');
+ liveRates={up,down};
  history.push({at:sample.at,up,down});
  history=history.filter(h=>sample.at-h.at<=60);oldSample=sample;
  $('rates').innerHTML=[['down','下载',down],['up','上传',up]].map(([k,title,n])=>{
    const [v,u]=display(n,true);return '<div class="rate"><span>'+icon(k,15)+title+'</span><b>'+v+'</b><small>'+u+'</small></div>'
  }).join('');
  $('totals').innerHTML=[['connections','活跃连接',sample.count],['down','累计下载',fmt(sample.down)],['up','累计上传',fmt(sample.up)],['nodes','可选节点',state.nodes.length]].map(([glyph,title,n])=>'<div class="item"><i>'+icon(glyph,17)+'</i>'+title+'<b>'+n+'</b></div>').join('');
+ drawRailCard();
  plot();if(page==='connections'&&!pause)drawConnections();
 }
 function drawPowerDial(on,busy=false){
@@ -390,7 +439,7 @@ function render(){
  if(gs)gs.innerHTML=(s.geoStatus||[]).map(g=>'<span class="tag '+(g.installed?'green':'')+'">'+esc(g.label)+' · '+(g.installed?(g.count.toLocaleString('zh-CN')+' 条'):'内置精简版')+'</span>').join('');
  const rsl=$('ruleSourceList');
  if(rsl)rsl.innerHTML=(s.ruleSources||[]).map(r=>'<div class="item wrap"><span class="'+(r.enabled?'tag green':'tag')+'">'+esc(actionLabel(r.action)||r.action)+'</span><span><strong>'+esc(r.name)+'</strong><br><small>'+esc(r.domain)+' · '+r.count+' 条'+(r.updated?' · '+new Date(r.updated*1000).toLocaleString():'')+'</small></span><button class="right" data-do="rsToggle" data-arg="'+esc(r.id)+'">'+(r.enabled?'已启用':'已停用')+'</button><button data-do="rsAuto" data-arg="'+esc(r.id)+'">'+(r.auto?'24h自动更新':'手动')+'</button><button data-do="rsRefresh" data-arg="'+esc(r.id)+'">更新</button><button class="bare" data-do="rsRemove" data-arg="'+esc(r.id)+'">删除</button></div>').join('')||'<p class="small">暂无远程规则集订阅。点击右上角「＋ 添加远程规则集」即可添加自动更新规则源。</p>';
- portHint();regionChoices();
+ portHint();regionChoices();drawPolicyBar();updateHeroDelay();drawRailCard();
  paintTheme();applyAppearance();fillActionSelect();clock();drawChannels();drawNodes();drawApps();drawLogs();
 }
 const channelGlyphs={gemini:'spark',openai:'chat',claude:'brain',ai:'layers'};
@@ -440,8 +489,20 @@ function fillActionSelect(){
  if(![...sel.options].some(o=>o.value===prev))sel.value='BLOCK';
 }
 function drawChannels(){
- const grid=$('channelGrid');if(!grid)return;
+ const grid=$('channelGrid'),card=$('channelsCard'),badge=$('channelBadge'),tog=$('channelToggle');
+ if(!grid)return;
  const chs=state.channels||[];
+ const enabledCount=chs.filter(c=>c.enabled).length;
+ if(badge){
+  badge.textContent=enabledCount?('已启用 '+enabledCount+' / '+chs.length):('共 '+chs.length+' 个频道');
+  badge.className='tag '+(enabledCount?'green':'');
+ }
+ if(card)card.classList.toggle('is-collapsed',channelsCollapsed);
+ if(tog){
+  tog.setAttribute('aria-expanded',String(!channelsCollapsed));
+  tog.innerHTML=(channelsCollapsed?'展开':'收起')+icon('chevron',15);
+ }
+ grid.hidden=channelsCollapsed;
  grid.innerHTML=chs.map(c=>{
    const glyph=channelGlyphs[c.preset]||'rules';
    const on=!!c.enabled;
@@ -478,12 +539,42 @@ function delayClass(d){
  return 'delay-pill '+(d>0?(d<120?'fast':d<280?'mid':'slow'):d===-1?'slow':'');
 }
 function delayText(d){return d>0?d+' ms':d===-1?'超时':''}
+function protoClass(t){
+ const k=String(t||'').toLowerCase();
+ if(k==='vless')return 'proto-vless';
+ if(k==='vmess')return 'proto-vmess';
+ if(k==='ss')return 'proto-ss';
+ if(k==='hysteria2')return 'proto-hy2';
+ if(k==='trojan')return 'proto-trojan';
+ return 'proto-http';
+}
+function updateProbeBar(){
+ const bar=$('probeBar'),fill=$('probeBarFill');if(!bar||!fill)return;
+ bar.hidden=!state.testing;
+ if(state.testing){
+  const pct=state.speedTotal>0?Math.min(100,Math.max(4,Math.round((state.speedDone/state.speedTotal)*100))):12;
+  fill.style.width=pct+'%';
+ }
+}
+function drawRegionChips(){
+ const wrap=$('regionChips');if(!wrap)return;
+ const regs=state.regions||[];
+ if(!regs.length){wrap.hidden=true;wrap.innerHTML='';return;}
+ wrap.hidden=false;
+ const cur=$('speedArea').value;
+ const chips=[['','全部',state.nodes.length,'🌐'],...regs.map(r=>[r.code,r.label,r.indices.length,regionFlags[r.code]||''])];
+ wrap.innerHTML=chips.map(([code,label,cnt,flag])=>'<button type="button" role="tab" aria-selected="'+(cur===code)+'" class="region-chip '+(cur===code?'active':'')+'" data-do="pickRegion" data-arg="'+esc(code)+'">'+(flag?'<span class="r-flag">'+flag+'</span>':'')+'<span>'+esc(label)+'</span><em>'+cnt+'</em></button>').join('');
+}
 function updateDelay(m){
  state.delays[m.index]=m.delay;
  state.speedDone=m.speedDone;
+ if(m.index===state.active)updateHeroDelay();
+ updateProbeBar();
  if(page!=='nodes')return;
  const pill=$('nodeDelay'+m.index);
  if(pill){pill.textContent=delayText(m.delay);pill.className=delayClass(m.delay)}
+ const sig=$('nodeSig'+m.index);
+ if(sig)sig.innerHTML=signalBars(m.delay);
  $('nodeCount').textContent=progressText();
 }
 function progressText(){
@@ -511,18 +602,34 @@ function drawNodes(){
  probe.classList.toggle('is-running',state.testing);
  probe.innerHTML=icon(state.testing?'probeStop':'bolt',21);
  probe.disabled=!state.testing&&!list.length;
- $('nodeCount').textContent=state.testing?progressText():'显示 '+list.length+' / '+state.nodes.length+'　·　选择节点将启用 PROXY 默认出口，必要时会重连';
- $('nodeGrid').innerHTML=list.map(n=>{
+ const db=$('densityBtn');
+ if(db){
+  db.innerHTML=icon(compactNodes?'grid':'compact',17);
+  db.title=compactNodes?'切换为标准卡片视图':'切换为 Clash 紧凑网格视图';
+  db.setAttribute('aria-pressed',String(compactNodes));
+ }
+ drawRegionChips();
+ updateProbeBar();
+ $('nodeCount').textContent=state.testing?progressText():'显示 '+list.length+' / '+state.nodes.length+'　·　点击卡片即可切换出口（必要时自动重连）';
+ const grid=$('nodeGrid');
+ grid.classList.toggle('compact',compactNodes);
+ grid.innerHTML=list.map(n=>{
     const selected=n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY';
     const h=(state.nodeHealth||{})[String(n.i)];
     let stab='';
     if(h&&h.total>0){
       const sCls=h.loss===0?'fast':(h.loss<=30?'mid':'slow');
-      const sTxt=h.loss===0?'稳定 100%':(h.loss<=30?'稳定 '+(100-h.loss)+'%':'丢包 '+h.loss+'%');
-      stab='<span class="delay-pill '+sCls+'" title="最近 '+h.total+' 次探测成功 '+h.ok+' 次">'+sTxt+'</span>';
+      const sTxt=h.loss===0?'100%':(h.loss<=30?(100-h.loss)+'%':'丢包'+h.loss+'%');
+      stab='<span class="delay-pill stab-pill '+sCls+'" title="最近 '+h.total+' 次探测成功 '+h.ok+' 次">'+sTxt+'</span>';
     }
-    const testButton='<button type="button" class="probe" data-do="testOne" data-i="'+n.i+'" aria-label="测试此节点延迟"'+(state.testing?' disabled':'')+'>'+icon('bolt',17)+'</button>';
-    return '<article class="node '+(selected?'selected':'')+'"><div class="row"><span class="tag">'+esc(n.type.toUpperCase())+'</span><span class="right row probe-results">'+stab+'<span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3><span class="small">'+esc(n.server)+':'+n.port+'</span>'+(n.rustIssue?'<small class="rust-warning">Rust · '+esc(n.rustIssue)+'</small>':'')+'<div class="row wrap">'+btn('select',selected?'当前出口':'使用',selected?'primary':'',n.i)+btn('rename','改名','bare right',n.i)+btn('remove','移除','bare',n.i)+'</div></article>';
+    const testButton='<button type="button" class="probe" data-do="testOne" data-i="'+n.i+'" aria-label="测试此节点延迟"'+(state.testing?' disabled':'')+'>'+icon('bolt',16)+'</button>';
+    const tools='<span class="node-tools"><button type="button" class="mini-icon" data-do="rename" data-i="'+n.i+'" title="重命名节点" aria-label="重命名节点">'+icon('edit',14)+'</button><button type="button" class="mini-icon danger" data-do="remove" data-i="'+n.i+'" title="移除节点" aria-label="移除节点">'+icon('trash',14)+'</button></span>';
+    const rustWarn=n.rustIssue?('<small class="rust-warning">'+(n.rustIssue.startsWith('Rust')?'':'Rust · ')+esc(n.rustIssue)+'</small>'):'';
+    return '<article class="node '+(selected?'selected':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
+      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>当前</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d)+'</span><span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div>'
+      +'<div class="row node-title-row"><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3>'+tools+'</div>'
+      +'<div class="node-meta"><span class="small">'+esc(n.server)+':'+n.port+'</span>'+rustWarn+'</div>'
+      +'</article>';
  }).join('')||empty('nodes',state.nodes.length?'无匹配节点':'尚未添加节点','支持订阅、链接或配置文件。跟随系统时无需导入节点。','<button data-page="subs" class="primary">前往导入</button>');
 }
 function connRuleTarget(r,group){
@@ -545,8 +652,9 @@ function quickBtns(target){
    +pick+'</div>';
 }
 function drawConnections(){
+ const snap=frozen||data;
  const group=$('group').checked,q=$('filter').value.toLowerCase();
- let list=(frozen||data).rows.filter(r=>[r.app,r.dest,r.rule,r.out,r.net].join(' ').toLowerCase().includes(q));
+ let list=snap.rows.filter(r=>[r.app,r.dest,r.rule,r.out,r.net].join(' ').toLowerCase().includes(q));
  if(group){
    const groups=new Map();
    for(const r of list){
@@ -555,11 +663,20 @@ function drawConnections(){
    }
    list=[...groups.values()].sort((a,b)=>b.up+b.down-a.up-a.down);
  }
- $('connHint').textContent='显示 '+list.length+' 项 · 仅统计本实例的活跃连接，最多显示 500 条。'+(pause?' 当前已暂停列表更新。':'')+((frozen||data).restricted?' 系统限制读取进程表，仅显示内核能识别的进程。':'');
+ const cs=$('connStats');
+ if(cs){
+  cs.innerHTML=[['活跃连接',snap.count,'connections'],['累计下载',fmt(snap.down),'down'],['累计上传',fmt(snap.up),'up']].map(([lbl,val,g])=>'<div class="conn-kpi"><i>'+icon(g,15)+'</i><span>'+lbl+'</span><b>'+esc(val)+'</b></div>').join('');
+ }
+ $('connHint').textContent='显示 '+list.length+' 项 · 仅统计本实例的活跃连接，最多显示 500 条。'+(pause?' 当前已暂停列表更新。':'')+(snap.restricted?' 系统限制读取进程表，仅显示内核能识别的进程。':'');
  $('columns').innerHTML='<tr>'+(group?['进程','连接数','上传','下载','一键规则']:['进程','目标地址','协议','出口','规则','上传','下载','一键规则']).map(v=>'<th>'+v+'</th>').join('')+'</tr>';
  $('connectionsList').innerHTML=list.map(r=>{
-   const cells=(group?[r.app,r.count,fmt(r.up),fmt(r.down)]:[r.app,r.dest,r.net,r.out,r.rule,fmt(r.up),fmt(r.down)]).map(v=>'<td>'+esc(v)+'</td>').join('');
-   return '<tr>'+cells+'<td>'+quickBtns(connRuleTarget(r,group))+'</td></tr>';
+   if(group){
+     return '<tr><td class="cell-clip" title="'+esc(r.app)+'">'+esc(r.app)+'</td><td class="cell-num">'+esc(r.count)+'</td><td class="cell-num">'+esc(fmt(r.up))+'</td><td class="cell-num">'+esc(fmt(r.down))+'</td><td class="cell-fit">'+quickBtns(connRuleTarget(r,group))+'</td></tr>';
+   }
+   const netCls=String(r.net||'').toUpperCase()==='UDP'?'tag amber':'tag';
+   const outUp=String(r.out||'').toUpperCase();
+   const outCls=outUp==='DIRECT'?'tag green':outUp==='REJECT'||outUp==='BLOCK'?'tag bad-tag':'tag route-node';
+   return '<tr><td class="cell-clip" title="'+esc(r.app)+'">'+esc(r.app)+'</td><td class="cell-clip" title="'+esc(r.dest)+'">'+esc(r.dest)+'</td><td class="cell-fit"><span class="'+netCls+'">'+esc(r.net)+'</span></td><td class="cell-fit"><span class="'+outCls+'">'+esc(r.out)+'</span></td><td class="cell-clip" title="'+esc(r.rule)+'">'+esc(r.rule)+'</td><td class="cell-num">'+esc(fmt(r.up))+'</td><td class="cell-num">'+esc(fmt(r.down))+'</td><td class="cell-fit">'+quickBtns(connRuleTarget(r,group))+'</td></tr>';
  }).join('');
  $('noConnections').innerHTML=list.length?'':empty('connections','暂无匹配的活跃连接','将应用代理设置为顶部显示的本地端口后，连接会出现在这里。');
 }
@@ -685,6 +802,17 @@ function click(op,i){
  case 'importClientNodes':send('importClient',{id:i,saveUrl:false});break;
  case 'importClientSub':send('importClient',{id:i,saveUrl:true});break;
  case 'testOne':send('speed',{indices:[Number(i)]});break;
+ case 'pickRegion':$('speedArea').value=String(i||'');drawNodes();break;
+ case 'density':compactNodes=!compactNodes;prefSet('hw_compact_nodes',compactNodes?'1':'0');drawNodes();break;
+ case 'toggleChannelsBox':channelsCollapsed=!channelsCollapsed;prefSet('hw_ch_collapsed',channelsCollapsed?'1':'0');drawChannels();break;
+ case 'quickPolicy':{
+   if(state.busy||state.mode==='follow')break;
+   const next=String(i||'');
+   if(!actions[next]||state.default===next)break;
+   const curLines=ruleDirty?$('raw').value:(state.lines||'');
+   send('rules',{lines:curLines,default:next});
+   break;
+ }
  case 'speed':{
    if(state.testing){send('speed',{cancel:true});break}
    const region=$('speedArea').value;
@@ -841,12 +969,18 @@ function click(op,i){
  }
 }
 document.addEventListener('click',e=>{
- const b=e.target.closest('button');if(!b||b.disabled)return;
- if(b.dataset.page)go(b.dataset.page);
- if(b.dataset.do){
-   const arg=(b.dataset.do==='quickRule'||b.dataset.do==='pickRuleExit'||b.dataset.do==='toggleHostApp')?{action:b.dataset.act,target:b.dataset.target??b.dataset.arg}:(b.dataset.arg??b.dataset.ch??(b.dataset.do==='choose'?b.dataset.i:Number(b.dataset.i)));
-   click(b.dataset.do,arg);
+ const b=e.target.closest('button');
+ if(b){
+  if(b.disabled)return;
+  if(b.dataset.page)go(b.dataset.page);
+  if(b.dataset.do){
+    const arg=(b.dataset.do==='quickRule'||b.dataset.do==='pickRuleExit'||b.dataset.do==='toggleHostApp')?{action:b.dataset.act,target:b.dataset.target??b.dataset.arg}:(b.dataset.arg??b.dataset.ch??(b.dataset.do==='choose'?b.dataset.i:Number(b.dataset.i)));
+    click(b.dataset.do,arg);
+  }
+  return;
  }
+ const card=e.target.closest('.node[data-select-node]');
+ if(card&&!state.busy)click('select',Number(card.dataset.selectNode));
 });
 function checkView(){
  for(const p of Object.keys(nav)){
@@ -872,6 +1006,8 @@ function checkView(){
  state.testing=true;state.speedDone=0;state.speedTotal=1;render();
  const pill=$('nodeDelay1');updateDelay({index:1,delay:42,speedDone:1});
  if(!pill||pill!==$('nodeDelay1')||pill.textContent!=='42 ms')throw Error('live delay');
+ if(!$('nodeSig1')?.querySelector('svg')||$('probeBar').hidden||!$('regionChips').querySelector('[data-do="pickRegion"]'))throw Error('clash ui');
+ click('density');if(!$('nodeGrid').classList.contains('compact'))throw Error('compact toggle');click('density');
  if($('speedButton').getAttribute('aria-label')!=='停止测速'||!$('nodeGrid').querySelector('[data-do="testOne"]').disabled||$('dnsApply').disabled)throw Error('background probe');
  $('query').value='';$('speedArea').value='';
  state=original;render();

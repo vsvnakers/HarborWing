@@ -36,7 +36,8 @@ use tokio::{
 };
 
 const MAX_ACTIVE_CONNS: usize = 2048;
-const COPY_BUF_SIZE: usize = 64 * 1024;
+// 4 * 0x3FFF (SS AEAD max chunk) and <= 0xFFFF (SS-2022 max chunk) to avoid 1-4 byte tail frames.
+const COPY_BUF_SIZE: usize = 65532;
 
 fn bad() -> io::Error {
     io::ErrorKind::InvalidData.into()
