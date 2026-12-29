@@ -1,4 +1,4 @@
-"""Publish a verified draft. Never delete tags, drafts, foreign versions or the other channel."""
+"""Publish a verified draft. Never delete stable releases, tags, drafts, foreign versions or the other channel."""
 import hashlib
 import json
 import os
@@ -23,11 +23,14 @@ def version(tag):
 
 
 def eligible(releases, tag):
+    # Only prune older prerelease (-beta.*) releases; keep all official stable releases forever.
     beta = "-beta." in tag
+    if not beta:
+        return
     for item in releases:
         old = item["tag_name"]
-        if (not item["draft"] and item["prerelease"] == beta and version(old)
-                and ("-beta." in old) == beta and version(old) < version(tag)):
+        if (not item["draft"] and item["prerelease"] and version(old)
+                and ("-beta." in old) and version(old) < version(tag)):
             yield item
 
 
