@@ -385,10 +385,7 @@ where
                 Err(e) => return Err(e),
             },
             res = remote.read(&mut rbuf) => match res {
-                Ok(0) => {
-                    c.failover.mark_bad(&d.host, active_idx);
-                    return Ok(());
-                }
+                Ok(0) => return Ok(()),
                 Ok(n) => {
                     c.failover.mark_good(&d.host, active_idx);
                     client.write_all(&rbuf[..n]).await?;

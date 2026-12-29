@@ -80,7 +80,29 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
-    if tag == "v0.6.4-beta.5":
+    if tag == "v0.6.4":
+        notes += """
+### v0.6.4 正式版更新
+
+- **Clash / FlClash 风格 19 组横向分流策略组与一体化节点点选**：
+  - 内置 19 个高频场景分组（ChatGPT、Gemini、Claude、Copilot、AI 综合、YouTube、Netflix、TikTok、Telegram、Twitter / X、WhatsApp、哔哩哔哩、抖音、Steam、GitHub、微软服务、苹果服务、谷歌服务、磁力下载），老用户配置无损补齐；
+  - 代理节点页升级为横向可滚动策略组标签栏，选中任意分组即可一键设为跟随主节点、直连、拦截、地区自动优选或直接点击节点卡片绑定出口；
+  - 流量与进程页新增可折叠「专用频道 60 秒实时流量监控」，支持一键筛选该频道活跃连接与补充域名；
+  - 分流规则页新增「小白一键分流方案」生效高亮状态与「＋ 常见游戏与平台直连」排除预设。
+- **泛化中国大陆直连体系与自动 Geo 同步**：
+  - 双内核支持未收录域名的异步 DNS 辅助 `GEOIP,CN` 归属判断（仅在未命中前置规则时按需触发，带缓存与超时兜底，`cn_smart` 预设将 `geosite:gfw` 提前避免 DNS 泄露）；
+  - 内置中国大陆主流运营商与云厂商 IPv6 网段，扩充系统联网检测、国内 CDN、验证码/支付风控及游戏平台内置直连；
+  - Geo 规则库支持 jsDelivr 双 CDN 镜像兜底与 7 天后台静默自动同步；新用户首次导入自动初始化为智能直连方案；TUN 模式补齐 `fake-ip-filter`。
+- **网页偶发 `ERR_CONNECTION_RESET` 握手无感修复与内核稳定性升级**：
+  - 自研内核新增首包握手守卫与 TLS ClientHello 无感切节点重放（兼容 Chrome/Edge 后量子分段 ClientHello，不重放 0-RTT 应用数据，不影响服务端先发协议），节点在握手期 0 字节重置或超时时自动切备用节点并记入 5 分钟冷却；
+  - 为 gRPC 连接池增加 20s HTTP/2 PING 保活检测，网络切换时同步清理 gRPC / Hysteria2 连接池；
+  - 完整支持旧版 VMess（`alterId > 0`）TCP/UDP 与部分不兼容节点自动跳过；修复 Windows TUN 被虚拟网卡抢占出口、Mihomo TUN IPv6 泄漏与 macOS FD 上限问题。
+- **订阅兼容性与跨版本无缝接替**：
+  - 支持开启系统代理时直接导入与定时刷新订阅（直连优先、被墙自动回退走 HarborWing 当前代理）；支持 `sub://`、`sing-box://`、整段文本提取、SIP008 JSON、sing-box JSON、`deflate` 解压与 1500 节点上限；放行 Clash Meta 无害提示字段；
+  - Windows 启动器拉起后立即释放 `.exe` 文件锁，双击不同版本 `.exe` 自动通过 `Local\\HarborWingReplace` 平滑接替旧版并恢复原代理模式；
+  - 异常退出残留系统代理启动自愈、彻底消除无窗口幽灵后台进程、Web → Desktop 无缝切回，以及 `10%–100%` 通透毛玻璃外观优化。
+"""
+    elif tag == "v0.6.4-beta.5":
         notes += """
 ### v0.6.4-beta.5 更新
 
