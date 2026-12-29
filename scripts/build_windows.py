@@ -65,8 +65,16 @@ def build():
         if RUST_ONLY: z.writestr("rust-only.flag","1")
         else: z.write(core,"mihomo.exe")
     csc=Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    for stale in BUILD.glob("replaced-*.exe"):
+        try: stale.unlink()
+        except OSError: pass
     for mode in ("Desktop","Web"):
         exe=DIST/f"HarborWing-{mode}.exe"
+        if exe.exists():
+            try:
+                with exe.open("r+b"): pass
+            except OSError:
+                exe.rename(BUILD/f"replaced-{mode}-{os.getpid()}.exe")
         subprocess.run([str(csc),"/nologo","/codepage:65001","/platform:x64","/target:winexe",
             "/define:"+mode.upper(),"/optimize+","/win32icon:"+str(ROOT/"native/windows/HarborWing.ico"),
             "/r:System.Windows.Forms.dll","/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",

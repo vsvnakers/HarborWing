@@ -233,9 +233,21 @@ DEFAULT_BYPASS = [
 COMMON_CN_BYPASS = [
     "*zhihu.com", "*zhimg.com", "*jd.com", "*360buyimg.com",
     "*taobao.com", "*tmall.com", "*alicdn.com", "*alipay.com",
-    "*qq.com", "*weixin.qq.com", "*wechat.com", "*bilibili.com",
-    "*hdslb.com", "*baidu.com", "*bdstatic.com", "*163.com",
-    "*126.net", "*douyin.com", "*mi.com", "*huawei.com", "*.cn",
+    "*qq.com", "*weixin.qq.com", "*wechat.com", "*tencent.com",
+    "*wegame.com", "*wegame.com.cn", "*gtimg.com", "*myqcloud.com",
+    "*qcloud.com", "*gcloudsdk.com", "*gcloudcs.com", "*anticheatexpert.com",
+    "*bilibili.com", "*hdslb.com", "*baidu.com", "*bdstatic.com",
+    "*163.com", "*126.net", "*douyin.com", "*mi.com", "*huawei.com", "*.cn",
+]
+
+GAME_CN_BYPASS = [
+    "*qq.com", "*val.qq.com", "*wegame.com", "*wegame.com.cn",
+    "*tencent.com", "*gtimg.com", "*myqcloud.com", "*qcloud.com",
+    "*gcloudsdk.com", "*gcloudcs.com", "*anticheatexpert.com", "*igamecj.com",
+    "*riotgames.com", "*riotcdn.net", "*pvp.net", "*playvalorant.com", "*rgpub.io",
+    "*steamcontent.com", "*steamserver.net", "*wmsjsteam.com", "*epicgames.com",
+    "*ubisoft.com", "*ea.com", "*origin.com",
+    "*mihoyo.com", "*hoyoverse.com", "*netease.com", "*battlenet.com.cn", "*blizzard.cn",
 ]
 
 MAX_BYPASS_ENTRIES = 300

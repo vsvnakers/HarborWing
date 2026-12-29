@@ -118,6 +118,7 @@ struct Stats {
     udp_drops: AtomicU64,
     started: Instant,
     active: Mutex<HashMap<u64, (ConnMeta, Arc<Traffic>)>>,
+    closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
 }
 
 impl Default for Stats {
@@ -133,6 +134,7 @@ impl Default for Stats {
             udp_drops: AtomicU64::new(0),
             started: Instant::now(),
             active: Mutex::new(HashMap::new()),
+            closed: Mutex::new(Vec::new()),
         }
     }
 }
@@ -174,11 +176,38 @@ impl Stats {
         true
     }
 
+    fn update_chain(&self, id: u64, chain: String) {
+        if let Some((meta, _)) = self.active.lock().unwrap().get_mut(&id) {
+            meta.chain = chain;
+        }
+    }
+
     fn remove(&self, id: u64) {
-        self.active.lock().unwrap().remove(&id);
+        if let Some((meta, traffic)) = self.active.lock().unwrap().remove(&id) {
+            let up = traffic.up.load(Relaxed);
+            let down = traffic.down.load(Relaxed);
+            if up > 0 || down > 0 {
+                let mut closed = self.closed.lock().unwrap();
+                if closed.len() < 512 {
+                    closed.push((id, meta.host, meta.chain, up, down));
+                }
+            }
+        }
     }
 
     fn snapshot(&self) -> Value {
+        let closed_rows: Vec<_> = std::mem::take(&mut *self.closed.lock().unwrap())
+            .into_iter()
+            .map(|(id, host, chain, up, down)| {
+                json!({
+                    "id": id.to_string(),
+                    "host": host,
+                    "chains": [chain],
+                    "upload": up,
+                    "download": down,
+                })
+            })
+            .collect();
         let rows: Vec<_> = self
             .active
             .lock()
@@ -206,6 +235,7 @@ impl Stats {
             "uploadTotal": self.total.up.load(Relaxed),
             "downloadTotal": self.total.down.load(Relaxed),
             "connections": rows,
+            "closed": closed_rows,
         })
     }
 
@@ -291,6 +321,184 @@ impl AsyncWrite for Meter {
     }
 }
 
+fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
+        return None;
+    }
+    if buf.len() >= 6 && buf[5] != 0x01 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let total = 5 + rec_len;
+    if rec_len >= 4 && total <= 16 * 1024 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+fn is_replayable_first_flight(buf: &[u8]) -> bool {
+    if let Some(expected) = tls_client_hello_expected_len(buf) {
+        return buf.len() >= 6 && buf[5] == 0x01 && buf.len() == expected;
+    }
+    if buf.len() <= 8192
+        && (buf.starts_with(b"GET ") || buf.starts_with(b"HEAD ") || buf.starts_with(b"OPTIONS "))
+    {
+        return buf.windows(4).any(|w| w == b"\r\n\r\n");
+    }
+    false
+}
+
+pub(crate) async fn relay_with_handshake_failover<C>(
+    client: &mut C,
+    remote: &mut Meter,
+    initial: Vec<u8>,
+    c: &Config,
+    d: &Endpoint,
+    exit: Exit,
+    used_exit: Exit,
+) -> io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut active_idx = match used_exit {
+        Exit::Node(i) => i,
+        _ => {
+            if !initial.is_empty() {
+                remote.write_all(&initial).await?;
+            }
+            tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let mut rbuf = [0u8; 16 * 1024];
+    let mut first_flight = if !initial.is_empty() {
+        initial
+    } else {
+        let mut cbuf = [0u8; 16 * 1024];
+        tokio::select! {
+            res = client.read(&mut cbuf) => match res {
+                Ok(0) => return Ok(()),
+                Ok(n) => cbuf[..n].to_vec(),
+                Err(e) => return Err(e),
+            },
+            res = remote.read(&mut rbuf) => match res {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    c.failover.mark_good(&d.host, active_idx);
+                    client.write_all(&rbuf[..n]).await?;
+                    tokio::io::copy_bidirectional_with_sizes(
+                        client,
+                        remote,
+                        COPY_BUF_SIZE,
+                        COPY_BUF_SIZE,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    c.failover.mark_bad(&d.host, active_idx);
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    // Reassemble fragmented TLS ClientHello records (e.g. Chrome/Edge post-quantum ML-KEM).
+    if let Some(expected) = tls_client_hello_expected_len(&first_flight) {
+        if first_flight.len() < expected {
+            let mut rem = expected - first_flight.len();
+            let fill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let mut extra = [0u8; 4096];
+            while rem > 0 {
+                let left = fill_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let want = rem.min(extra.len());
+                match timeout(left, client.read(&mut extra[..want])).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        first_flight.extend_from_slice(&extra[..n]);
+                        rem -= n;
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_replayable_first_flight(&first_flight) {
+        remote.write_all(&first_flight).await?;
+        let res =
+            tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
+                .await;
+        if remote.t.down.load(Relaxed) == 0 && remote.t.up.load(Relaxed) > 0 {
+            c.failover.mark_bad(&d.host, active_idx);
+        }
+        res?;
+        return Ok(());
+    }
+
+    let can_retry = c.fallback && !matches!(exit, Exit::Pinned(_)) && c.nodes.len() > 1;
+    let mut tried = vec![active_idx];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let attempt_started = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(attempt_started);
+        let wait = remaining.min(Duration::from_secs(6));
+        let first_resp = timeout(wait, async {
+            remote.write_all(&first_flight).await?;
+            remote.flush().await?;
+            remote.read(&mut rbuf).await
+        })
+        .await;
+
+        match first_resp {
+            Ok(Ok(n)) if n > 0 => {
+                c.failover
+                    .observe(active_idx, attempt_started.elapsed(), true);
+                c.failover.mark_good(&d.host, active_idx);
+                if tried.len() > 1 {
+                    c.failover.recovered.fetch_add(1, Relaxed);
+                }
+                client.write_all(&rbuf[..n]).await?;
+                tokio::io::copy_bidirectional_with_sizes(
+                    client,
+                    remote,
+                    COPY_BUF_SIZE,
+                    COPY_BUF_SIZE,
+                )
+                .await?;
+                return Ok(());
+            }
+            outcome => {
+                c.failover
+                    .observe(active_idx, attempt_started.elapsed(), false);
+                c.failover.mark_bad(&d.host, active_idx);
+                let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !can_retry || tried.len() >= 3 || rem_after < Duration::from_millis(300) {
+                    return match outcome {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+                    };
+                }
+                match upstream::dial_failover_retry(c, d, exit, &tried, rem_after).await {
+                    Ok((next_pipe, next_idx)) => {
+                        remote.pipe = next_pipe;
+                        active_idx = next_idx;
+                        tried.push(next_idx);
+                        remote.stats.update_chain(remote.id, format!("N{next_idx}"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}
+
 async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io::Result<()> {
     let peer = stream.peer_addr()?;
     upstream::configure_tcp(&stream);
@@ -315,7 +523,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         return datagram::associate(client, peer, d.port, c, stats).await;
     }
     c.dns.restore(&mut d)?;
-    let ((exit, rule), proc_name) = c.route_connection(&d, false, peer, Some(c.port));
+    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, peer, Some(c.port)).await;
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         if matches!(mode, Mode::Socks) {
@@ -371,29 +579,33 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
                 return Err(bad());
             }
             remote.flush().await?;
-            tokio::io::copy(&mut remote, &mut client).await?;
+            let res = tokio::io::copy(&mut remote, &mut client).await;
+            if let Exit::Node(idx) = used_exit {
+                if remote.t.down.load(Relaxed) == 0 {
+                    c.failover.mark_bad(&d.host, idx);
+                }
+            }
+            res?;
             return Ok(());
         }
         Mode::HttpChunked(head) => {
             remote.write_all(&head).await?;
             protocol::forward_chunked(&mut client, &mut remote).await?;
             remote.flush().await?;
-            tokio::io::copy(&mut remote, &mut client).await?;
+            let res = tokio::io::copy(&mut remote, &mut client).await;
+            if let Exit::Node(idx) = used_exit {
+                if remote.t.down.load(Relaxed) == 0 {
+                    c.failover.mark_bad(&d.host, idx);
+                }
+            }
+            res?;
             return Ok(());
         }
     }
     let leftover = client.buffer().to_vec();
     let mut raw_client = client.into_inner();
-    if !leftover.is_empty() {
-        remote.write_all(&leftover).await?;
-    }
-    tokio::io::copy_bidirectional_with_sizes(
-        &mut raw_client,
-        &mut remote,
-        COPY_BUF_SIZE,
-        COPY_BUF_SIZE,
-    )
-    .await?;
+    relay_with_handshake_failover(&mut raw_client, &mut remote, leftover, &c, &d, exit, used_exit)
+        .await?;
     Ok(())
 }
 
@@ -403,7 +615,52 @@ fn reply(id: u64, value: Value) {
     let _ = output.flush();
 }
 
+#[cfg(unix)]
+fn raise_nofile_limit() {
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    extern "C" {
+        fn getrlimit(resource: i32, rlp: *mut RLimit) -> i32;
+        fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: i32 = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_NOFILE: i32 = 7;
+
+    let mut rl = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } != 0 {
+        return;
+    }
+    let cap = if rl.rlim_max == u64::MAX {
+        65536
+    } else {
+        rl.rlim_max
+    };
+    for &want in &[65536u64, 10240u64, 4096u64] {
+        let target = want.min(cap);
+        if target <= rl.rlim_cur {
+            break;
+        }
+        let next = RLimit {
+            rlim_cur: target,
+            rlim_max: rl.rlim_max,
+        };
+        if unsafe { setrlimit(RLIMIT_NOFILE, &next) } == 0 {
+            break;
+        }
+    }
+}
+
 fn run() -> io::Result<()> {
+    #[cfg(unix)]
+    raise_nofile_limit();
     let mut lines = io::stdin().lock().lines();
     let data: Value = serde_json::from_str(&lines.next().ok_or_else(bad)??)?;
     let c = Arc::new(Config::read(&data)?);
@@ -509,5 +766,187 @@ fn main() {
     if run().is_err() {
         reply(0, json!({"ready":false}));
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn stats_closed_drain_captures_short_connections() {
+        let stats = Stats::default();
+        let tr = Arc::new(Traffic::default());
+        let meta = ConnMeta {
+            host: "gemini.google.com".into(),
+            dst_port: 443,
+            src_ip: "127.0.0.1".into(),
+            src_port: 50000,
+            network: "tcp",
+            rule: "DOMAIN-SUFFIX",
+            chain: "N0".into(),
+            process: None,
+        };
+        assert!(stats.insert(1, meta, tr.clone()));
+        tr.up.fetch_add(120, Relaxed);
+        tr.down.fetch_add(480, Relaxed);
+        stats.remove(1);
+
+        let snap1 = stats.snapshot();
+        assert_eq!(snap1["connections"].as_array().unwrap().len(), 0);
+        let closed = snap1["closed"].as_array().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["host"], "gemini.google.com");
+        assert_eq!(closed[0]["upload"], 120);
+        assert_eq!(closed[0]["download"], 480);
+
+        let snap2 = stats.snapshot();
+        assert_eq!(snap2["closed"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn replayable_first_flight_classifier() {
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x08, 0x01, 0, 0, 4, 3, 3, 1, 2];
+        assert!(is_replayable_first_flight(&ch));
+        // Trailing 0-RTT application data (0x17) must NOT be replayed
+        ch.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb]);
+        assert!(!is_replayable_first_flight(&ch));
+
+        assert!(is_replayable_first_flight(
+            b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"
+        ));
+        assert!(!is_replayable_first_flight(
+            b"POST /pay HTTP/1.1\r\nHost: example.org\r\n\r\n"
+        ));
+        assert!(!is_replayable_first_flight(b"GET /partial"));
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_reset_transparently_fails_over_without_client_reset() {
+        // Node 0: accepts CONNECT, reads ClientHello, and immediately drops with 0 response bytes.
+        let bad_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let bad_port = bad_node.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = bad_node.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await;
+            let mut ch = [0u8; 2048];
+            let _ = s.read(&mut ch).await;
+            drop(s);
+        });
+
+        // Node 1: accepts CONNECT, verifies replayed ClientHello, replies with TLS ServerHello.
+        let good_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let good_port = good_node.local_addr().unwrap().port();
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01];
+        client_hello.resize(5 + 0x40, 0x5a);
+        let expected_hello = client_hello.clone();
+        let server_hello = b"\x16\x03\x03\x00\x06\x02ok!!".to_vec();
+        let reply_bytes = server_hello.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = good_node.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await;
+            let mut got = vec![0u8; expected_hello.len()];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected_hello);
+            s.write_all(&reply_bytes).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+
+        let c = Arc::new(
+            Config::read(&json!({
+                "fallback": true,
+                "proxies": [
+                    {"name": "N0", "type": "http", "server": "127.0.0.1", "port": bad_port},
+                    {"name": "N1", "type": "http", "server": "127.0.0.1", "port": good_port}
+                ],
+                "rules": ["MATCH,N0"]
+            }))
+            .unwrap(),
+        );
+        let stats = Arc::new(Stats::default());
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let (c_srv, s_srv) = (c.clone(), stats.clone());
+        tokio::spawn(async move {
+            let (stream, _) = proxy.accept().await.unwrap();
+            let _ = connection(stream, c_srv, s_srv).await;
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client
+            .write_all(b"CONNECT reset-test.example:443 HTTP/1.1\r\nHost: reset-test.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hdr = [0u8; 64];
+        let n = client.read(&mut hdr).await.unwrap();
+        assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+
+        // Send ClientHello split across two writes to verify fragment reassembly.
+        client.write_all(&client_hello[..20]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client.write_all(&client_hello[20..]).await.unwrap();
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, server_hello);
+        assert!(c.failover.is_cooling("reset-test.example", 0));
+        assert!(c.failover.recovered.load(Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn server_speaks_first_does_not_hang() {
+        let banner_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let banner_port = banner_node.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = banner_node.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await;
+            let _ = s.write_all(b"SSH-2.0-HarborWing\r\n").await;
+            let _ = s.shutdown().await;
+        });
+
+        let c = Arc::new(
+            Config::read(&json!({
+                "fallback": true,
+                "proxies": [
+                    {"name": "N0", "type": "http", "server": "127.0.0.1", "port": banner_port}
+                ],
+                "rules": ["MATCH,N0"]
+            }))
+            .unwrap(),
+        );
+        let stats = Arc::new(Stats::default());
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let (c_srv, s_srv) = (c.clone(), stats.clone());
+        tokio::spawn(async move {
+            let (stream, _) = proxy.accept().await.unwrap();
+            let _ = connection(stream, c_srv, s_srv).await;
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client
+            .write_all(b"CONNECT ssh.example:22 HTTP/1.1\r\nHost: ssh.example:22\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("200 Connection Established"));
+        assert!(text.contains("SSH-2.0-HarborWing"));
     }
 }

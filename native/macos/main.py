@@ -23,6 +23,7 @@ if SMOKE:
     os.environ["HARBORWING_MAC_TEST_HOME"] = sandbox.name
 
 import bridge
+bridge.raise_fd_limit()
 from service import Service, ROOT
 
 SCRIPT = """

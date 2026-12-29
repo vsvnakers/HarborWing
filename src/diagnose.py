@@ -19,6 +19,7 @@ RULE_PRESETS = {
             "DIRECT geoip:private",
             "DIRECT geosite:private",
             "DIRECT geosite:cn",
+            "PROXY geosite:gfw",
             "DIRECT geoip:cn",
         ]),
     },
@@ -44,6 +45,17 @@ RULE_PRESETS = {
         ]),
     },
 }
+
+
+def detect_rule_preset(lines, default, has_nodes=True):
+    norm = [ln.strip() for ln in str(lines or "").splitlines() if ln.strip()]
+    cur_default = str(default or "").strip()
+    for key, tpl in RULE_PRESETS.items():
+        expected_default = tpl["default"] if (tpl["default"] != "PROXY" or has_nodes) else "DIRECT"
+        expected_lines = [ln.strip() for ln in tpl["lines"].splitlines() if ln.strip()]
+        if norm == expected_lines and cur_default == expected_default:
+            return key
+    return ""
 
 
 def _tcp_open(port, timeout=1.2):

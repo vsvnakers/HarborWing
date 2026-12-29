@@ -58,10 +58,19 @@ impl WsOptions {
 }
 
 fn parse_path_ed(raw: &str) -> io::Result<(String, usize)> {
-    if raw.is_empty() || !raw.starts_with('/') || raw.contains(['\r', '\n', ' ']) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(("/".to_string(), 0));
+    }
+    if trimmed.contains(['\r', '\n', ' ']) {
         return Err(bad());
     }
-    if let Some((base, query)) = raw.split_once('?') {
+    let normalized = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    if let Some((base, query)) = normalized.split_once('?') {
         let mut kept = Vec::new();
         let mut ed = 0usize;
         for part in query.split('&') {
@@ -82,7 +91,7 @@ fn parse_path_ed(raw: &str) -> io::Result<(String, usize)> {
         };
         Ok((cleaned, ed))
     } else {
-        Ok((raw.to_string(), 0))
+        Ok((normalized, 0))
     }
 }
 
@@ -629,7 +638,9 @@ mod tests {
             parse_path_ed("/ws?a=1&ed=1024&b=2").unwrap(),
             ("/ws?a=1&b=2".into(), 1024)
         );
-        assert!(parse_path_ed("no-slash").is_err());
+        assert_eq!(parse_path_ed("no-slash").unwrap(), ("/no-slash".into(), 0));
+        assert_eq!(parse_path_ed("").unwrap(), ("/".into(), 0));
+        assert!(parse_path_ed("/bad space").is_err());
     }
 
     #[tokio::test]

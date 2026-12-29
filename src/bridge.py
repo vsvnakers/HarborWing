@@ -69,6 +69,64 @@ def load():
     old=HOME/"settings.json"
     return json.loads(old.read_text(encoding="utf8")) if old.exists() else {}
 
+
+def _instance_path():
+    return HOME / "instance.json"
+
+
+def read_instance_stamp():
+    try:
+        p = _instance_path()
+        if p.is_file():
+            obj = json.loads(p.read_text(encoding="utf8"))
+            if isinstance(obj, dict):
+                return obj
+    except Exception:
+        pass
+    return None
+
+
+def write_instance_stamp(mode="desktop", active_mode="", build_hash="", root="", version=""):
+    try:
+        p = _instance_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "mode": str(mode or "desktop"),
+            "activeMode": str(active_mode or ""),
+            "hash": str(build_hash or os.getenv("HARBORWING_BUILD_HASH", "")),
+            "root": str(root or str(ROOT.resolve())).lower(),
+            "version": str(version or os.getenv("HARBORWING_VERSION", "")),
+        }
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def update_instance_mode(active_mode=""):
+    cur = read_instance_stamp()
+    if not cur or cur.get("pid") != os.getpid():
+        return
+    cur["activeMode"] = str(active_mode or "")
+    try:
+        p = _instance_path()
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def clear_instance_stamp():
+    try:
+        cur = read_instance_stamp()
+        if cur and cur.get("pid") == os.getpid():
+            _instance_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
 def read(key,name):
     try: return list(winreg.QueryValueEx(key,name))
     except FileNotFoundError: return None
@@ -149,8 +207,34 @@ def restore():
             raise RuntimeError("系统代理已被其他程序修改，未覆盖。原设置见 wininet-conflict.json")
     BACKUP.unlink()
 
+def raise_fd_limit():
+    """Raise soft RLIMIT_NOFILE on macOS/Linux (macOS GUI default is 256)."""
+    if WINDOWS:
+        return
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        cap = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        for want in (cap, 10240, 4096):
+            target = min(want, cap)
+            if target <= soft:
+                return
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                return
+            except (OSError, ValueError):
+                continue
+    except Exception:
+        pass
+
+
 def _autostart_cmd():
     import sys
+    launcher_exe = os.getenv("HARBORWING_LAUNCHER", "").strip()
+    if launcher_exe:
+        p = Path(launcher_exe)
+        if p.is_file() and p.suffix.lower() == ".exe":
+            return f'"{p.resolve()}"'
     if getattr(sys,"frozen",False):
         return f'"{Path(sys.executable).resolve()}"'
     root=Path(__file__).resolve().parents[1]
@@ -231,11 +315,11 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
     if nodes and not 0<=selected<len(nodes): raise ValueError("请选择节点")
     if any(n["port"]==port and n["server"] in ("localhost","127.0.0.1") for n in nodes):
         raise ValueError("节点不能指向本地监听")
-    bp_rules=inherit.bypass_rules(";".join(bypass)) if (bypass and default=="PROXY") else []
+    bp_rules=inherit.bypass_rules(";".join(bypass)) if bypass else []
     ch_rules=compile_channels(channels,actions,nodes,delays=delays,stats=stats)
     rs_rules=geodata.compile_rule_sources(rule_sources,actions,nodes,delays=delays,stats=stats)
-    rules=ch_rules+rs_rules+compile_rules(lines,actions,nodes,delays=delays,stats=stats)+bp_rules
-    data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":False,
+    rules=ch_rules+compile_rules(lines,actions,nodes,delays=delays,stats=stats)+bp_rules+rs_rules
+    data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":bool(tun),
           "log-level":"warning","proxies":proxies,"rules":rules+["MATCH,"+actions[default]],
           "profile":{"store-selected":False,"store-fake-ip":False}}
     if port: data["mixed-port"]=port
@@ -243,7 +327,14 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
         data["tun"]={"enable":True,"device":"HarborWing","stack":"mixed","auto-route":True,
                      "auto-detect-interface":True,"dns-hijack":["any:53","tcp://any:53"]}
         data["dns"]={"enable":True,"ipv6":False,"enhanced-mode":"fake-ip",
-                     "fake-ip-range":"198.18.0.1/16","nameserver":["system"]}
+                     "fake-ip-range":"198.18.0.1/16","nameserver":["system"],
+                     "fake-ip-filter":[
+                         "*.lan","*.local","localhost.ptlogin2.qq.com",
+                         "+.msftconnecttest.com","+.msftncsi.com",
+                         "time.*.com","ntp.*.com","time.*.gov","time.*.edu.cn",
+                         "+.srv.nintendo.net","+.stun.playstation.net","xbox.*.microsoft.com",
+                         "+.battlenet.com.cn","+.wotgame.cn","+.wggames.cn","+.wegame.com"
+                     ]}
     return data
 
 def attach_job(pid):

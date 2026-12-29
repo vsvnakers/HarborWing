@@ -29,6 +29,10 @@ GEO_SPECS = {
         "label": "GeoIP · 中国大陆 IPv4/IPv6",
         "kind": "cidr",
         "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt",
+        "mirrors": (
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/cn.txt",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/geoip@release/text/cn.txt",
+        ),
     },
     "geosite_cn": {
         "env": "HARBORWING_GEOSITE_CN",
@@ -36,6 +40,10 @@ GEO_SPECS = {
         "label": "GeoSite · 中国大陆 / 直连域名",
         "kind": "domain",
         "url": "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/direct-list.txt",
+        "mirrors": (
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/direct-list.txt",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/direct-list.txt",
+        ),
     },
     "geosite_ads": {
         "env": "HARBORWING_GEOSITE_ADS",
@@ -43,6 +51,10 @@ GEO_SPECS = {
         "label": "GeoSite · 广告与追踪器拦截库",
         "kind": "domain",
         "url": "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/reject-list.txt",
+        "mirrors": (
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/reject-list.txt",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/reject-list.txt",
+        ),
     },
     "geosite_proxy": {
         "env": "HARBORWING_GEOSITE_PROXY",
@@ -50,6 +62,10 @@ GEO_SPECS = {
         "label": "GeoSite · 国际/代理域名（geolocation-!cn）",
         "kind": "domain",
         "url": "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/proxy-list.txt",
+        "mirrors": (
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/proxy-list.txt",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/proxy-list.txt",
+        ),
     },
     "geosite_gfw": {
         "env": "HARBORWING_GEOSITE_GFW",
@@ -57,6 +73,10 @@ GEO_SPECS = {
         "label": "GeoSite · GFW 屏蔽域名列表",
         "kind": "domain",
         "url": "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt",
+        "mirrors": (
+            "https://fastly.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt",
+            "https://gcore.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt",
+        ),
     },
 }
 
@@ -171,14 +191,49 @@ def import_geo_text(key, raw_text, source_label="本地导入"):
     return len(items)
 
 
+def _fetch_text_with_mirrors(candidates, max_bytes, proxy=None, timeout=20):
+    last_err = None
+    # Try primary/mirrors via proxy first (if available), then direct CDN mirrors as fallback.
+    attempts = []
+    if proxy:
+        for u in candidates:
+            attempts.append((u, proxy))
+    for u in candidates:
+        attempts.append((u, {}))
+    for u, px in attempts:
+        try:
+            return _fetch_text(u, max_bytes, proxy=px, timeout=timeout), u
+        except Exception as exc:
+            last_err = exc
+    if last_err:
+        raise last_err
+    raise ValueError("未能获取 Geo 数据库")
+
+
 def update_geo_all(proxy=None, urls=None):
     results = {}
     for key, spec in GEO_SPECS.items():
-        url = (urls or {}).get(key) or spec["url"]
-        raw = _fetch_text(url, MAX_GEO_BYTES, proxy=proxy)
-        count = import_geo_text(key, raw, source_label=urlsplit(url).hostname or "HTTPS")
+        custom = (urls or {}).get(key)
+        candidates = (custom,) if custom else (spec["url"], *spec.get("mirrors", ()))
+        raw, used = _fetch_text_with_mirrors(candidates, MAX_GEO_BYTES, proxy=proxy)
+        count = import_geo_text(key, raw, source_label=urlsplit(used).hostname or "HTTPS")
         results[key] = count
     return results
+
+
+def geo_needs_refresh(max_age=7 * 86400, now=None):
+    """Return True when core CN/GFW Geo text lists are missing or older than max_age."""
+    clock = time.time() if now is None else now
+    meta = _load_meta().get("items", {})
+    for key in ("geoip_cn", "geosite_cn", "geosite_gfw", "geosite_ads"):
+        spec = GEO_SPECS[key]
+        f = GEO_DIR / spec["file"]
+        if not f.is_file() or f.stat().st_size == 0:
+            return True
+        updated = int((meta.get(key) or {}).get("updated", 0))
+        if updated <= 0 or clock - updated >= max_age:
+            return True
+    return False
 
 
 DAT_FILES = {"geoip": ("HARBORWING_IP_DAT", "geoip.dat"),

@@ -32,8 +32,12 @@ class Probe:
 
 class Usability(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for obj, key, value in [
-            (b, "HOME", Path(self.enterContext(tempfile.TemporaryDirectory()))),
+            (b, "HOME", home),
+            (service, "PREF", home / "appearance.txt"),
+            (service, "APPEARANCE_FILE", home / "appearance.json"),
+            (service, "WALLPAPER_FILE", home / "wallpaper.img"),
             (b, "load", lambda: {}),
             (b, "save", lambda data: None),
             (b, "autostart_get", lambda: False),

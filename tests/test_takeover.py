@@ -293,6 +293,9 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s2.appearance["lang"], "en")
             with self.assertRaises(ValueError):
                 await s.action({"cmd": "appearance", "lang": "invalid"})
+            s.system = False
+            await s.shutdown()
+            await s2.shutdown()
 
     async def test_service_takeover_recovers_previous_mode_on_denied(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))

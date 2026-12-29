@@ -403,6 +403,9 @@ pub fn encode_socks5_addr(d: &Endpoint, out: &mut Vec<u8>) -> io::Result<()> {
 
 pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
     let n = c.nodes.get(i).ok_or_else(bad)?;
+    if n["type"] == "disabled" {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "node disabled"));
+    }
     if n["type"] == "hysteria2" {
         return crate::hysteria2::dial_tcp(c, i, n, d).await;
     }
@@ -518,6 +521,63 @@ pub async fn dial_resolved(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<(
                 if attempt + 1 < candidates.len() {
                     c.failover.attempts.fetch_add(1, Relaxed);
                 }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn dial_failover_retry(
+    c: &Config,
+    d: &Endpoint,
+    exit: Exit,
+    tried: &[usize],
+    remaining: Duration,
+) -> io::Result<(Pipe, usize)> {
+    let primary = match exit {
+        Exit::Node(i) | Exit::Regional(i) => i,
+        _ => return Err(bad()),
+    };
+    if !c.fallback || c.nodes.len() <= 1 || remaining.is_zero() {
+        return Err(bad());
+    }
+    let candidates: Vec<usize> = c
+        .failover
+        .candidates(
+            &d.host,
+            primary,
+            c.nodes.len(),
+            c.peers_of(primary),
+            matches!(exit, Exit::Regional(_)),
+        )
+        .into_iter()
+        .filter(|idx| !tried.contains(idx))
+        .collect();
+    if candidates.is_empty() {
+        return Err(bad());
+    }
+    let mut last_err = bad();
+    let deadline = tokio::time::Instant::now() + remaining;
+    for (pos, &idx) in candidates.iter().enumerate() {
+        let started = tokio::time::Instant::now();
+        let left = deadline.saturating_duration_since(started);
+        if left.is_zero() {
+            break;
+        }
+        c.failover.attempts.fetch_add(1, Relaxed);
+        let budget = (left / (candidates.len() - pos) as u32).min(Duration::from_secs(5));
+        let result = tokio::time::timeout(budget, dial_node(c, d, idx)).await;
+        c.failover
+            .observe(idx, started.elapsed(), matches!(result, Ok(Ok(_))));
+        match result {
+            Ok(Ok(pipe)) => return Ok((pipe, idx)),
+            Ok(Err(e)) => {
+                last_err = e;
+                c.failover.mark_bad(&d.host, idx);
+            }
+            Err(_) => {
+                last_err = io::ErrorKind::TimedOut.into();
+                c.failover.mark_bad(&d.host, idx);
             }
         }
     }

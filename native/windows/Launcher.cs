@@ -9,8 +9,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.3")]
-[assembly: AssemblyVersion("0.6.3.0")]
+[assembly: AssemblyInformationalVersion("0.6.4")]
+[assembly: AssemblyVersion("0.6.4.0")]
 class Launcher {
     static string ComputePayloadHash() {
         using (var bytes = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
@@ -44,12 +44,28 @@ class Launcher {
         return count;
     }
 
+    static bool IsRuntimeInUse(string dir) {
+        foreach (string name in new[] { "pythonw.exe", "WingView.exe", "harborwing-core.exe", "mihomo.exe" }) {
+            string exe = Path.Combine(dir, name);
+            if (!File.Exists(exe)) continue;
+            try {
+                using (var fs = new FileStream(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            } catch (IOException) {
+                return true;
+            } catch (UnauthorizedAccessException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static void CleanupOldRuntimes(string runtimeRoot, string keepName) {
         try {
             if (!Directory.Exists(runtimeRoot)) return;
             foreach (string dir in Directory.GetDirectories(runtimeRoot)) {
                 string name = Path.GetFileName(dir);
                 if (string.Equals(name, keepName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsRuntimeInUse(dir)) continue;
                 try { Directory.Delete(dir, true); }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
@@ -120,7 +136,7 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.3-beta.1";
+        return "0.6.4";
     }
 
     [STAThread]
@@ -144,6 +160,13 @@ class Launcher {
             info.EnvironmentVariables["TCL_LIBRARY"] = Path.Combine(folder, @"tcl\tcl8.6");
             info.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(folder, @"tcl\tk8.6");
             info.EnvironmentVariables["HARBORWING_VERSION"] = AppVersion();
+            info.EnvironmentVariables["HARBORWING_BUILD_HASH"] = hash;
+            if (!test) {
+                try {
+                    string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+                    if (!string.IsNullOrEmpty(selfExe)) info.EnvironmentVariables["HARBORWING_LAUNCHER"] = selfExe;
+                } catch { }
+            }
             info.EnvironmentVariables.Remove("HARBORWING_RUST_ONLY");
             if (File.Exists(Path.Combine(folder, "rust-only.flag")))
                 info.EnvironmentVariables.Remove("HARBORWING_CORE");
@@ -155,9 +178,17 @@ class Launcher {
                 info.EnvironmentVariables["PATH"] = Environment.SystemDirectory;
             }
             using (Process child = Process.Start(info)) {
-                child.WaitForExit();
-                if (child.ExitCode != 0 && !test) MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。", "HarborWing");
-                return child.ExitCode;
+                if (test) {
+                    child.WaitForExit();
+                    return child.ExitCode;
+                }
+                // Release the launcher EXE immediately once pythonw is alive so newer builds
+                // can overwrite this EXE on disk without "file in use" locks.
+                if (child.WaitForExit(400) && child.ExitCode != 0) {
+                    MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。", "HarborWing");
+                    return child.ExitCode;
+                }
+                return 0;
             }
         } catch (Exception e) {
             if (!test) MessageBox.Show(e.Message, "HarborWing");

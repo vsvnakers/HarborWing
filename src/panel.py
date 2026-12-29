@@ -4,6 +4,7 @@ from collections import deque
 import json
 import os
 import secrets
+import time
 import webbrowser
 from http import HTTPStatus
 
@@ -27,6 +28,7 @@ class Panel:
         self.service = service or Service(self.publish)
         self.closed = aio.Event()
         self.connected = aio.Event()
+        self.last_poll = 0.0
         self.serial = 0
         self.latest = {}
         self.delay_updates = {}
@@ -90,6 +92,7 @@ class Panel:
                 private.append(dict(event="notice",message=str(exc),kind="error",time=""))
         elif op == "poll":
             self.connected.set()
+            self.last_poll = time.monotonic()
         elif isinstance(op,str) and op in COMMANDS:
             msg.pop("changed", None)
             if op=="start" and not bridge.WINDOWS and msg.get("mode") in ("system","tun"):
@@ -120,7 +123,10 @@ class Panel:
             return 403, "", b""
         if method=="GET" and path in FILES:
             file = FILES[path]
-            body = file.read_bytes()
+            try:
+                body = file.read_bytes()
+            except OSError:
+                return 500, "text/plain; charset=utf-8", b"Console files unavailable. Please restart HarborWing."
             if path=="/":
                 body = body.replace(b"https://assets.harborwing.invalid/harbor.png", b"/harbor.png")
                 body = body.replace(b'<script src="shell.js">', b'<script src="browser.js"></script><script src="shell.js">')
@@ -164,6 +170,9 @@ class Panel:
             self.clients.discard(writer)
             writer.close()
 
+    def active_recently(self, window=15.0):
+        return self.connected.is_set() and not self.closed.is_set() and (time.monotonic() - self.last_poll) <= window
+
     async def close(self):
         if self.server:
             self.server.close()
@@ -175,20 +184,31 @@ class Panel:
             self.service.management_port = None
 
 
-async def reopen(panel, enabled):
-    """A second Windows launch can open a new authenticated tab without a token file."""
+async def reopen(panel, enabled, on_desktop=None, on_replace=None):
+    """A second Windows launch can open a new authenticated tab, hand off to Desktop, or replace an older build."""
     kernel = bridge.ct.windll.kernel32
     kernel.CreateEventW.restype = bridge.ct.c_void_p
     handle = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingWeb"))
-    if not handle: return
+    desk = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingOpenDesktop")) if on_desktop else None
+    replace_cb = on_replace if on_replace is not None else panel.closed.set
+    repl = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingReplace"))
+    if not handle and not desk and not repl: return
     try:
         while not panel.closed.is_set():
-            if kernel.WaitForSingleObject(handle,0)==0:
+            if repl and kernel.WaitForSingleObject(repl,0)==0:
+                replace_cb()
+                break
+            if handle and kernel.WaitForSingleObject(handle,0)==0:
                 try: await enabled()
                 except (RuntimeError,OSError): panel.service.log("无法打开浏览器","error")
-            await aio.sleep(.4)
+            if desk and kernel.WaitForSingleObject(desk,0)==0:
+                on_desktop()
+                break
+            await aio.sleep(.2)
     finally:
-        kernel.CloseHandle(handle)
+        if handle: kernel.CloseHandle(handle)
+        if desk: kernel.CloseHandle(desk)
+        if repl: kernel.CloseHandle(repl)
 
 
 async def run_web():
@@ -197,7 +217,7 @@ async def run_web():
     try:
         await panel.listen()
         service.task(service.loop())
-        if bridge.WINDOWS: service.task(reopen(panel, panel.open))
+        if bridge.WINDOWS: service.task(reopen(panel, panel.open, on_desktop=panel.closed.set))
         await panel.open()
         await panel.closed.wait()
     finally:

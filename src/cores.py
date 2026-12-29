@@ -21,7 +21,9 @@ def preferred_engine(saved):
     return DEFAULT_ENGINE if bridge.RUST_ONLY or saved is None else saved
 
 SUPPORTED_FIELDS = {"name", "type", "server", "port", "username", "password",
-                    "tls", "sni", "servername", "udp", "skip-cert-verify", "alpn", "fingerprint"}
+                    "tls", "sni", "servername", "udp", "skip-cert-verify", "alpn", "fingerprint",
+                    "client-fingerprint", "tfo", "mptcp", "ip-version", "fast-open"}
+HARMLESS_HINTS = {"client-fingerprint", "tfo", "mptcp", "ip-version", "fast-open", "disable-sni", "packet-encoding"}
 SS_CIPHERS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
     "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
@@ -237,6 +239,10 @@ def node_issue(node):
 def validate_nodes(nodes):
     for node in nodes:
         kind=node["type"]
+        if kind=="disabled":
+            if set(node)-{"name","type"}:
+                raise ValueError("无效占位节点")
+            continue
         if kind in ("http","socks5"):
             if (node.get("skip-cert-verify") or set(node)-SUPPORTED_FIELDS or
                     any(not isinstance(node[k], str) for k in ("username","password","sni","servername") if k in node)
@@ -248,15 +254,16 @@ def validate_nodes(nodes):
         elif kind=="ss":
             if (node.get("cipher") not in SS_CIPHERS
                     or not isinstance(node.get("password"),str) or not node["password"]
-                    or set(node)-{"name","type","server","port","password","cipher","udp"}):
+                    or set(node)-({"name","type","server","port","password","cipher","udp"}|HARMLESS_HINTS)):
                 raise ValueError("Rust 仅支持标准 SS AEAD / SS-2022，不能使用插件")
         elif kind=="trojan":
-            if (set(node)-{"name","type","server","port","password","udp","tls","sni",
-                          "servername","network","ws-opts","grpc-opts","grpc-service-name","alpn","fingerprint","skip-cert-verify"}
+            if (set(node)-({"name","type","server","port","password","udp","tls","sni",
+                           "servername","network","ws-opts","grpc-opts","grpc-service-name","alpn","fingerprint","skip-cert-verify"}|HARMLESS_HINTS)
                     or not isinstance(node.get("password"),str) or not node["password"]
                     or node.get("skip-cert-verify")
                     or (node.get("tls") is False and node["server"] not in ("127.0.0.1","::1"))
                     or not isinstance(node.get("tls",True),bool)
+                    or ("client-fingerprint" in node and not isinstance(node["client-fingerprint"], str))
                     or node.get("network","tcp") not in ("tcp","ws","grpc","httpupgrade")
                     or not _valid_ws_opts(node.get("ws-opts"))
                     or not _valid_grpc_opts(node.get("grpc-opts"))
@@ -282,7 +289,9 @@ def validate_nodes(nodes):
                     or not _valid_grpc_opts(node.get("grpc-opts"))
                     or not _valid_alpn(node.get("alpn"))
                     or not _valid_fingerprint(node.get("fingerprint"))
-                    or node.get("skip-cert-verify") or node.get("alterId",0)!=0
+                    or node.get("skip-cert-verify")
+                    or (kind=="vless" and node.get("alterId",0)!=0)
+                    or (kind=="vmess" and (isinstance(node.get("alterId",0),bool) or not isinstance(node.get("alterId",0),int) or not 0<=node.get("alterId",0)<=65535))
                     or not isinstance(node.get("tls",False),bool)
                     or node.get("encryption","none") not in ("none","")
                     or (kind=="vmess" and node.get("cipher","auto") not in ("auto","aes-128-gcm","chacha20-poly1305"))
@@ -295,8 +304,8 @@ def validate_nodes(nodes):
         elif kind=="hysteria2":
             obfs = node.get("obfs") or ""
             hop = node.get("hop-interval")
-            if (set(node)-{"name","type","server","port","password","sni","servername","alpn",
-                          "udp","obfs","obfs-password","up","down","ports","hop-interval","fingerprint","skip-cert-verify"}
+            if (set(node)-({"name","type","server","port","password","sni","servername","alpn",
+                           "udp","obfs","obfs-password","up","down","ports","hop-interval","fingerprint","skip-cert-verify"}|HARMLESS_HINTS)
                     or not isinstance(node.get("password"),str) or not node["password"]
                     or node.get("skip-cert-verify")
                     or any(not isinstance(node[k], str) for k in ("sni","servername") if k in node)

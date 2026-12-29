@@ -117,6 +117,11 @@ class Service:
         self.data["engine"]=cores.preferred_engine(self.data["engine"])
         if not isinstance(self.data.get("channels"), list) or not self.data["channels"]:
             self.data["channels"]=[dict(c) for c in filters.DEFAULT_CHANNELS]
+        else:
+            existing_ids={c.get("id") for c in self.data["channels"] if isinstance(c,dict)}
+            for tpl in filters.DEFAULT_CHANNELS:
+                if tpl["id"] not in existing_ids:
+                    self.data["channels"].append(dict(tpl))
         if not isinstance(self.data.get("ruleSources"), list):
             self.data["ruleSources"]=[]
         if not self.data["nodes"] and self.data.get("server"):
@@ -147,8 +152,11 @@ class Service:
         self.bypass_count=0
         self.names={}
         self.delays={}
+        self.channel_tracker=processes.ChannelTracker()
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
+        self.next_geo_sync=0
+        self.geo_sync_task=None
         self.retries=0
         self.guard_task=None
         self.lock=aio.Lock()
@@ -174,7 +182,7 @@ class Service:
                     if saved.get("bgPreset") in BG_PRESETS: self.appearance["bgPreset"]=saved["bgPreset"]
                     if saved.get("radius") in RADIUS_MODES: self.appearance["radius"]=saved["radius"]
                     if saved.get("lang") in ("zh","en"): self.appearance["lang"]=saved["lang"]
-                    for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,24),("cardOpacity",55,100)):
+                    for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                         if k in saved:
                             self.appearance[k]=max(lo,min(hi,int(saved[k])))
                     if saved.get("bgMime") in ("png","jpeg","webp"):
@@ -297,6 +305,7 @@ class Service:
             count=len(s["names"]),auto=s["auto"],usage=s.get("usage")) for s in d["sources"]],
             channels=d["channels"],
             bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
+            activePreset=diagnose.detect_rule_preset(d["lines"],d["default"],bool(d["nodes"])),
             **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",True)),preferredPort=d["port"]))
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
@@ -330,7 +339,24 @@ class Service:
             label=" · ".join(("" if k=="all" else k.upper()+" ")+f'{v["server"]}:{v["port"]}' for k,v in servers.items())
             return cfg,snap,label or "系统直连"
         cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()))
-        if (d["automatic"] or d.get("autoFast")) and len(d["nodes"])>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
+        if d["engine"]=="rust" and cfg["proxies"]:
+            bad_idx={i for i,n in enumerate(d["nodes"]) if cores.node_issue(n)}
+            if bad_idx:
+                referenced=set()
+                for rule in cfg["rules"]:
+                    parts=rule.split(",")
+                    act=parts[-2] if parts[-1]=="no-resolve" else parts[-1]
+                    if len(act)>1 and act[0]=="N" and act[1:].isdigit():
+                        referenced.add(int(act[1:]))
+                for ri in sorted(referenced):
+                    if ri in bad_idx:
+                        raise ValueError(cores.node_issue(d["nodes"][ri]))
+                if len(bad_idx)==len(d["nodes"]):
+                    raise ValueError(cores.node_issue(d["nodes"][d["selected"]]))
+                for bi in bad_idx:
+                    cfg["proxies"][bi]={"name":f"N{bi}","type":"disabled"}
+        usable_cnt=sum(1 for n in cfg["proxies"] if n.get("type")!="disabled")
+        if (d["automatic"] or d.get("autoFast")) and usable_cnt>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
             health.enable(cfg,d["selected"],d["target"])
         return cfg,None,""
 
@@ -420,12 +446,14 @@ class Service:
                 self.log("未能保留 Fake-IP 映射，请刷新应用 DNS 缓存")
         core,self.core=self.core,None
         self.guard=None
+        self.channel_tracker.reset()
         self.started=self.port=self.bypass_count=0
         self.upstream=self.health_msg=""
         try:
             if self.system: b.restore()
         finally:
             self.system=False
+            b.update_instance_mode("")
             try: await aio.to_thread(apphost.on_service_stop)
             except Exception: pass
             if core:
@@ -435,8 +463,28 @@ class Service:
                     await cleanup
                     raise
 
+    def _auto_recover_stale_backup(self):
+        """Auto-restore a leftover system-proxy backup from an abnormal exit without clobbering other apps."""
+        if not b.BACKUP.exists() or self.system:
+            return
+        try:
+            b.restore()
+            self.log("已自动恢复上次异常退出残留的系统代理设置")
+        except (ValueError, KeyError, TypeError):
+            try:
+                b.BACKUP.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.log("已清理损坏的系统代理备份文件")
+        except RuntimeError as exc:
+            self.log(str(exc), "error")
+        except OSError:
+            pass
+
     async def start(self,mode,d,force=False,clean_restore=False):
         if mode not in MODES: raise ValueError("入口不可用")
+        if b.BACKUP.exists() and not self.system:
+            self._auto_recover_stale_backup()
         if b.BACKUP.exists() and not self.system: raise RuntimeError("请先恢复上次系统代理")
         if mode=="tun" and not (b.WINDOWS or b.MAC_APP):
             raise RuntimeError("当前平台还不支持 TUN")
@@ -470,7 +518,7 @@ class Service:
             cfg["dns"]["nameserver"]=[d["doh"]]
         if d["engine"]=="rust" and mode!="follow":
             cfg["fallback"]=bool(d.get("fallback",True))
-            cfg["node-regions"]=[(filters.node_region(n.get("name","")) or ("",))[0] for n in d["nodes"]]
+            cfg["node-regions"]=["" if cfg["proxies"][i].get("type")=="disabled" else (filters.node_region(n.get("name","")) or ("",))[0] for i,n in enumerate(d["nodes"])]
         # TUN has an internal resolver even with the standalone DNS listener off.
         fake_dns=d["engine"]=="rust" and cfg.get("dns",{}).get("enhanced-mode")=="fake-ip"
         if fake_dns and time.monotonic()-self.lease_time<300:
@@ -485,6 +533,7 @@ class Service:
         self.port=cfg["mixed-port"]
         self.port_target=preferred
         self.ports.remember(original,self.port)
+        b.update_instance_mode(mode)
         try: await aio.to_thread(apphost.sync_active_port,self.port)
         except Exception: pass
         self.names={f"N{i}":n["name"] for i,n in enumerate(d["nodes"])} if snap is None else {n["name"]:n["server"]+":"+str(n["port"]) for n in cfg["proxies"]}
@@ -506,7 +555,8 @@ class Service:
                 await self.stop()
                 raise
         if cfg.get("proxy-groups"):
-            self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")))
+            eligible=[i for i,n in enumerate(cfg["proxies"]) if n.get("type")!="disabled"]
+            self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")),eligible=eligible)
         if self.port!=preferred:
             self.log(f"端口 {preferred} 已被占用或用作上游，当前使用 {self.port}，下次优先复用")
         self.log(cores.LABELS[d["engine"]]+" 已启动 127.0.0.1:"+str(self.port)+(" → "+label if label else ""))
@@ -676,11 +726,25 @@ class Service:
         if msg.get("offlineText") is not None:
             raw=msg["offlineText"]
         elif url:
-            if self.system: raise ValueError("请先退出系统代理模式再更新订阅，避免本机转发回环")
-            try:
-                raw=await aio.to_thread(nodes.fetch,url,inherit.subscription_proxy())
-                meta={"userinfo":nodes.last_userinfo(url)}
-            except Exception: raise ValueError("订阅获取失败，请检查网络和 HTTPS 地址") from None
+            if self.system and self.mode=="follow":
+                raise ValueError("请先退出跟随系统代理模式再更新订阅，避免本机转发回环")
+            # Try direct first when HarborWing is running (no loopback); if blocked, fallback to our own proxy.
+            attempts=[]
+            if self.core and self.port and self.mode!="follow":
+                attempts=[{},{"https":f"http://127.0.0.1:{self.port}"}]
+            else:
+                ext=inherit.subscription_proxy()
+                attempts=[ext,{}] if ext else [{}]
+            raw=None
+            for px in attempts:
+                try:
+                    raw=await aio.to_thread(nodes.fetch,url,px)
+                    meta={"userinfo":nodes.last_userinfo(url)}
+                    break
+                except Exception:
+                    continue
+            if raw is None:
+                raise ValueError("订阅获取失败，请检查网络、代理状态和 HTTPS 地址") from None
         else: raw=msg["text"]
         try: entries,counts=await aio.to_thread(nodes.parse_report,raw,allow_insecure)
         except ValueError as exc: raise ValueError(str(exc)[:140] or "没有可导入的节点，请检查订阅格式") from None
@@ -716,10 +780,14 @@ class Service:
                 added+=1
             if src: owned.add(fingerprint(n))
         if src: src["owned"]=sorted(owned.intersection(map(fingerprint,pool)))
-        if len(pool)>500: raise ValueError("最多支持 500 个节点")
+        if len(pool)>1500: raise ValueError("最多支持 1500 个节点")
         if pool and (not had_nodes or not 0<=d["selected"]<len(pool) or nodes.is_info_node(pool[d["selected"]])):
             first_real=next((idx for idx,nd in enumerate(pool) if not nodes.is_info_node(nd)),0)
             d["selected"]=first_real
+        if not had_nodes and pool and d.get("lines")=="BLOCK ads.example.org" and d.get("default")=="DIRECT":
+            tpl=diagnose.RULE_PRESETS["cn_smart"]
+            d["lines"]=tpl["lines"]
+            d["default"]=tpl["default"]
         await self.commit(d,reload=bool(added or updated))
         if added or updated: self.delays.clear()
         reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
@@ -791,7 +859,7 @@ class Service:
             if "lang" in msg:
                 if msg["lang"] not in ("zh","en"): raise ValueError("不支持的界面语言")
                 self.appearance["lang"]=msg["lang"]
-            for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,24),("cardOpacity",55,100)):
+            for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                 if k in msg:
                     self.appearance[k]=max(lo,min(hi,int(msg[k])))
             self._save_appearance()
@@ -1040,12 +1108,19 @@ class Service:
             if engine not in cores.LABELS: raise ValueError("未知内核")
             if engine==d["engine"]: return
             d["engine"]=engine
+            skipped_rust=0
+            if engine=="rust" and d["nodes"]:
+                compat=[i for i,n in enumerate(d["nodes"]) if not cores.node_issue(n)]
+                skipped_rust=len(d["nodes"])-len(compat)
+                if compat and d["selected"] not in compat:
+                    d["selected"]=next((i for i in compat if not nodes.is_info_node(d["nodes"][i])),compat[0])
             if not self.core: cores.validate(engine,self.config("local",d)[0])
             await self.commit(d,mode=self.mode if self.core else None)
             self.delays.clear()
             self.node_stats.clear()
             self.next_test=0
-            self.log("已切换到 "+cores.LABELS[engine])
+            suffix=f"（可用 {len(d['nodes'])-skipped_rust} / {len(d['nodes'])}，已自动跳过 {skipped_rust} 个暂不兼容节点）" if skipped_rust else ""
+            self.log("已切换到 "+cores.LABELS[engine]+suffix)
             return
         if op in ("import","refresh"):
             await self.merge(d,msg)
@@ -1195,6 +1270,9 @@ class Service:
         if op=="select":
             i=msg["i"]
             if not 0<=i<len(d["nodes"]): raise ValueError("未选择节点")
+            if d["engine"]=="rust":
+                iss=cores.node_issue(d["nodes"][i])
+                if iss: raise ValueError(f"该节点暂不兼容 Rust 内核（{iss}），请切换 Mihomo 或选择其他节点")
             d.update(selected=i,default="PROXY")
             if self.guard and self.data["default"]=="PROXY" and not self.guard.busy:
                 previous=self.guard.active
@@ -1270,6 +1348,9 @@ class Service:
             elif act=="preset_cn":
                 d["bypass"]=inherit.normalize_bypass_list(inherit.COMMON_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
                 note=f"已添加常用国内与局域网排除项（共 {len(d['bypass'])} 项）"
+            elif act=="preset_game":
+                d["bypass"]=inherit.normalize_bypass_list(inherit.GAME_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
+                note=f"已添加常见游戏与平台直连排除项（共 {len(d['bypass'])} 项）"
             elif act=="import_system":
                 snap=inherit.read_system()
                 if not snap[1]: raise ValueError("当前系统代理未设置排除域名")
@@ -1358,7 +1439,7 @@ class Service:
                 ex=filters.normalize_action(msg.get("exit","PROXY"))
                 if not ex or (filters.is_node_action(ex) and not 0<=int(ex[1:])<len(d["nodes"])):
                     raise ValueError("无效出口节点")
-                if len(chs)>=24: raise ValueError("最多创建 24 个分流频道")
+                if len(chs)>=48: raise ValueError("最多创建 48 个分流频道")
                 cid="custom-"+hashlib.sha256((name+str(time.time())).encode()).hexdigest()[:8]
                 chs.append(dict(id=cid,name=name,preset="",domains="\n".join(parsed),exit=ex,enabled=True))
             elif act=="remove":
@@ -1585,9 +1666,26 @@ class Service:
                 self.state()
         except Exception: self.log("健康检查未获响应","error")
 
+    async def _bg_geo_sync(self, proxy):
+        try:
+            res = await aio.to_thread(geodata.update_geo_all, proxy or None)
+            if not self.closing and res:
+                total = sum(res.values())
+                self.log(f"已自动同步完整 Geo 规则库（共 {total:,} 条，下次重载或重启生效）")
+                self.state()
+        except Exception:
+            pass
+
     async def loop(self):
+        self._auto_recover_stale_backup()
         self.state()
-        if not b.BACKUP.exists():
+        resume_mode=os.getenv("HARBORWING_RESUME_MODE","").strip()
+        if resume_mode in ("system","local","follow") and not b.BACKUP.exists():
+            os.environ.pop("HARBORWING_RESUME_MODE",None)
+            await self.execute(dict(cmd="start",mode=resume_mode))
+            if self.core:
+                self.log("已无缝接替旧版本并恢复"+diagnose.MODE_LABELS.get(resume_mode,resume_mode))
+        if not self.core and not b.BACKUP.exists():
             if b.WINDOWS and self.data.get("autoTakeover",True):
                 await self.execute(dict(cmd="takeover",mode="system",importNodes=True,startup=True))
                 if not self.core:
@@ -1624,14 +1722,21 @@ class Service:
                 if now>=self.next_refresh:
                     self.next_refresh=now+900
                     for msg in self.refresh_due():
-                        if self.system and msg["cmd"]!="ruleSource": continue
+                        if self.system and self.mode=="follow" and msg["cmd"]!="ruleSource": continue
                         self.task(self.execute(msg))
+                if (core and self.started and self.mode!="follow" and now>=self.next_geo_sync
+                        and (not self.geo_sync_task or self.geo_sync_task.done())):
+                    self.next_geo_sync=now+21600
+                    if geodata.geo_needs_refresh():
+                        px={"https":f"http://127.0.0.1:{self.port}"} if self.port else None
+                        self.geo_sync_task=self.task(self._bg_geo_sync(px))
                 g=self.guard
                 if g and now>=g.next_at and (not self.guard_task or self.guard_task.done()):
                     self.guard_task=aio.create_task(self.probe(g))
             if core and self.core is core and not self.busy:
                 try:
-                    sample=await aio.to_thread(processes.describe,core,self.port,self.names)
+                    sample=await aio.to_thread(processes.describe,core,self.port,self.names,
+                        channels=self.data.get("channels",()),tracker=self.channel_tracker)
                     if isinstance(core,cores.RustCore) and self.core is core:
                         metrics=await core.metrics()
                         # Share counters only. Device identifiers and leases stay inside the service.

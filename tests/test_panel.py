@@ -115,6 +115,51 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
 
+    async def test_desktop_explicit_quit_and_stale_browser_do_not_leave_ghost(self):
+        import wing
+        import sys
+        import time
+        from unittest.mock import AsyncMock, Mock
+
+        async def run_case(explicit_quit, stale_poll):
+            proc = Mock()
+            proc.stdout = asyncio.StreamReader()
+            proc.stdin.is_closing.return_value = False
+            proc.returncode = None
+            proc.wait = AsyncMock(return_value=0)
+            proc.stdout.feed_data(b'{"cmd":"ready"}\n{"cmd":"web"}\n')
+            async def loop(s):
+                s.state()
+                await asyncio.Event().wait()
+            async def idle(*args):
+                await asyncio.Event().wait()
+            connected = asyncio.Event()
+            async def opened(p):
+                self.web = p
+                connected.set()
+            await self.web.close()
+            with patch.object(wing, "view", return_value=Path(sys.executable)), \
+                 patch.object(wing, "reopen", idle), patch.object(panel.Panel, "open", opened), \
+                 patch.object(service.Service, "loop", loop), \
+                 patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)):
+                task = asyncio.create_task(wing.launch())
+                try:
+                    await asyncio.wait_for(connected.wait(), 3)
+                    await self.request(dict(cmd="poll"))
+                    if stale_poll:
+                        self.web.last_poll = time.monotonic() - 30.0
+                    if explicit_quit:
+                        proc.stdout.feed_data(b'{"cmd":"quit"}\n')
+                    proc.returncode = 0
+                    proc.stdout.feed_eof()
+                    self.assertTrue(await asyncio.wait_for(task, 3))
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        await run_case(explicit_quit=True, stale_poll=False)
+        await run_case(explicit_quit=False, stale_poll=True)
+
     async def test_collision(self):
         second = panel.Panel()
         self.addAsyncCleanup(second.close)
@@ -144,3 +189,38 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         saved2 = bridge.load()
         gem = next(c for c in saved2["channels"] if c["id"] == "gemini")
         self.assertEqual(gem["exit"], "N0")
+
+    async def test_cross_version_replace_event_and_instance_stamp(self):
+        import wing
+        bridge.write_instance_stamp(mode="desktop", build_hash="aabbcc112233", root="c:\\old")
+        stamp = bridge.read_instance_stamp()
+        self.assertEqual(stamp["hash"], "aabbcc112233")
+        self.assertEqual(stamp["activeMode"], "")
+        bridge.update_instance_mode("system")
+        self.assertEqual(bridge.read_instance_stamp()["activeMode"], "system")
+
+        other = dict(stamp, pid=stamp["pid"] + 99999)
+        self.assertFalse(wing._is_different_build(other, "aabbcc112233", "c:\\old"))
+        self.assertTrue(wing._is_different_build(other, "ddeeff445566", "c:\\new"))
+        self.assertTrue(wing._is_different_build(dict(other, hash=""), "", "c:\\new"))
+        self.assertFalse(wing._is_different_build(stamp, "ddeeff445566", "c:\\new"))
+
+        bridge.clear_instance_stamp()
+        self.assertIsNone(bridge.read_instance_stamp())
+
+        if bridge.WINDOWS:
+            p = panel.Panel(self.web.service)
+            task = asyncio.create_task(panel.reopen(p, lambda: asyncio.sleep(0)))
+            try:
+                await asyncio.sleep(0.1)
+                k = bridge.ct.windll.kernel32
+                k.OpenEventW.restype = bridge.ct.c_void_p
+                ev = k.OpenEventW(2, False, "Local\\HarborWingReplace")
+                self.assertTrue(ev)
+                k.SetEvent(bridge.ct.c_void_p(ev))
+                k.CloseHandle(bridge.ct.c_void_p(ev))
+                await asyncio.wait_for(p.closed.wait(), 2)
+                self.assertTrue(p.closed.is_set())
+            finally:
+                p.closed.set()
+                await asyncio.gather(task, return_exceptions=True)
