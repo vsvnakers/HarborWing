@@ -86,7 +86,7 @@ class ProxyOccupied(RuntimeError):
     """Another application owns the user proxy or PAC."""
 
 
-def system_on(port, force=False):
+def system_on(port, force=False, clean_restore=False, bypass=None):
     if MAC_APP: return mac_platform.system_on(port,BACKUP)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         if BACKUP.exists(): raise RuntimeError("请先恢复上次的系统代理")
@@ -94,7 +94,13 @@ def system_on(port, force=False):
         if not force and (read(k,"ProxyEnable") or [0])[0] and str((read(k,"ProxyServer") or [""])[0]).strip():
             raise ProxyOccupied("检测到其他代理正在使用系统代理，未覆盖。请先关闭原软件的“系统代理”，或使用“跟随系统”模式。")
         new={"ProxyServer":[f"127.0.0.1:{port}",winreg.REG_SZ],"ProxyEnable":[1,winreg.REG_DWORD]}
+        if bypass:
+            new["ProxyOverride"]=[";".join(bypass),winreg.REG_SZ]
         old={name:read(k,name) for name in new}
+        if clean_restore:
+            # Original local proxy core was stopped during complete takeover; restoring
+            # ProxyEnable=1 to its dead port would leave the user offline on stop().
+            old={**old,"ProxyEnable":[0,winreg.REG_DWORD]}
         with BACKUP.open("x") as f: json.dump([old,new],f)
         try:
             for name,value in new.items(): write(k,name,value)
@@ -106,6 +112,27 @@ def system_on(port, force=False):
                 BACKUP.unlink()
                 refresh()
             raise
+
+def update_system_bypass(bypass):
+    """Live-update Windows ProxyOverride while HarborWing owns system proxy without breaking restore()."""
+    if not WINDOWS or MAC_APP or not BACKUP.exists():
+        return
+    override=[";".join(bypass or ()),winreg.REG_SZ] if bypass else None
+    old,new=json.loads(BACKUP.read_text())
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
+        if not all(read(k,n)==v for n,v in new.items()):
+            return
+        if "ProxyOverride" not in old:
+            old["ProxyOverride"]=read(k,"ProxyOverride")
+        if override is None:
+            new.pop("ProxyOverride",None)
+        else:
+            new["ProxyOverride"]=override
+        write(k,"ProxyOverride",override)
+        refresh()
+    tmp=BACKUP.with_suffix(".tmp")
+    tmp.write_text(json.dumps([old,new]))
+    tmp.replace(BACKUP)
 
 def restore():
     if MAC_APP: return mac_platform.restore(BACKUP)
@@ -186,8 +213,8 @@ def freeport():
             return addr[1]
     raise OSError("无法分配本机 TCP / UDP 端口")
 
-def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False):
-    import geodata
+def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False,bypass=()):
+    import geodata, inherit
     if default not in ("PROXY","DIRECT","BLOCK"): raise ValueError("未知默认出口")
     needs_node = default=="PROXY" or any(a not in ("DIRECT","BLOCK") for _,a,_ in parse_rules(lines)) or any(
         isinstance(ch,dict) and ch.get("enabled") and str(ch.get("exit","PROXY")) not in ("DIRECT","BLOCK")
@@ -204,9 +231,10 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
     if nodes and not 0<=selected<len(nodes): raise ValueError("请选择节点")
     if any(n["port"]==port and n["server"] in ("localhost","127.0.0.1") for n in nodes):
         raise ValueError("节点不能指向本地监听")
+    bp_rules=inherit.bypass_rules(";".join(bypass)) if (bypass and default=="PROXY") else []
     ch_rules=compile_channels(channels,actions,nodes,delays=delays,stats=stats)
     rs_rules=geodata.compile_rule_sources(rule_sources,actions,nodes,delays=delays,stats=stats)
-    rules=ch_rules+rs_rules+compile_rules(lines,actions,nodes,delays=delays,stats=stats)
+    rules=ch_rules+rs_rules+compile_rules(lines,actions,nodes,delays=delays,stats=stats)+bp_rules
     data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":False,
           "log-level":"warning","proxies":proxies,"rules":rules+["MATCH,"+actions[default]],
           "profile":{"store-selected":False,"store-fake-ip":False}}

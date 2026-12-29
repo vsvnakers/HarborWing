@@ -221,6 +221,68 @@ def _port_in_use(port):
     return False
 
 
+DEFAULT_BYPASS = [
+    "localhost", "127.*", "10.*",
+    "172.16.*", "172.17.*", "172.18.*", "172.19.*",
+    "172.20.*", "172.21.*", "172.22.*", "172.23.*",
+    "172.24.*", "172.25.*", "172.26.*", "172.27.*",
+    "172.28.*", "172.29.*", "172.30.*", "172.31.*",
+    "192.168.*", "*.local", "<local>",
+]
+
+COMMON_CN_BYPASS = [
+    "*zhihu.com", "*zhimg.com", "*jd.com", "*360buyimg.com",
+    "*taobao.com", "*tmall.com", "*alicdn.com", "*alipay.com",
+    "*qq.com", "*weixin.qq.com", "*wechat.com", "*bilibili.com",
+    "*hdslb.com", "*baidu.com", "*bdstatic.com", "*163.com",
+    "*126.net", "*douyin.com", "*mi.com", "*huawei.com", "*.cn",
+]
+
+MAX_BYPASS_ENTRIES = 300
+
+
+def normalize_bypass_entry(raw):
+    """Validate and normalize a single bypass domain/CIDR/wildcard entry."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        u = urlsplit(s)
+        s = (u.hostname or "").strip()
+    s = s.split("/", 1)[0] if ("/" in s and not any(c.isdigit() for c in s.split("/", 1)[1])) else s
+    s = s.strip()
+    if not s or len(s) > 253:
+        raise ValueError("排除域名格式无效或过长")
+    if any(c.isspace() or c in ";,\r\n\t\"'" or ord(c) < 32 for c in s):
+        raise ValueError(f"排除域名包含非法字符：{s}")
+    if s.lower() == "<local>":
+        return "<local>"
+    return s
+
+
+def normalize_bypass_list(items):
+    """Normalize and deduplicate a list or semicolon/newline string of bypass patterns."""
+    if isinstance(items, str):
+        raw_list = [tok for line in items.splitlines() for tok in line.split(";")]
+    elif isinstance(items, (list, tuple)):
+        raw_list = list(items)
+    else:
+        return list(DEFAULT_BYPASS)
+    out = []
+    seen = set()
+    for item in raw_list:
+        val = normalize_bypass_entry(item)
+        if not val:
+            continue
+        key = val.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(val)
+        if len(out) >= MAX_BYPASS_ENTRIES:
+            break
+    return out
+
+
 PORT_MODES = {"auto": "自动避让", "inherit": "继承系统端口", "fixed": "固定端口"}
 
 

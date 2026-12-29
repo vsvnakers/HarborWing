@@ -7,8 +7,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.1")]
-[assembly: AssemblyVersion("0.6.1.0")]
+[assembly: AssemblyInformationalVersion("0.6.2")]
+[assembly: AssemblyVersion("0.6.2.0")]
 class Launcher {
     [STAThread]
     static int Main(string[] args) {

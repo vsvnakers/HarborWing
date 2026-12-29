@@ -29,7 +29,7 @@ def build():
         "native/core/Cargo.toml", "--target-dir", target)
     desktop = BUILD / "desktop"
     desktop.mkdir(exist_ok=True)
-    for name in ("shell.js", "icons.js", "shell.css"):
+    for name in ("shell.js", "icons.js", "i18n.js", "shell.css"):
         shutil.copy2(ROOT / "desktop" / name, desktop)
     html = (ROOT / "desktop/home.html").read_text("utf8")
     (desktop / "home.html").write_text(html.replace("https://assets.harborwing.invalid/harbor.png",
