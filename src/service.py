@@ -23,6 +23,7 @@ import inherit
 import migrate
 import nodes
 import processes
+import takeover
 
 ROOT=b.ROOT
 DEFAULT="https://www.gstatic.com/generate_204"
@@ -35,10 +36,62 @@ BG_PRESETS=("none","mesh","waves","grid","sunset","custom")
 RADIUS_MODES=("sharp","standard","round")
 BG_DATA_RE=re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$")
 MAX_BG_BYTES=1572864
+_INFO_NODE_RE=re.compile(r"(?i)(剩余|流量|过期|到期|官网|网址|通知|套餐|重置|订阅|traffic|expire|renew|notice|status|website|channel)")
+
+
+def _pick_real_node(pool):
+    for idx, n in enumerate(pool):
+        name = str(n.get("name") or "")
+        if name and not _INFO_NODE_RE.search(name):
+            return idx
+    return 0
+
+
+def _remove_node_index(d, i, empty_default="BLOCK"):
+    d["nodes"].pop(i)
+    if len(d["nodes"]) < 2:
+        d["automatic"] = False
+        d["autoFast"] = False
+    if i <= d["selected"]:
+        d["selected"] = max(0, d["selected"] - 1)
+    if not d["nodes"] and d["default"] == "PROXY":
+        d["default"] = empty_default
+    for ch in d.get("channels", ()):
+        ex = str(ch.get("exit", ""))
+        if ex.startswith("N") and ex[1:].isdigit():
+            idx = int(ex[1:])
+            if idx == i:
+                ch["exit"] = "PROXY"
+                if not d["nodes"]:
+                    ch["enabled"] = False
+            elif idx > i:
+                ch["exit"] = f"N{idx-1}"
+        elif not d["nodes"] and ex not in ("DIRECT", "BLOCK"):
+            ch["enabled"] = False
+    reindexed = []
+    for raw_ln in d.get("lines", "").splitlines():
+        stripped = raw_ln.strip()
+        prefix = ""
+        body = stripped
+        if stripped.startswith("#"):
+            prefix = "# "
+            body = stripped[1:].strip()
+        parts = body.split()
+        if len(parts) == 2 and filters.is_node_action(parts[0].upper()):
+            idx = int(parts[0][1:])
+            if idx == i:
+                reindexed.append(f"{prefix}PROXY {parts[1]}")
+            elif idx > i:
+                reindexed.append(f"{prefix}N{idx-1} {parts[1]}")
+            else:
+                reindexed.append(raw_ln)
+        else:
+            reindexed.append(raw_ln)
+    d["lines"] = "\n".join(reindexed)
 
 
 def _default_appearance():
-    return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",hasBg=False,bgMime="")
+    return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",hasBg=False,bgMime="",lang="zh")
 
 
 def _validate_image_magic(mime,raw):
@@ -51,9 +104,12 @@ class Service:
     def __init__(self,send):
         self.send=send
         self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
-                       auto=False,automatic=False,autoFast=False,fallback=True,target=DEFAULT,sources=[],ruleSources=[],
+                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=True,target=DEFAULT,sources=[],ruleSources=[],
+                       bypass=list(inherit.DEFAULT_BYPASS),
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS])
         self.data.update(b.load())
+        if not isinstance(self.data.get("bypass"), list):
+            self.data["bypass"]=list(inherit.DEFAULT_BYPASS)
         self.data["engine"]=cores.preferred_engine(self.data["engine"])
         if not isinstance(self.data.get("channels"), list) or not self.data["channels"]:
             self.data["channels"]=[dict(c) for c in filters.DEFAULT_CHANNELS]
@@ -113,6 +169,7 @@ class Service:
                     if saved.get("style") in UI_STYLES: self.appearance["style"]=saved["style"]
                     if saved.get("bgPreset") in BG_PRESETS: self.appearance["bgPreset"]=saved["bgPreset"]
                     if saved.get("radius") in RADIUS_MODES: self.appearance["radius"]=saved["radius"]
+                    if saved.get("lang") in ("zh","en"): self.appearance["lang"]=saved["lang"]
                     for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,24),("cardOpacity",55,100)):
                         if k in saved:
                             self.appearance[k]=max(lo,min(hi,int(saved[k])))
@@ -173,6 +230,35 @@ class Service:
         owner=self._system_proxy_owner()
         return "手动代理" if any(x in owner for x in ("@", "?", "#")) else owner
 
+    def _own_pids(self):
+        proc=getattr(self.core,"proc",None) if self.core else None
+        pid=getattr(proc,"pid",None) if proc else None
+        return [pid] if pid else []
+
+    def _port_occupant(self,refresh=False):
+        if not b.WINDOWS:
+            return None
+        now=time.monotonic()
+        cache=getattr(self,"_occ_cache",None)
+        if not refresh and cache and now-cache[0]<1.5:
+            return cache[1]
+        target=None
+        if self.core and not self.reclaimed and self.port!=self.port_target and self.port_target:
+            target=self.port_target
+        elif not self.system:
+            try: target=inherit.system_port(inherit.read_system())
+            except OSError: target=None
+            if not target and (not self.core or self.port!=self.data["port"]):
+                if inherit._port_in_use(self.data["port"]):
+                    target=self.data["port"]
+        occ=None
+        if target:
+            info=takeover.inspect_port(target,exclude_pids=self._own_pids())
+            if info:
+                occ={k:info[k] for k in ("port","app","names","stoppable","reason")}
+        self._occ_cache=(now,occ)
+        return occ
+
     def state(self):
         d=self.data
         if self._checked_nodes is not d["nodes"]:
@@ -181,6 +267,7 @@ class Service:
         self.send(dict(event="state",platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
             port=self.port_target if self.reclaimed else self.port,backupPort=self.port if self.reclaimed else None,upstream=self.upstream,bypassCount=self.bypass_count,
             systemProxyOwner=self._public_proxy_owner(),
+            portOccupant=self._port_occupant(),
             portMode=d["portMode"],inheritedPort=self.ports.original,portTarget=self.port_target,
             autoReclaim=bool(d["portMode"]=="inherit" and not self.process_routes and self.mode!="tun" and self.ports.original==self.port_target),
             portShifted=bool(self.core and not self.reclaimed and self.port!=self.port_target),
@@ -203,7 +290,8 @@ class Service:
             sources=[dict(domain=urlsplit(s["url"]).hostname,updated=s["updated"],
             count=len(s["names"]),auto=s["auto"]) for s in d["sources"]],
             channels=d["channels"],
-            **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),preferredPort=d["port"]))
+            bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
+            **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",True)),preferredPort=d["port"]))
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
 
@@ -235,7 +323,7 @@ class Service:
                 raise ValueError("系统代理指向本工作台，已阻止转发回环")
             label=" · ".join(("" if k=="all" else k.upper()+" ")+f'{v["server"]}:{v["port"]}' for k,v in servers.items())
             return cfg,snap,label or "系统直连"
-        cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust")
+        cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()))
         if (d["automatic"] or d.get("autoFast")) and len(d["nodes"])>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
             health.enable(cfg,d["selected"],d["target"])
         return cfg,None,""
@@ -341,7 +429,7 @@ class Service:
                     await cleanup
                     raise
 
-    async def start(self,mode,d,force=False):
+    async def start(self,mode,d,force=False,clean_restore=False):
         if mode not in MODES: raise ValueError("入口不可用")
         if b.BACKUP.exists() and not self.system: raise RuntimeError("请先恢复上次系统代理")
         if mode=="tun" and not (b.WINDOWS or b.MAC_APP):
@@ -402,7 +490,7 @@ class Service:
             renew=bool(previous_owner and previous_owner==owner)
             self.system=True
             try:
-                b.system_on(self.port,force=force or renew)
+                b.system_on(self.port,force=force or renew,clean_restore=clean_restore,bypass=d.get("bypass",()))
                 if force or renew: self.takeover_owner=owner
             except b.ProxyOccupied as exc:
                 self.system=False
@@ -423,7 +511,7 @@ class Service:
         core = self.core
         if not isinstance(core, cores.RustCore) or core.current_rules is None:
             return False
-        mutable = {"lines", "default", "channels", "ruleSources"}
+        mutable = {"lines", "default", "channels", "ruleSources", "bypass"}
         if any(data.get(k) != self.data.get(k) for k in data.keys() | self.data.keys() if k not in mutable):
             return False
         cfg, _, _ = self.config(self.mode, data, port=self.port)
@@ -664,6 +752,9 @@ class Service:
             if "radius" in msg:
                 if msg["radius"] not in RADIUS_MODES: raise ValueError("未知圆角风格")
                 self.appearance["radius"]=msg["radius"]
+            if "lang" in msg:
+                if msg["lang"] not in ("zh","en"): raise ValueError("不支持的界面语言")
+                self.appearance["lang"]=msg["lang"]
             for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,24),("cardOpacity",55,100)):
                 if k in msg:
                     self.appearance[k]=max(lo,min(hi,int(msg[k])))
@@ -781,6 +872,7 @@ class Service:
         if op=="start":
             previous=self.mode
             running=bool(self.core)
+            self._occ_cache=None
             try: await self.start(msg["mode"],d,force=bool(msg.get("force",False)))
             except Exception:
                 if msg.get("changed") and self.core: await self.stop()
@@ -789,6 +881,104 @@ class Service:
                 if running and not self.core and previous=="local" and previous!=msg["mode"]:
                     await self.start(previous,d)
                 raise
+            return
+        if op=="takeover":
+            if not b.WINDOWS: raise RuntimeError("当前平台不支持自动关闭原代理内核")
+            self._occ_cache=None
+            occ=self._port_occupant(refresh=True)
+            sys_snap=None
+            try: sys_snap=inherit.read_system()
+            except OSError: pass
+            sys_port=inherit.system_port(sys_snap) if sys_snap else None
+            target_port=int(msg.get("port") or (occ["port"] if occ else 0) or sys_port or self.port_target or d["port"] or 7890)
+            if not 1<=target_port<=65535 or target_port==self.management_port:
+                raise ValueError("目标接管端口无效")
+            mode=msg.get("mode","system")
+            if mode not in ("system","local"): raise ValueError("接管入口仅支持系统代理或本地代理")
+            if mode=="system" and sys_snap and sys_snap[2]:
+                raise RuntimeError("检测到系统 PAC 自动配置，请先关闭 PAC 后再接管系统代理")
+            live=takeover.inspect_port(target_port,exclude_pids=self._own_pids())
+            if live and not live["stoppable"]:
+                if msg.get("startup"):
+                    # Do not kill unknown non-proxy processes on startup; fall back cleanly.
+                    await self.start("system",d,force=True,clean_restore=True)
+                    self.log(live["reason"]+"，已使用避让端口启动系统代理")
+                    return
+                raise RuntimeError(live["reason"] or f"端口 {target_port} 被非已知代理进程占用，无法自动关闭")
+            app_hint=live["app"] if live else (occ["app"] if occ else "")
+            # Prune stale loopback nodes pointing to target_port (e.g. previously imported
+            # "系统继承 · 127.0.0.1:7890"), which would otherwise block port 7890 and loop back.
+            stale_loopbacks=[
+                idx for idx,n in enumerate(d["nodes"])
+                if int(n.get("port") or 0)==target_port
+                and str(n.get("server","")).strip("[]").lower() in ("127.0.0.1","localhost","::1","0.0.0.0")
+            ]
+            for idx in reversed(stale_loopbacks):
+                _remove_node_index(d,idx,empty_default="DIRECT")
+            # Preserve any custom system ProxyOverride domains (e.g. from FlClash) when bypass is still default.
+            if sys_snap and sys_snap[1] and d.get("bypass")==inherit.DEFAULT_BYPASS:
+                try:
+                    merged_bp=inherit.normalize_bypass_list(list(d["bypass"])+sys_snap[1].split(";"))
+                    if merged_bp: d["bypass"]=merged_bp
+                except ValueError:
+                    pass
+            imported_count=0
+            imported_app=""
+            if msg.get("importNodes") and not d["nodes"]:
+                try:
+                    pub_items,sec_map=await aio.to_thread(migrate.scan_clients)
+                    chosen=None
+                    if app_hint:
+                        matched=[c for c in pub_items if app_hint.lower() in c["app"].lower() and c["count"]>0]
+                        if matched: chosen=max(matched,key=lambda c:c["count"])
+                    if not chosen and pub_items:
+                        chosen=max(pub_items,key=lambda c:c["count"])
+                    if chosen and chosen["id"] in sec_map:
+                        raw,_=await aio.to_thread(migrate.read_candidate,sec_map[chosen["id"]])
+                        parsed,_=nodes.parse_report(raw)
+                        if parsed:
+                            d["nodes"]=parsed
+                            d["selected"]=_pick_real_node(parsed)
+                            d["default"]="PROXY"
+                            if d.get("lines","").strip()=="BLOCK ads.example.org" and "cn_smart" in filters.RULE_PRESETS:
+                                d["lines"]=filters.RULE_PRESETS["cn_smart"]["lines"]
+                            imported_count=len(parsed)
+                            imported_app=chosen["app"]
+                except Exception:
+                    pass
+            elif d["nodes"] and msg.get("startup") and d.get("default")=="DIRECT" and d.get("lines","").strip()=="BLOCK ads.example.org":
+                d["default"]="PROXY"
+            previous_mode=self.mode
+            was_running=bool(self.core)
+            await self.stop()
+            stopped={"ok":True,"port":target_port,"app":"","stopped":[]}
+            if live and live["stoppable"]:
+                try:
+                    stopped=await aio.to_thread(takeover.stop_occupant,target_port,self._own_pids())
+                except Exception:
+                    if was_running:
+                        try: await self.start(previous_mode,self.data)
+                        except Exception: pass
+                    raise
+            d["port"]=target_port
+            if d.get("portMode")=="fixed":
+                d["portMode"]="inherit"
+            self.ports.remember(target_port,target_port)
+            self.data=d
+            b.save(d)
+            self._occ_cache=None
+            await self.start(mode,d,force=True,clean_restore=True)
+            procs="、".join(stopped["stopped"])
+            app_name=stopped["app"] or app_hint or imported_app or "原代理"
+            extra=f"，并自动导入 {imported_count} 个节点" if imported_count else ""
+            if procs:
+                self.log(f"已关闭 {app_name}（{procs}）并彻底接管 127.0.0.1:{self.port}{extra}")
+            elif imported_count:
+                self.log(f"已从 {imported_app} 自动导入 {imported_count} 个节点并接管 127.0.0.1:{self.port}")
+            else:
+                self.log(f"已无缝接管系统代理 127.0.0.1:{self.port}")
+            if imported_count and d["nodes"] and not self.testing:
+                self.queue_speed()
             return
         if op=="resolver":
             port=int(msg["port"])
@@ -883,6 +1073,48 @@ class Service:
             else:
                 await self.commit(d,mode="local" if not self.core or self.mode=="follow" else self.mode)
             self.log(f"已切换{'同地区' if same_reg else '备用'} IP · {d['nodes'][nxt]['name']}")
+            return
+        if op=="bypass":
+            act=str(msg.get("action",""))
+            cur=list(d.get("bypass",inherit.DEFAULT_BYPASS))
+            if act=="add":
+                raw=msg.get("value","")
+                incoming=inherit.normalize_bypass_list(raw)
+                if not incoming: raise ValueError("请输入要排除的域名、通配符或 IP 段")
+                d["bypass"]=inherit.normalize_bypass_list(incoming+cur)
+                note=f"已添加 {len(incoming)} 条排除域名"
+            elif act=="remove":
+                if "index" in msg:
+                    idx=int(msg["index"])
+                    if not 0<=idx<len(cur): raise ValueError("未找到对应的排除项")
+                    removed=cur.pop(idx)
+                else:
+                    val=str(msg.get("value","")).strip().lower()
+                    cur=[x for x in cur if x.lower()!=val]
+                    removed=val
+                d["bypass"]=cur
+                note=f"已移除排除域名 {removed}"
+            elif act=="preset_cn":
+                d["bypass"]=inherit.normalize_bypass_list(inherit.COMMON_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
+                note=f"已添加常用国内与局域网排除项（共 {len(d['bypass'])} 项）"
+            elif act=="import_system":
+                snap=inherit.read_system()
+                if not snap[1]: raise ValueError("当前系统代理未设置排除域名")
+                d["bypass"]=inherit.normalize_bypass_list(snap[1].split(";")+cur)
+                note=f"已合并系统代理排除域名（共 {len(d['bypass'])} 项）"
+            elif act=="reset":
+                d["bypass"]=list(inherit.DEFAULT_BYPASS)
+                note="已恢复默认排除域名列表"
+            elif act=="replace":
+                d["bypass"]=inherit.normalize_bypass_list(msg.get("text",""))
+                note=f"已更新排除域名列表（共 {len(d['bypass'])} 项）"
+            else:
+                raise ValueError("未知排除域名操作")
+            await self.commit(d)
+            if self.system:
+                try: b.update_system_bypass(d["bypass"])
+                except OSError: pass
+            self.log(note)
             return
         if op=="rulePreset":
             key=str(msg.get("preset",""))
@@ -1126,12 +1358,13 @@ class Service:
             if not 1<=port<=65535: raise ValueError("端口范围为 1–65535")
             auto_fast=bool(msg.get("autoFast",d.get("autoFast",False)))
             fallback=bool(msg.get("fallback",d.get("fallback",True)))
+            auto_takeover=bool(msg.get("autoTakeover",d.get("autoTakeover",True)))
             if (msg["automatic"] or auto_fast) and len(d["nodes"])<2: raise ValueError("智能切换或自动优选至少需要两个节点")
             if msg["target"]!=d["target"] or msg["auto"] and not d["auto"]: self.next_test=0
             if port==self.management_port: raise ValueError("代理端口不能与管理端口相同")
             if d["engine"]=="rust" and d["dnsMode"]!="off" and port==d["dnsPort"]:
                 raise ValueError("代理端口不能与 DNS 端口相同")
-            d.update(target=msg["target"],auto=msg["auto"],automatic=msg["automatic"],autoFast=auto_fast,fallback=fallback,port=port)
+            d.update(target=msg["target"],auto=msg["auto"],automatic=msg["automatic"],autoFast=auto_fast,fallback=fallback,autoTakeover=auto_takeover,port=port)
             policy=msg.get("portMode",d["portMode"])
             if policy not in inherit.PORT_MODES: raise ValueError("未知端口策略")
             region=msg.get("speedRegion",d["speedRegion"])
@@ -1181,7 +1414,13 @@ class Service:
 
     async def loop(self):
         self.state()
-        if not b.BACKUP.exists(): await self.execute(dict(cmd="start",mode="follow"))
+        if not b.BACKUP.exists():
+            if b.WINDOWS and self.data.get("autoTakeover",True):
+                await self.execute(dict(cmd="takeover",mode="system",importNodes=True,startup=True))
+                if not self.core:
+                    await self.execute(dict(cmd="start",mode="follow"))
+            else:
+                await self.execute(dict(cmd="start",mode="follow"))
         while True:
             now=time.monotonic()
             core=self.core

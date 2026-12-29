@@ -12,6 +12,9 @@ using Microsoft.Web.WebView2.Core;
 class WingView : Form {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd,IntPtr hAfter,int x,int y,int cx,int cy,uint flags);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr hWnd,IntPtr rect,IntPtr hrgn,uint flags);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd,int msg,IntPtr wParam,IntPtr lParam);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle,int key,ref int value,int size);
     WebView2 view=new WebView2();
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
@@ -38,6 +41,28 @@ class WingView : Form {
     EventWaitHandle restore;
     Icon iconOn, iconTun, iconOff;
     string trayState="off";
+    int lastTheme=-1;
+    void ApplyTitleBarTheme(bool night, bool force=false){
+        int dark=night?1:0;
+        if(!force && lastTheme==dark)return;
+        lastTheme=dark;
+        if(DwmSetWindowAttribute(Handle,20,ref dark,4)!=0)
+            DwmSetWindowAttribute(Handle,19,ref dark,4);
+        int capColor=night?0x0026160d:0x00fdfaf8;
+        int txtColor=night?0x00f9f5f1:0x002a170f;
+        DwmSetWindowAttribute(Handle,35,ref capColor,4);
+        DwmSetWindowAttribute(Handle,36,ref txtColor,4);
+        BackColor=night?Color.FromArgb(10,17,31):Color.FromArgb(243,246,250);
+        try{view.DefaultBackgroundColor=BackColor;}catch{}
+        if(Visible){
+            SetWindowPos(Handle,IntPtr.Zero,0,0,0,0,0x0037);
+            RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0585);
+            if(Form.ActiveForm==this){
+                SendMessage(Handle,0x0086,IntPtr.Zero,IntPtr.Zero);
+                SendMessage(Handle,0x0086,new IntPtr(1),IntPtr.Zero);
+            }
+        }
+    }
     static Icon BuildCircularStatusIcon(Image bird, Color ring, Color dotColor, Color fillTop, Color fillBot, bool active){
         const int S=64;
         using(var bmp=new Bitmap(S,S)){
@@ -137,7 +162,9 @@ class WingView : Form {
     }
     void RestoreView(){
         Show(); if(WindowState==FormWindowState.Minimized)WindowState=FormWindowState.Normal;
-        Activate(); view.Focus();
+        Activate();
+        if(lastTheme>=0)ApplyTitleBarTheme(lastTheme==1,true);
+        view.Focus();
     }
     WingView(bool testing){
         test=testing;
@@ -207,8 +234,7 @@ class WingView : Form {
                         ready=true; result=0;Post(trayLive?"{\"tray\":true}":"{\"tray\":false}");Send("{\"cmd\":\"ready\",\"tray\":"+(trayLive?"true":"false")+"}");
                         var thread=new Thread(Read);thread.IsBackground=true;thread.Start();
                     }else if(msg=="night"||msg=="day"){
-                        int dark=msg=="night"?1:0;
-                        DwmSetWindowAttribute(Handle,20,ref dark,4);
+                        ApplyTitleBarTheme(msg=="night");
                     }else if(msg=="status:on"||msg=="status:tun"||msg=="status:off"){
                         ApplyStatusIcon(msg.Substring(7));
                     }else if(msg=="minimize"){WindowState=FormWindowState.Minimized;}

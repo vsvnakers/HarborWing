@@ -12,7 +12,7 @@ import filters
 import bridge
 
 FILES = {"/"+name: ROOT/"desktop"/name for name in
-         ("shell.css", "shell.js", "icons.js", "browser.js")}
+         ("shell.css", "shell.js", "icons.js", "i18n.js", "browser.js")}
 FILES["/"] = ROOT/"desktop/home.html"
 FILES["/harbor.png"] = ROOT/"docs/harbor.png"
 TYPES = {".html":"text/html; charset=utf-8", ".css":"text/css",

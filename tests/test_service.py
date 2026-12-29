@@ -130,6 +130,7 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(second.close)
         a, b = [s.sockets[0].getsockname()[1] for s in (first, second)]
         self.s.data["port"] = a
+        self.s.data["autoTakeover"] = False
         with patch.object(inherit, "read_system") as read, patch.object(bridge, "system_on") as write:
             read.return_value = (f"127.0.0.1:{a}", "", False, False)
             self.s.task(self.s.loop())
