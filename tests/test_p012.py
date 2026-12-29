@@ -414,6 +414,41 @@ class TestP012Features(unittest.TestCase):
 
         bridge.raise_fd_limit()
 
+    def test_stale_backup_auto_recovers_without_blocking_start(self):
+        import tempfile
+        from pathlib import Path
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bak = Path(tmp) / "backup.json"
+            bak.write_text("{corrupt", encoding="utf8")
+            events = []
+            with mock.patch.object(bridge, "HOME", Path(tmp)), \
+                 mock.patch.object(bridge, "STATE", Path(tmp) / "profile.bin"), \
+                 mock.patch.object(bridge, "BACKUP", bak), \
+                 mock.patch.object(bridge, "autostart_get", return_value=False):
+                svc = service.Service(events.append)
+                # 1. Corrupt backup is cleaned up automatically
+                svc._auto_recover_stale_backup()
+                self.assertFalse(bak.exists())
+
+                # 2. Valid leftover backup calls restore() and clears cleanly
+                bak.write_text('[{"ProxyEnable":[0,4]},{"ProxyEnable":[1,4]}]', encoding="utf8")
+                with mock.patch.object(bridge, "restore", side_effect=lambda: bak.unlink()) as m_rest:
+                    svc._auto_recover_stale_backup()
+                    m_rest.assert_called_once()
+                    self.assertFalse(bak.exists())
+
+                # 3. Conflict RuntimeError is logged cleanly without raising
+                bak.write_text('[{"ProxyEnable":[0,4]},{"ProxyEnable":[1,4]}]', encoding="utf8")
+                def conflict():
+                    bak.unlink()
+                    raise RuntimeError("系统代理已被其他程序修改")
+                with mock.patch.object(bridge, "restore", side_effect=conflict):
+                    svc._auto_recover_stale_backup()
+                    self.assertFalse(bak.exists())
+                    self.assertTrue(any(e.get("event") == "notice" and e.get("kind") == "error" for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()

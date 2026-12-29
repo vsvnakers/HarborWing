@@ -454,8 +454,28 @@ class Service:
                     await cleanup
                     raise
 
+    def _auto_recover_stale_backup(self):
+        """Auto-restore a leftover system-proxy backup from an abnormal exit without clobbering other apps."""
+        if not b.BACKUP.exists() or self.system:
+            return
+        try:
+            b.restore()
+            self.log("已自动恢复上次异常退出残留的系统代理设置")
+        except (ValueError, KeyError, TypeError):
+            try:
+                b.BACKUP.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.log("已清理损坏的系统代理备份文件")
+        except RuntimeError as exc:
+            self.log(str(exc), "error")
+        except OSError:
+            pass
+
     async def start(self,mode,d,force=False,clean_restore=False):
         if mode not in MODES: raise ValueError("入口不可用")
+        if b.BACKUP.exists() and not self.system:
+            self._auto_recover_stale_backup()
         if b.BACKUP.exists() and not self.system: raise RuntimeError("请先恢复上次系统代理")
         if mode=="tun" and not (b.WINDOWS or b.MAC_APP):
             raise RuntimeError("当前平台还不支持 TUN")
@@ -1616,6 +1636,7 @@ class Service:
         except Exception: self.log("健康检查未获响应","error")
 
     async def loop(self):
+        self._auto_recover_stale_backup()
         self.state()
         if not b.BACKUP.exists():
             if b.WINDOWS and self.data.get("autoTakeover",True):

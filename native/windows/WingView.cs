@@ -1121,6 +1121,7 @@ class WingView : Form {
             string pol = id.Substring(4);
             Post("{\"trayAction\":\"policy\",\"value\":\"" + pol + "\"}");
         } else if (id == "quit") {
+            Send("{\"cmd\":\"quit\"}");
             quitting = true;
             Close();
         }

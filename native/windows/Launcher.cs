@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.4-beta.3")]
+[assembly: AssemblyInformationalVersion("0.6.4-beta.4")]
 [assembly: AssemblyVersion("0.6.4.0")]
 class Launcher {
     static string ComputePayloadHash() {
@@ -44,12 +44,28 @@ class Launcher {
         return count;
     }
 
+    static bool IsRuntimeInUse(string dir) {
+        foreach (string name in new[] { "pythonw.exe", "WingView.exe", "harborwing-core.exe", "mihomo.exe" }) {
+            string exe = Path.Combine(dir, name);
+            if (!File.Exists(exe)) continue;
+            try {
+                using (var fs = new FileStream(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            } catch (IOException) {
+                return true;
+            } catch (UnauthorizedAccessException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static void CleanupOldRuntimes(string runtimeRoot, string keepName) {
         try {
             if (!Directory.Exists(runtimeRoot)) return;
             foreach (string dir in Directory.GetDirectories(runtimeRoot)) {
                 string name = Path.GetFileName(dir);
                 if (string.Equals(name, keepName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsRuntimeInUse(dir)) continue;
                 try { Directory.Delete(dir, true); }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
@@ -120,7 +136,7 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.4-beta.3";
+        return "0.6.4-beta.4";
     }
 
     [STAThread]

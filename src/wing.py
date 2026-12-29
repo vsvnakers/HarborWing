@@ -52,16 +52,21 @@ async def launch(test=False, samples=()):
                 else:
                     panel=Panel(service)
                     service.task(service.loop())
-                    service.task(reopen(panel,enable))
+                    def handoff_desktop():
+                        if proc.returncode is not None:
+                            panel.closed.set()
+                    service.task(reopen(panel,enable,handoff_desktop))
                     async def wait_quit():
                         await panel.closed.wait()
                         proc.stdin.close()
                     service.task(wait_quit())
             elif op=="passed" and test: passed=True
+            elif op=="quit" and not test:
+                if panel: panel.closed.set()
             elif service and not test:
                 service.task(enable() if op=='web' else service.execute(msg))
         result=await proc.wait()
-        if panel and panel.connected.is_set():
+        if result==0 and panel and panel.active_recently():
             await panel.closed.wait()
             return True
         return result==0 and (passed if test else service is not None)

@@ -4,6 +4,7 @@ from collections import deque
 import json
 import os
 import secrets
+import time
 import webbrowser
 from http import HTTPStatus
 
@@ -27,6 +28,7 @@ class Panel:
         self.service = service or Service(self.publish)
         self.closed = aio.Event()
         self.connected = aio.Event()
+        self.last_poll = 0.0
         self.serial = 0
         self.latest = {}
         self.delay_updates = {}
@@ -90,6 +92,7 @@ class Panel:
                 private.append(dict(event="notice",message=str(exc),kind="error",time=""))
         elif op == "poll":
             self.connected.set()
+            self.last_poll = time.monotonic()
         elif isinstance(op,str) and op in COMMANDS:
             msg.pop("changed", None)
             if op=="start" and not bridge.WINDOWS and msg.get("mode") in ("system","tun"):
@@ -120,7 +123,10 @@ class Panel:
             return 403, "", b""
         if method=="GET" and path in FILES:
             file = FILES[path]
-            body = file.read_bytes()
+            try:
+                body = file.read_bytes()
+            except OSError:
+                return 500, "text/plain; charset=utf-8", b"Console files unavailable. Please restart HarborWing."
             if path=="/":
                 body = body.replace(b"https://assets.harborwing.invalid/harbor.png", b"/harbor.png")
                 body = body.replace(b'<script src="shell.js">', b'<script src="browser.js"></script><script src="shell.js">')
@@ -163,6 +169,9 @@ class Panel:
             self.handlers.discard(aio.current_task())
             self.clients.discard(writer)
             writer.close()
+
+    def active_recently(self, window=15.0):
+        return self.connected.is_set() and not self.closed.is_set() and (time.monotonic() - self.last_poll) <= window
 
     async def close(self):
         if self.server:
