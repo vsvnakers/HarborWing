@@ -259,8 +259,13 @@ impl Config {
         };
         let nodes = data["proxies"].as_array().ok_or_else(bad)?.clone();
         for (i, n) in nodes.iter().enumerate() {
-            if n["name"] != format!("N{i}")
-                || !matches!(
+            if n["name"] != format!("N{i}") {
+                return Err(bad());
+            }
+            if n["type"] == "disabled" {
+                continue;
+            }
+            if !matches!(
                     n["type"].as_str(),
                     Some("http" | "socks5" | "ss" | "vmess" | "vless" | "trojan" | "hysteria2")
                 )
@@ -319,10 +324,16 @@ impl Config {
             }
         }
         let group = data["proxy-groups"][0]["proxies"][0].as_str();
-        let active = AtomicUsize::new(match group {
+        let active_idx = match group {
             Some(s) => index(s, nodes.len())?,
             None => 0,
-        });
+        };
+        if let Some(n) = nodes.get(active_idx) {
+            if group.is_some() && n["type"] == "disabled" {
+                return Err(bad());
+            }
+        }
+        let active = AtomicUsize::new(active_idx);
 
         let rules = Rules::compile(&data["rules"], nodes.len(), group.is_some())?;
         let fallback = data["fallback"].as_bool().unwrap_or(false);

@@ -2,9 +2,11 @@
 import ctypes as c
 import os
 import socket
-from ranking import top_rows
 import struct
+import time
 from pathlib import PureWindowsPath
+import filters
+from ranking import top_rows
 
 def clients(port):
     if os.name!="nt": return {}
@@ -30,9 +32,111 @@ def clients(port):
         finally: kernel.CloseHandle(h)
     return result
 
-def describe(core,port,names):
+class ChannelTracker:
+    """Tracks per-channel byte totals, rates, active counts, and exits across polls."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._seen = {}
+        self._totals = {}
+        self._last_at = None
+
+    def update(self, conns, closed, channels, names, now=None):
+        now = time.monotonic() if now is None else float(now)
+        matchers = filters.compile_channel_matchers(channels)
+        ch_ids = [cid for cid, _ in matchers]
+        for cid in ch_ids:
+            self._totals.setdefault(cid, [0, 0])
+        valid = set(ch_ids)
+        for k in list(self._totals):
+            if k not in valid:
+                del self._totals[k]
+
+        tick_up = {cid: 0 for cid in ch_ids}
+        tick_down = {cid: 0 for cid in ch_ids}
+        active_cnt = {cid: 0 for cid in ch_ids}
+        exits = {cid: [] for cid in ch_ids}
+        next_seen = {}
+        conn_channels = {}
+
+        # Process active connections first so any id still in active is never double-counted in closed.
+        for item in conns or ():
+            id_key = str(item.get("id") or "")
+            m = item.get("metadata") or {}
+            host = m.get("host") or ""
+            hits = filters.match_channel_ids(host, matchers)
+            if id_key and hits:
+                conn_channels[id_key] = list(hits)
+            cur_up = max(0, int(item.get("upload") or 0))
+            cur_down = max(0, int(item.get("download") or 0))
+            if id_key:
+                prev_up, prev_down = self._seen.get(id_key, (0, 0))
+                next_seen[id_key] = (cur_up, cur_down)
+            else:
+                prev_up, prev_down = 0, 0
+            du = max(0, cur_up - prev_up)
+            dd = max(0, cur_down - prev_down)
+            if hits:
+                chain_out = " → ".join((names or {}).get(x, x) for x in reversed(item.get("chains") or []))
+                for cid in hits:
+                    self._totals[cid][0] += du
+                    self._totals[cid][1] += dd
+                    tick_up[cid] += du
+                    tick_down[cid] += dd
+                    active_cnt[cid] += 1
+                    if chain_out and chain_out not in exits[cid] and len(exits[cid]) < 2:
+                        exits[cid].append(chain_out)
+
+        # Drain recently closed connections (Rust core) to capture short-lived requests accurately.
+        for item in closed or ():
+            id_key = str(item.get("id") or "")
+            if id_key and id_key in next_seen:
+                continue
+            cur_up = max(0, int(item.get("upload") or 0))
+            cur_down = max(0, int(item.get("download") or 0))
+            prev_up, prev_down = self._seen.get(id_key, (0, 0)) if id_key else (0, 0)
+            du = max(0, cur_up - prev_up)
+            dd = max(0, cur_down - prev_down)
+            host = item.get("host") or (item.get("metadata") or {}).get("host") or ""
+            hits = filters.match_channel_ids(host, matchers)
+            if hits:
+                chain_out = " → ".join((names or {}).get(x, x) for x in reversed(item.get("chains") or []))
+                for cid in hits:
+                    self._totals[cid][0] += du
+                    self._totals[cid][1] += dd
+                    tick_up[cid] += du
+                    tick_down[cid] += dd
+                    if chain_out and chain_out not in exits[cid] and len(exits[cid]) < 2:
+                        exits[cid].append(chain_out)
+
+        self._seen = next_seen
+        dt = (now - self._last_at) if (self._last_at is not None and now > self._last_at) else 1.0
+        self._last_at = now
+        dt = max(0.2, dt)
+
+        result = {}
+        for cid in ch_ids:
+            tot_up, tot_down = self._totals[cid]
+            result[cid] = dict(
+                up=tot_up,
+                down=tot_down,
+                upRate=round(tick_up[cid] / dt, 1),
+                downRate=round(tick_down[cid] / dt, 1),
+                count=active_cnt[cid],
+                exits=exits[cid],
+            )
+        return result, conn_channels
+
+
+def describe(core,port,names,channels=None,tracker=None):
     raw=core.call("connections")
     conns=raw.get("connections") or []
+    ch_stats=None
+    conn_channels={}
+    if channels is not None:
+        tr=tracker if tracker is not None else ChannelTracker()
+        ch_stats,conn_channels=tr.update(conns,raw.get("closed"),channels,names)
     restricted=False
     owners=None
     rows=[]
@@ -45,8 +149,14 @@ def describe(core,port,names):
                 restricted=owners is None
                 owners=owners or {}
             process=owners.get(str(m.get("sourcePort")))
-        rows.append(dict(id=item.get("id"),app=process or "未识别",
+        row=dict(id=item.get("id"),app=process or "未识别",
             dest=(m.get("host") or m.get("destinationIP") or "—")+":"+str(m.get("destinationPort","")),
             net=str(m.get("network","")).upper(),out=" → ".join(names.get(x,x) for x in reversed(item.get("chains") or [])),
-            rule=item.get("rule"),up=item.get("upload",0),down=item.get("download",0)))
-    return dict(up=raw.get("uploadTotal",0),down=raw.get("downloadTotal",0),count=len(conns),rows=rows,restricted=restricted)
+            rule=item.get("rule"),up=item.get("upload",0),down=item.get("download",0))
+        if channels is not None:
+            row["channels"]=conn_channels.get(str(item.get("id") or ""),[])
+        rows.append(row)
+    out=dict(up=raw.get("uploadTotal",0),down=raw.get("downloadTotal",0),count=len(conns),rows=rows,restricted=restricted)
+    if ch_stats is not None:
+        out["channels"]=ch_stats
+    return out

@@ -80,7 +80,16 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
-    if tag == "v0.6.3":
+    if tag == "v0.6.4-beta.1":
+        notes += """
+### v0.6.4-beta.1 更新
+
+- **HarborWing Core（Rust）完整支持旧版 VMess（`alterId > 0`）**：零额外依赖实现 VMess Legacy MD5（`alterId` 派生 ID、HMAC-MD5、AES-128-CFB 与 MD5 响应解密），全面打通 TCP 与 UDP 转发并通过真实互操作测试，旧版 VMess 节点现可 100% 通过 Rust 预检。
+- **Rust 内核部分不兼容节点自动跳过**：当订阅中存在少量 Rust 暂未支持的节点协议时，切换到 HarborWing Core 会自动跳过未使用的不兼容槽位，不再阻塞整包切换，也无需手动删除节点。
+- **专用频道实时流量监控（流量与进程页）**：常驻展示 Gemini、ChatGPT、Claude、AI 综合及所有自定义频道的实时上传/下载速率、累计流量与活跃连接数；下方 60 秒双曲线波形区支持一键折叠/展开（点击任意频道卡片展开或切换曲线），支持「仅看此频道连接」一键筛选与「补充域名」自定义追加；Rust 内核新增短连接关闭队列确保短请求零漏算。
+- **AI 专用域名库扩充 & 卡片联动**：同步扩充 Python 与 Rust 内置 AI 域名组（覆盖 Antigravity / CloudCode / Gemini Web / AI Studio / Vertex / ChatGPT / Claude / Cursor / DeepSeek / OpenRouter 等），并在「代理节点」频道卡片上新增独立行实时速率直达入口。
+"""
+    elif tag == "v0.6.3":
         notes += """
 ### v0.6.3 正式版更新
 

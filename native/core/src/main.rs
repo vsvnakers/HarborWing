@@ -118,6 +118,7 @@ struct Stats {
     udp_drops: AtomicU64,
     started: Instant,
     active: Mutex<HashMap<u64, (ConnMeta, Arc<Traffic>)>>,
+    closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
 }
 
 impl Default for Stats {
@@ -133,6 +134,7 @@ impl Default for Stats {
             udp_drops: AtomicU64::new(0),
             started: Instant::now(),
             active: Mutex::new(HashMap::new()),
+            closed: Mutex::new(Vec::new()),
         }
     }
 }
@@ -175,10 +177,31 @@ impl Stats {
     }
 
     fn remove(&self, id: u64) {
-        self.active.lock().unwrap().remove(&id);
+        if let Some((meta, traffic)) = self.active.lock().unwrap().remove(&id) {
+            let up = traffic.up.load(Relaxed);
+            let down = traffic.down.load(Relaxed);
+            if up > 0 || down > 0 {
+                let mut closed = self.closed.lock().unwrap();
+                if closed.len() < 512 {
+                    closed.push((id, meta.host, meta.chain, up, down));
+                }
+            }
+        }
     }
 
     fn snapshot(&self) -> Value {
+        let closed_rows: Vec<_> = std::mem::take(&mut *self.closed.lock().unwrap())
+            .into_iter()
+            .map(|(id, host, chain, up, down)| {
+                json!({
+                    "id": id.to_string(),
+                    "host": host,
+                    "chains": [chain],
+                    "upload": up,
+                    "download": down,
+                })
+            })
+            .collect();
         let rows: Vec<_> = self
             .active
             .lock()
@@ -206,6 +229,7 @@ impl Stats {
             "uploadTotal": self.total.up.load(Relaxed),
             "downloadTotal": self.total.down.load(Relaxed),
             "connections": rows,
+            "closed": closed_rows,
         })
     }
 
@@ -509,5 +533,41 @@ fn main() {
     if run().is_err() {
         reply(0, json!({"ready":false}));
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn stats_closed_drain_captures_short_connections() {
+        let stats = Stats::default();
+        let tr = Arc::new(Traffic::default());
+        let meta = ConnMeta {
+            host: "gemini.google.com".into(),
+            dst_port: 443,
+            src_ip: "127.0.0.1".into(),
+            src_port: 50000,
+            network: "tcp",
+            rule: "DOMAIN-SUFFIX",
+            chain: "N0".into(),
+            process: None,
+        };
+        assert!(stats.insert(1, meta, tr.clone()));
+        tr.up.fetch_add(120, Relaxed);
+        tr.down.fetch_add(480, Relaxed);
+        stats.remove(1);
+
+        let snap1 = stats.snapshot();
+        assert_eq!(snap1["connections"].as_array().unwrap().len(), 0);
+        let closed = snap1["closed"].as_array().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["host"], "gemini.google.com");
+        assert_eq!(closed[0]["upload"], 120);
+        assert_eq!(closed[0]["download"], 480);
+
+        let snap2 = stats.snapshot();
+        assert_eq!(snap2["closed"].as_array().unwrap().len(), 0);
     }
 }

@@ -197,6 +197,201 @@ class TestP012Features(unittest.TestCase):
             asyncio.run(svc.execute({"cmd": "import", "text": txt}))
             self.assertEqual(svc.data["selected"], 1)
 
+    def test_rust_switch_skips_unused_incompatible_nodes(self):
+        import cores
+        events = []
+        with mock.patch("service.b.load", return_value={}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False):
+            svc = service.Service(events.append)
+            svc.data["engine"] = "mihomo"
+            svc.data["default"] = "PROXY"
+            svc.data["nodes"] = [
+                {"name": "Incompat-XHTTP", "type": "vless", "server": "198.51.100.1", "port": 443,
+                 "uuid": "11111111-2222-3333-4444-555555555555", "tls": True, "network": "xhttp", "xhttp-opts": {"path": "/x"}},
+                {"name": "Compat-HTTP", "type": "http", "server": "198.51.100.2", "port": 8080},
+                {"name": "Compat-HTTP-2", "type": "http", "server": "198.51.100.3", "port": 8080},
+            ]
+            svc.data["selected"] = 0
+            svc.data["automatic"] = True
+            svc.data["lines"] = ""
+            # Switch engine to rust (not running -> validates config & auto-selects first compatible node)
+            asyncio.run(svc.execute({"cmd": "engine", "engine": "rust"}))
+            self.assertEqual(svc.data["engine"], "rust")
+            self.assertEqual(svc.data["selected"], 1)
+            cfg, _, _ = svc.config("local", svc.data)
+            self.assertEqual(cfg["proxies"][0]["type"], "disabled")
+            self.assertEqual(cfg["proxies"][1]["type"], "http")
+            self.assertNotIn("N0", cfg["proxy-groups"][0]["proxies"])
+            cores.validate_nodes(cfg["proxies"])
+            # Selecting incompatible node while on Rust produces clean error
+            events.clear()
+            asyncio.run(svc.execute({"cmd": "select", "i": 0}))
+            self.assertEqual(svc.data["selected"], 1)
+            self.assertTrue(any(e.get("event") == "notice" and e.get("kind") == "error" for e in events))
+            # All 3 original nodes remain intact when switching back to Mihomo
+            asyncio.run(svc.execute({"cmd": "engine", "engine": "mihomo"}))
+            self.assertEqual(len(svc.data["nodes"]), 3)
+            self.assertEqual(svc.data["nodes"][0]["network"], "xhttp")
+
+    def test_rust_vmess_legacy_alterid_live_interop(self):
+        import socket, struct, uuid, bridge, cores
+        if not cores.rust_binary():
+            self.skipTest("Rust core binary not built")
+        try:
+            bridge.binary()
+        except Exception:
+            self.skipTest("Mihomo binary not available")
+
+        async def run():
+            async def tcp_handler(r, w):
+                try:
+                    while data := await r.read(16384):
+                        w.write(data)
+                        await w.drain()
+                finally:
+                    w.close()
+            echo_srv = await asyncio.start_server(tcp_handler, "127.0.0.1", 0)
+            echo_port = echo_srv.sockets[0].getsockname()[1]
+
+            class UdpEcho(asyncio.DatagramProtocol):
+                def connection_made(self, tr): self.tr = tr
+                def datagram_received(self, data, addr): self.tr.sendto(data, addr)
+            udp_tr, _ = await asyncio.get_running_loop().create_datagram_endpoint(UdpEcho, local_addr=("127.0.0.1", 0))
+            udp_port = udp_tr.get_extra_info("sockname")[1]
+
+            in_port = bridge.freeport()
+            uid = str(uuid.uuid4())
+            srv = bridge.Core()
+            scfg = bridge.config([], 0, 0, "DIRECT", "")
+            scfg["listeners"] = [{
+                "name": "vm-legacy", "type": "vmess", "port": in_port, "listen": "127.0.0.1", "udp": True,
+                "users": [{"username": "local", "uuid": uid, "alterId": 1}],
+            }]
+            await srv.start(scfg)
+            try:
+                node = {
+                    "name": "VM-Legacy", "type": "vmess", "server": "127.0.0.1", "port": in_port,
+                    "uuid": uid, "alterId": 1, "cipher": "aes-128-gcm", "udp": True,
+                }
+                self.assertEqual(cores.node_issue(node), "")
+                rust = cores.create("rust")
+                listen = bridge.freeport()
+                await rust.start(bridge.config([node], 0, listen, "PROXY", ""))
+                try:
+                    r, w = await asyncio.open_connection("127.0.0.1", listen)
+                    w.write(f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n".encode())
+                    await w.drain()
+                    self.assertIn(b"200", await r.readuntil(b"\r\n\r\n"))
+                    payload = bytes(i % 251 for i in range(32768))
+                    w.write(payload)
+                    await w.drain()
+                    self.assertEqual(await asyncio.wait_for(r.readexactly(len(payload)), 8), payload)
+                    w.close()
+
+                    sr, sw = await asyncio.open_connection("127.0.0.1", listen)
+                    sw.write(b"\x05\x01\x00")
+                    await sw.drain()
+                    self.assertEqual(await sr.readexactly(2), b"\x05\x00")
+                    sw.write(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await sw.drain()
+                    rep = await sr.readexactly(10)
+                    self.assertEqual(rep[1], 0)
+                    relay_port = struct.unpack("!H", rep[8:10])[0]
+                    us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    us.settimeout(5)
+                    pkt = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", udp_port) + b"legacy-vmess-udp"
+                    us.sendto(pkt, ("127.0.0.1", relay_port))
+                    ans, _ = await asyncio.to_thread(us.recvfrom, 4096)
+                    self.assertEqual(ans[10:], b"legacy-vmess-udp")
+                    us.close(); sw.close()
+                finally:
+                    await rust.stop()
+            finally:
+                await srv.stop()
+                echo_srv.close(); udp_tr.close()
+
+        asyncio.run(run())
+
+    def test_channel_traffic_tracker_and_describe(self):
+        import filters
+        import processes
+
+        chs = list(filters.DEFAULT_CHANNELS) + [
+            {"id": "yt", "name": "YouTube", "preset": "", "domains": "youtube.com\ngooglevideo.com", "exit": "REGION:US", "enabled": True}
+        ]
+        matchers = filters.compile_channel_matchers(chs)
+        self.assertEqual(filters.match_channel_ids("generativelanguage.googleapis.com", matchers), ("gemini", "ai"))
+        self.assertEqual(filters.match_channel_ids("daily-cloudcode-pa.googleapis.com", matchers), ("gemini", "ai"))
+        self.assertEqual(filters.match_channel_ids("alkalimakersuite-pa.clients6.google.com", matchers), ("gemini", "ai"))
+        self.assertEqual(filters.match_channel_ids("robinfrontend-pa.googleapis.com", matchers), ("gemini", "ai"))
+        self.assertEqual(filters.match_channel_ids("api.openai.com", matchers), ("chatgpt", "ai"))
+        self.assertEqual(filters.match_channel_ids("claude.ai", matchers), ("claude", "ai"))
+        self.assertEqual(filters.match_channel_ids("rr1---sn.googlevideo.com", matchers), ("yt",))
+        self.assertEqual(filters.match_channel_ids("example.org", matchers), ())
+
+        tracker = processes.ChannelTracker()
+        names = {"N0": "HK-01", "N1": "US-01"}
+
+        # Tick 1: active Gemini + ChatGPT connections
+        s1, cc1 = tracker.update(
+            conns=[
+                {"id": "1", "metadata": {"host": "gemini.google.com"}, "chains": ["N1"], "upload": 100, "download": 400},
+                {"id": "2", "metadata": {"host": "chatgpt.com"}, "chains": ["N0"], "upload": 50, "download": 200},
+            ],
+            closed=[],
+            channels=chs,
+            names=names,
+            now=100.0,
+        )
+        self.assertEqual(cc1["1"], ["gemini", "ai"])
+        self.assertEqual(cc1["2"], ["chatgpt", "ai"])
+        self.assertEqual(s1["gemini"]["down"], 400)
+        self.assertEqual(s1["gemini"]["count"], 1)
+        self.assertEqual(s1["gemini"]["exits"], ["US-01"])
+        self.assertEqual(s1["ai"]["down"], 600)
+        self.assertEqual(s1["ai"]["count"], 2)
+
+        # Tick 2 (1s later): conn 1 closes with extra 600B down in closed drain; conn 2 continues (+300B); short conn 3 opens & closes in closed drain
+        s2, _ = tracker.update(
+            conns=[
+                {"id": "2", "metadata": {"host": "chatgpt.com"}, "chains": ["N0"], "upload": 150, "download": 500},
+            ],
+            closed=[
+                {"id": "1", "host": "gemini.google.com", "chains": ["N1"], "upload": 150, "download": 1000},
+                {"id": "3", "host": "claude.ai", "chains": ["N1"], "upload": 80, "download": 320},
+            ],
+            channels=chs,
+            names=names,
+            now=101.0,
+        )
+        self.assertEqual(s2["gemini"]["down"], 1000)
+        self.assertEqual(s2["gemini"]["downRate"], 600.0)
+        self.assertEqual(s2["gemini"]["count"], 0)
+        self.assertEqual(s2["chatgpt"]["down"], 500)
+        self.assertEqual(s2["chatgpt"]["downRate"], 300.0)
+        self.assertEqual(s2["claude"]["down"], 320)
+        self.assertEqual(s2["claude"]["downRate"], 320.0)
+        self.assertEqual(s2["ai"]["down"], 1820)
+        self.assertEqual(s2["ai"]["downRate"], 1220.0)
+
+        # Describe integration check
+        class FakeCore:
+            def call(self, op):
+                return {
+                    "uploadTotal": 250,
+                    "downloadTotal": 900,
+                    "connections": [
+                        {"id": "10", "metadata": {"host": "api.anthropic.com", "destinationPort": 443, "network": "tcp", "process": "app.exe"},
+                         "chains": ["N1"], "rule": "DOMAIN-SUFFIX", "upload": 250, "download": 900}
+                    ],
+                    "closed": [],
+                }
+        snap = processes.describe(FakeCore(), 7890, names, channels=chs, tracker=processes.ChannelTracker())
+        self.assertIn("channels", snap)
+        self.assertEqual(snap["channels"]["claude"]["down"], 900)
+        self.assertEqual(snap["rows"][0]["channels"], ["claude", "ai"])
+
 
 if __name__ == "__main__":
     unittest.main()

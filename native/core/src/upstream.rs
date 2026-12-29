@@ -403,6 +403,9 @@ pub fn encode_socks5_addr(d: &Endpoint, out: &mut Vec<u8>) -> io::Result<()> {
 
 pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
     let n = c.nodes.get(i).ok_or_else(bad)?;
+    if n["type"] == "disabled" {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "node disabled"));
+    }
     if n["type"] == "hysteria2" {
         return crate::hysteria2::dial_tcp(c, i, n, d).await;
     }

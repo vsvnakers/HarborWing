@@ -195,6 +195,390 @@ impl AsyncWrite for VlessStream {
     }
 }
 
+fn md5_digest(parts: &[&[u8]]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut msg = Vec::with_capacity(total + 72);
+    for p in parts {
+        msg.extend_from_slice(p);
+    }
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((total as u64) * 8).to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn hmac_md5(key: &[u8], msg: &[u8]) -> [u8; 16] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let h = md5_digest(&[key]);
+        k_block[..16].copy_from_slice(&h);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let inner = md5_digest(&[&ipad, msg]);
+    md5_digest(&[&opad, &inner])
+}
+
+fn fnv1a_32(data: &[u8]) -> u32 {
+    let mut h = 0x811c9dc5u32;
+    for &b in data {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
+
+const AES_SBOX: [u8; 256] = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+];
+
+fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    let mut rk = [[0u8; 16]; 11];
+    rk[0] = *key;
+    for r in 1..=10 {
+        let prev = rk[r - 1];
+        let mut t = [
+            AES_SBOX[prev[13] as usize] ^ RCON[r - 1],
+            AES_SBOX[prev[14] as usize],
+            AES_SBOX[prev[15] as usize],
+            AES_SBOX[prev[12] as usize],
+        ];
+        for i in 0..4 {
+            t[i] ^= prev[i];
+            rk[r][i] = t[i];
+        }
+        for c in 1..4 {
+            for i in 0..4 {
+                let idx = c * 4 + i;
+                rk[r][idx] = rk[r][idx - 4] ^ prev[idx];
+            }
+        }
+    }
+    rk
+}
+
+fn aes128_encrypt_block(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
+    let xtime = |x: u8| -> u8 { (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 } };
+    let mut s = *input;
+    for i in 0..16 {
+        s[i] ^= rk[0][i];
+    }
+    for r in 1..=10 {
+        for b in &mut s {
+            *b = AES_SBOX[*b as usize];
+        }
+        // ShiftRows (column-major)
+        let t1 = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t1;
+        let t2 = s[2]; let t6 = s[6]; s[2] = s[10]; s[6] = s[14]; s[10] = t2; s[14] = t6;
+        let t15 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t15;
+        if r < 10 {
+            for c in 0..4 {
+                let i = c * 4;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                let tmp = a0 ^ a1 ^ a2 ^ a3;
+                s[i] ^= tmp ^ xtime(a0 ^ a1);
+                s[i + 1] ^= tmp ^ xtime(a1 ^ a2);
+                s[i + 2] ^= tmp ^ xtime(a2 ^ a3);
+                s[i + 3] ^= tmp ^ xtime(a3 ^ a0);
+            }
+        }
+        for i in 0..16 {
+            s[i] ^= rk[r][i];
+        }
+    }
+    s
+}
+
+fn aes128_cfb_encrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let rk = aes128_expand_key(key);
+    let mut out = Vec::with_capacity(data.len());
+    let mut state = *iv;
+    for chunk in data.chunks(16) {
+        let mask = aes128_encrypt_block(&rk, &state);
+        let mut next = [0u8; 16];
+        for (i, &b) in chunk.iter().enumerate() {
+            let c = b ^ mask[i];
+            out.push(c);
+            next[i] = c;
+        }
+        state = next;
+    }
+    out
+}
+
+fn aes128_cfb_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let rk = aes128_expand_key(key);
+    let mut out = Vec::with_capacity(data.len());
+    let mut state = *iv;
+    for chunk in data.chunks(16) {
+        let mask = aes128_encrypt_block(&rk, &state);
+        let mut next = [0u8; 16];
+        for (i, &c) in chunk.iter().enumerate() {
+            out.push(c ^ mask[i]);
+            next[i] = c;
+        }
+        state = next;
+    }
+    out
+}
+
+pub(crate) enum VmessMeta {
+    Aead(vm::Request),
+    Legacy {
+        security: vm::Security,
+        body_key: [u8; 16],
+        body_iv: [u8; 16],
+        option: u8,
+        response_auth: u8,
+    },
+}
+
+impl From<vm::Request> for VmessMeta {
+    fn from(r: vm::Request) -> Self {
+        Self::Aead(r)
+    }
+}
+
+impl VmessMeta {
+    fn security(&self) -> vm::Security {
+        match self {
+            Self::Aead(r) => r.security,
+            Self::Legacy { security, .. } => *security,
+        }
+    }
+    fn body_key(&self) -> &[u8; 16] {
+        match self {
+            Self::Aead(r) => &r.body_key,
+            Self::Legacy { body_key, .. } => body_key,
+        }
+    }
+    fn body_iv(&self) -> &[u8; 16] {
+        match self {
+            Self::Aead(r) => &r.body_iv,
+            Self::Legacy { body_iv, .. } => body_iv,
+        }
+    }
+    fn option(&self) -> u8 {
+        match self {
+            Self::Aead(r) => r.option,
+            Self::Legacy { option, .. } => *option,
+        }
+    }
+    fn response_progress(&self, slice: &[u8]) -> vm::ResponseProgress {
+        match self {
+            Self::Aead(r) => vm::response_progress(slice, r),
+            Self::Legacy {
+                body_key,
+                body_iv,
+                response_auth,
+                ..
+            } => {
+                if slice.len() < 4 {
+                    return vm::ResponseProgress::NeedMore { needed: 4 };
+                }
+                let rk = md5_digest(&[body_key]);
+                let ri = md5_digest(&[body_iv]);
+                let hdr = aes128_cfb_decrypt(&rk, &ri, &slice[..4]);
+                if hdr[0] != *response_auth {
+                    return vm::ResponseProgress::Invalid;
+                }
+                let needed = 4 + hdr[3] as usize;
+                if slice.len() < needed {
+                    return vm::ResponseProgress::NeedMore { needed };
+                }
+                vm::ResponseProgress::Complete { consumed: needed }
+            }
+        }
+    }
+    fn response_decoder(&self) -> vm::ChunkDecoder {
+        match self {
+            Self::Aead(r) => {
+                let (key, iv) = vm::response_keys(&r.body_key, &r.body_iv);
+                vm::ChunkDecoder::new(r.security, &key, &iv, r.option)
+            }
+            Self::Legacy {
+                security,
+                body_key,
+                body_iv,
+                option,
+                ..
+            } => {
+                let key = md5_digest(&[body_key]);
+                let iv = md5_digest(&[body_iv]);
+                vm::ChunkDecoder::new(*security, &key, &iv, *option)
+            }
+        }
+    }
+}
+
+fn vm_request_legacy(
+    security: vm::Security,
+    uuid: &vl::Uuid,
+    host: &str,
+    port: u16,
+    cmd: u8,
+) -> io::Result<(Vec<u8>, VmessMeta)> {
+    let uid = uuid.as_bytes();
+    let alt_id = md5_digest(&[uid, b"16167dc8-16b6-4e6d-b8bb-65dd68113a81"]);
+    let cmd_key = md5_digest(&[uid, b"c48619fe-8f02-49e0-b9e9-edf763e17e21"]);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| bad())?
+        .as_secs();
+    let ts_be = timestamp.to_be_bytes();
+    let auth_id = hmac_md5(&alt_id, &ts_be);
+    let hdr_iv = md5_digest(&[&ts_be, &ts_be, &ts_be, &ts_be]);
+    let body_iv: [u8; 16] = random()?;
+    let body_key: [u8; 16] = random()?;
+    let response_auth = random::<1>()?[0];
+    let padding: [u8; 8] = random()?;
+    let option: u8 = 0x05; // OptionChunkStream | OptionChunkMasking
+    let sec_code: u8 = match security {
+        vm::Security::Aes128Gcm => 3,
+        vm::Security::ChaCha20Poly1305 => 4,
+    };
+    let mut plain = Vec::with_capacity(96);
+    plain.push(1);
+    plain.extend_from_slice(&body_iv);
+    plain.extend_from_slice(&body_key);
+    plain.push(response_auth);
+    plain.push(option);
+    plain.push(((padding.len() as u8) << 4) | sec_code);
+    plain.push(0);
+    plain.push(cmd);
+    plain.extend_from_slice(&port.to_be_bytes());
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            plain.push(1);
+            plain.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            plain.push(3);
+            plain.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let b = host.as_bytes();
+            if b.len() > 255 {
+                return Err(bad());
+            }
+            plain.push(2);
+            plain.push(b.len() as u8);
+            plain.extend_from_slice(b);
+        }
+    }
+    plain.extend_from_slice(&padding);
+    plain.extend_from_slice(&fnv1a_32(&plain).to_be_bytes());
+    let enc_hdr = aes128_cfb_encrypt(&cmd_key, &hdr_iv, &plain);
+    let mut wire = Vec::with_capacity(16 + enc_hdr.len());
+    wire.extend_from_slice(&auth_id);
+    wire.extend_from_slice(&enc_hdr);
+    Ok((
+        wire,
+        VmessMeta::Legacy {
+            security,
+            body_key,
+            body_iv,
+            option,
+            response_auth,
+        },
+    ))
+}
+
+fn vm_request_any(
+    n: &Value,
+    uuid: &vl::Uuid,
+    d: &Endpoint,
+    cmd: u8,
+) -> io::Result<(Vec<u8>, VmessMeta)> {
+    let alter_id = n["alterId"].as_u64().unwrap_or(0);
+    if alter_id > 0 {
+        let security = match n["cipher"].as_str().unwrap_or("auto") {
+            "auto" | "aes-128-gcm" => vm::Security::Aes128Gcm,
+            "chacha20-poly1305" => vm::Security::ChaCha20Poly1305,
+            _ => return Err(bad()),
+        };
+        return vm_request_legacy(security, uuid, &d.host, d.port, cmd);
+    }
+    let target = match d.host.parse() {
+        Ok(ip) => marmo_net::Endpoint::from_ip(ip, d.port),
+        Err(_) => marmo_net::Endpoint::from_domain(&d.host, d.port).map_err(|_| bad())?,
+    };
+    let (head, req) = vm_request(n, uuid, &target, cmd)?;
+    Ok((head, VmessMeta::Aead(req)))
+}
+
 fn vm_request(
     n: &Value,
     uuid: &vl::Uuid,
@@ -241,7 +625,7 @@ fn vm_request(
 /// multiple 4 KiB VMess chunks into a single underlying write / WebSocket frame.
 struct VmessStream {
     inner: Pipe,
-    req: vm::Request,
+    req: VmessMeta,
     encoder: vm::ChunkEncoder,
     decoder: Option<vm::ChunkDecoder>,
     write_buf: Vec<u8>,
@@ -260,13 +644,13 @@ struct VmessStream {
 impl VmessStream {
     fn new(
         inner: Pipe,
-        req: vm::Request,
+        req: impl Into<VmessMeta>,
         encoder: vm::ChunkEncoder,
         initial_header: Vec<u8>,
     ) -> Self {
         Self {
             inner,
-            req,
+            req: req.into(),
             encoder,
             decoder: None,
             write_buf: initial_header,
@@ -358,16 +742,10 @@ impl AsyncRead for VmessStream {
 
             let slice = &this.raw_buf[this.raw_pos..];
             if this.decoder.is_none() {
-                match vm::response_progress(slice, &this.req) {
+                match this.req.response_progress(slice) {
                     vm::ResponseProgress::Complete { consumed } => {
                         this.raw_pos += consumed;
-                        let (key, iv) = vm::response_keys(&this.req.body_key, &this.req.body_iv);
-                        this.decoder = Some(vm::ChunkDecoder::new(
-                            this.req.security,
-                            &key,
-                            &iv,
-                            this.req.option,
-                        ));
+                        this.decoder = Some(this.req.response_decoder());
                         this.compact_raw();
                         continue;
                     }
@@ -786,17 +1164,13 @@ pub async fn connect(mut pipe: Pipe, n: &Value, d: &Endpoint) -> io::Result<Pipe
             Ok(Box::new(VlessStream::new(pipe)))
         }
         Some("vmess") => {
-            let dest = match d.host.parse() {
-                Ok(ip) => marmo_net::Endpoint::from_ip(ip, d.port),
-                Err(_) => marmo_net::Endpoint::from_domain(&d.host, d.port).map_err(|_| bad())?,
-            };
             let uuid = vl::Uuid::parse(n["uuid"].as_str().ok_or_else(bad)?).map_err(|_| bad())?;
-            let (head, req) = vm_request(n, &uuid, &dest, 1)?;
+            let (head, req) = vm_request_any(n, &uuid, d, 1)?;
             let encoder = vm::ChunkEncoder::new(
-                req.security,
-                &req.body_key,
-                &req.body_iv,
-                req.option,
+                req.security(),
+                req.body_key(),
+                req.body_iv(),
+                req.option(),
                 random()?,
             );
             // Queue the request header before accepting any payload writes.
@@ -816,7 +1190,7 @@ pub(crate) struct VmessUdpTx {
 
 pub(crate) struct VmessUdpRx {
     reader: BufReader<tokio::io::ReadHalf<Pipe>>,
-    req: vm::Request,
+    req: VmessMeta,
     decoder: Option<vm::ChunkDecoder>,
     buf: Vec<u8>,
 }
@@ -932,20 +1306,14 @@ pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                 }
                 Some("vmess") => {
                     let pipe = open_node_idx(c, Some(i), n).await?;
-                    let dest = match d.host.parse() {
-                        Ok(ip) => marmo_net::Endpoint::from_ip(ip, d.port),
-                        Err(_) => {
-                            marmo_net::Endpoint::from_domain(&d.host, d.port).map_err(|_| bad())?
-                        }
-                    };
                     let uuid =
                         vl::Uuid::parse(n["uuid"].as_str().ok_or_else(bad)?).map_err(|_| bad())?;
-                    let (head, req) = vm_request(n, &uuid, &dest, vm::COMMAND_UDP)?;
+                    let (head, req) = vm_request_any(n, &uuid, d, vm::COMMAND_UDP)?;
                     let encoder = vm::ChunkEncoder::new(
-                        req.security,
-                        &req.body_key,
-                        &req.body_iv,
-                        req.option,
+                        req.security(),
+                        req.body_key(),
+                        req.body_iv(),
+                        req.option(),
                         random()?,
                     );
                     let (r, w) = tokio::io::split(pipe);
@@ -1148,7 +1516,7 @@ impl Datagram {
                 } = &mut *rx;
                 if decoder.is_none() {
                     let consumed = loop {
-                        match vm::response_progress(raw, req) {
+                        match req.response_progress(raw) {
                             vm::ResponseProgress::Complete { consumed } => break consumed,
                             vm::ResponseProgress::NeedMore { needed } => {
                                 extend_buf(reader, raw, needed).await?;
@@ -1156,8 +1524,7 @@ impl Datagram {
                             _ => return Err(bad()),
                         }
                     };
-                    let (key, iv) = vm::response_keys(&req.body_key, &req.body_iv);
-                    *decoder = Some(vm::ChunkDecoder::new(req.security, &key, &iv, req.option));
+                    *decoder = Some(req.response_decoder());
                     raw.drain(..consumed);
                 }
                 let dec = decoder.as_mut().unwrap();
@@ -1411,7 +1778,7 @@ mod tests {
                 }),
                 tokio::sync::Mutex::new(VmessUdpRx {
                     reader: BufReader::with_capacity(8192, r),
-                    req,
+                    req: req.into(),
                     decoder: None,
                     buf: Vec::with_capacity(2048),
                 }),
@@ -1504,5 +1871,44 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[test]
+    fn vmess_legacy_crypto_vectors_and_response() {
+        // RFC 1321 MD5 test vectors
+        assert_eq!(
+            md5_digest(&[b""]),
+            [0xd4,0x1d,0x8c,0xd9,0x8f,0x00,0xb2,0x04,0xe9,0x80,0x09,0x98,0xec,0xf8,0x42,0x7e]
+        );
+        assert_eq!(
+            md5_digest(&[b"abc"]),
+            [0x90,0x01,0x50,0x98,0x3c,0xd2,0x4f,0xb0,0xd6,0x96,0x3f,0x7d,0x28,0xe1,0x7f,0x72]
+        );
+        // FIPS 197 Appendix B AES-128 block test vector
+        let key = [0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c];
+        let pt = [0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34];
+        let ct = [0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32];
+        assert_eq!(aes128_encrypt_block(&aes128_expand_key(&key), &pt), ct);
+        // Legacy request + response header roundtrip
+        let uuid = vl::Uuid::parse("00000000-0000-4000-8000-000000000001").unwrap();
+        let target = Endpoint::new("example.org", 443).unwrap();
+        let (wire, meta) = vm_request_any(
+            &serde_json::json!({"cipher": "auto", "alterId": 1}),
+            &uuid,
+            &target,
+            1,
+        )
+        .unwrap();
+        assert!(wire.len() > 16 + 42);
+        let VmessMeta::Legacy { body_key, body_iv, response_auth, .. } = &meta else {
+            panic!("expected legacy meta");
+        };
+        let rk = md5_digest(&[body_key]);
+        let ri = md5_digest(&[body_iv]);
+        let enc_resp = aes128_cfb_encrypt(&rk, &ri, &[*response_auth, 0, 0, 0]);
+        assert!(matches!(
+            meta.response_progress(&enc_resp),
+            vm::ResponseProgress::Complete { consumed: 4 }
+        ));
     }
 }

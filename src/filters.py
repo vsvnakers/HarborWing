@@ -128,29 +128,45 @@ _PREVIEW_GEOSITE_DOMAINS = {
               "x.com", "telegram.org", "wikipedia.org"),
 }
 
+_GEMINI_DOMAINS = (
+    "gemini.google.com", "gemini.google", "aistudio.google.com", "aistudio.google",
+    "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com",
+    "ai.google.dev", "generativeai.google", "makersuite.google.com",
+    "deepmind.com", "deepmind.google", "notebooklm.google.com", "notebooklm.google",
+    "bard.google.com", "labs.google", "jules.google.com", "jules.google",
+    "opal.google", "opal.withgoogle.com", "codeassist.google.com",
+    "geller-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
+    "robinfrontend-pa.googleapis.com", "aisandbox-pa.googleapis.com",
+    "aiplatform.googleapis.com", "cloudaicompanion.googleapis.com",
+    "content-cloudaicompanion.googleapis.com",
+    "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+    "autopush-cloudcode-pa.googleapis.com", "staging-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.sandbox.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com",
+    "antigravity.google", "antigravity-unleashed.goog",
+    "antigravity-pa.googleapis.com", "daily-antigravity-pa.googleapis.com",
+    "autopush-antigravity-pa.googleapis.com",
+    "antigravity-auto-updater-release.storage.googleapis.com",
+)
+_OPENAI_DOMAINS = (
+    "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+    "sora.com", "openaicom.imgix.net", "chat.com", "ai.com", "openai.org",
+    "openaiapi-site.azureedge.net",
+)
+_CLAUDE_DOMAINS = (
+    "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
+    "clau.de", "claude.gg", "claude.new",
+)
+_OTHER_AI_DOMAINS = (
+    "perplexity.ai", "poe.com", "grok.com", "x.ai", "copilot.microsoft.com",
+    "mistral.ai", "groq.com", "cohere.com", "huggingface.co",
+    "cursor.sh", "cursor.com", "windsurf.com", "codeium.com",
+    "deepseek.com", "openrouter.ai", "trae.ai", "kiro.dev",
+)
 CHANNEL_DOMAINS = {
-    "gemini": (
-        "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
-        "ai.google.dev", "makersuite.google.com", "deepmind.com", "deepmind.google",
-        "notebooklm.google.com", "notebooklm.google", "bard.google.com", "labs.google",
-        "geller-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
-    ),
-    "openai": (
-        "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
-        "sora.com", "openaicom.imgix.net",
-    ),
-    "claude": (
-        "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
-    ),
-    "ai": (
-        "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com",
-        "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
-        "ai.google.dev", "deepmind.com", "deepmind.google", "notebooklm.google.com",
-        "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
-        "perplexity.ai", "poe.com", "grok.com", "x.ai", "copilot.microsoft.com",
-        "mistral.ai", "groq.com", "cohere.com", "huggingface.co",
-        "cursor.sh", "cursor.com", "windsurf.com",
-    ),
+    "gemini": _GEMINI_DOMAINS,
+    "openai": _OPENAI_DOMAINS,
+    "claude": _CLAUDE_DOMAINS,
+    "ai": _OPENAI_DOMAINS + _GEMINI_DOMAINS + _CLAUDE_DOMAINS + _OTHER_AI_DOMAINS,
 }
 
 DEFAULT_CHANNELS = (
@@ -173,6 +189,38 @@ def parse_domain_list(text):
     return items
 
 
+def channel_domains(ch):
+    if not isinstance(ch, dict):
+        return ()
+    doms = list(CHANNEL_DOMAINS.get(ch.get("preset") or "", ()))
+    for d in parse_domain_list(ch.get("domains") or ""):
+        if d not in doms:
+            doms.append(d)
+    return tuple(doms)
+
+
+def compile_channel_matchers(channels):
+    """Return [(channel_id, frozenset(domains))] for fast host suffix matching."""
+    out = []
+    for ch in channels or ():
+        if not isinstance(ch, dict) or not ch.get("id"):
+            continue
+        doms = channel_domains(ch)
+        if doms:
+            out.append((str(ch["id"]), frozenset(doms)))
+    return out
+
+
+def match_channel_ids(host, matchers):
+    """Return tuple of channel IDs whose configured domains match host."""
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h or not matchers:
+        return ()
+    parts = h.split(".")
+    suffixes = {".".join(parts[i:]) for i in range(len(parts))}
+    return tuple(cid for cid, doms in matchers if suffixes & doms)
+
+
 def compile_channels(channels, actions, nodes, delays=None, stats=None):
     rules = []
     for ch in channels or ():
@@ -181,11 +229,7 @@ def compile_channels(channels, actions, nodes, delays=None, stats=None):
         target = resolve_exit(ch.get("exit") or "PROXY", actions, nodes, delays=delays, stats=stats, strict=False)
         if not target:
             continue
-        doms = list(CHANNEL_DOMAINS.get(ch.get("preset") or "", ()))
-        for d in parse_domain_list(ch.get("domains") or ""):
-            if d not in doms:
-                doms.append(d)
-        for d in doms:
+        for d in channel_domains(ch):
             rules.append(f"DOMAIN-SUFFIX,{d},{target}")
     return rules
 

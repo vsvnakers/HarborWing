@@ -66,8 +66,19 @@
 <div class="row"><input type="file" id="file" hidden><button data-do="file" data-i18n="subs_file">选择文件</button><span id="filename" class="small"></span><button data-do="import" class="right primary" data-i18n="subs_import_btn">导入文本</button></div>
 </article><article><h3 data-i18n="subs_saved_title">已保存的订阅</h3><p data-i18n="subs_saved_desc">自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
 <section hidden id="connections">
-<div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
 <div id="connStats" class="conn-stats"></div>
+<article class="ch-mon-card" id="chMonCard">
+<div class="row wrap ch-mon-head"><h3 data-i18n="ch_mon_title">专用频道实时流量</h3><span id="chMonBadge" class="tag"></span><span id="chMonBrief" class="small ch-mon-brief"></span><button class="bare right" data-do="openChannelsCfg" data-i18n="ch_mon_cfg">配置频道 ↗</button><button id="chMonToggle" class="bare ch-collapse" data-do="toggleChMonitor" aria-expanded="true"></button></div>
+<div id="chMonBody" class="ch-mon-body">
+<div id="chMonGrid" class="ch-mon-grid"></div>
+<div id="chMonDetail" class="ch-mon-detail">
+<div class="row wrap ch-mon-detail-head"><div class="row ch-mon-sel-title" id="chMonSelTitle"></div><div class="row wrap right ch-mon-detail-acts"><button id="chMonEditBtn" class="q-btn" data-do="editChDomains" data-i18n="ch_mon_domains">补充域名</button><button id="chMonFilterBtn" class="q-btn" data-do="filterByCh"></button><span class="small" data-i18n="traffic_60s">最近 60 秒</span></div></div>
+<div class="ch-mon-metrics"><div class="rates ch-rates" id="chRates"></div><div class="ch-totals" id="chTotals"></div></div>
+<div id="chPlot" class="plot ch-plot"></div><div id="chHover" class="plot-hover" hidden></div>
+</div>
+</div>
+</article>
+<div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><span id="connChChip" class="tag green conn-ch-chip" hidden></span><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
 <p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></section>
 <section hidden id="rules">
 <article class="bypass-card" id="bypassCard">

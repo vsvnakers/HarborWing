@@ -516,7 +516,8 @@ fn openai_domain_set() -> &'static HashSet<&'static str> {
     SET.get_or_init(|| {
         [
             "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
-            "sora.com", "openaicom.imgix.net",
+            "sora.com", "openaicom.imgix.net", "chat.com", "ai.com", "openai.org",
+            "openaiapi-site.azureedge.net",
         ]
         .into_iter()
         .collect()
@@ -527,10 +528,23 @@ fn gemini_domain_set() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
         [
-            "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
-            "ai.google.dev", "makersuite.google.com", "deepmind.com", "deepmind.google",
-            "notebooklm.google.com", "notebooklm.google", "bard.google.com", "labs.google",
+            "gemini.google.com", "gemini.google", "aistudio.google.com", "aistudio.google",
+            "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com",
+            "ai.google.dev", "generativeai.google", "makersuite.google.com",
+            "deepmind.com", "deepmind.google", "notebooklm.google.com", "notebooklm.google",
+            "bard.google.com", "labs.google", "jules.google.com", "jules.google",
+            "opal.google", "opal.withgoogle.com", "codeassist.google.com",
             "geller-pa.googleapis.com", "proactivebackend-pa.googleapis.com",
+            "robinfrontend-pa.googleapis.com", "aisandbox-pa.googleapis.com",
+            "aiplatform.googleapis.com", "cloudaicompanion.googleapis.com",
+            "content-cloudaicompanion.googleapis.com",
+            "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+            "autopush-cloudcode-pa.googleapis.com", "staging-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.sandbox.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com",
+            "antigravity.google", "antigravity-unleashed.goog",
+            "antigravity-pa.googleapis.com", "daily-antigravity-pa.googleapis.com",
+            "autopush-antigravity-pa.googleapis.com",
+            "antigravity-auto-updater-release.storage.googleapis.com",
         ]
         .into_iter()
         .collect()
@@ -542,6 +556,7 @@ fn claude_domain_set() -> &'static HashSet<&'static str> {
     SET.get_or_init(|| {
         [
             "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
+            "clau.de", "claude.gg", "claude.new",
         ]
         .into_iter()
         .collect()
@@ -554,7 +569,8 @@ fn other_ai_domain_set() -> &'static HashSet<&'static str> {
         [
             "perplexity.ai", "poe.com", "grok.com", "x.ai", "copilot.microsoft.com",
             "mistral.ai", "groq.com", "cohere.com", "huggingface.co",
-            "cursor.sh", "cursor.com", "windsurf.com",
+            "cursor.sh", "cursor.com", "windsurf.com", "codeium.com",
+            "deepseek.com", "openrouter.ai", "trae.ai", "kiro.dev",
         ]
         .into_iter()
         .collect()

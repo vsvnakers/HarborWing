@@ -18,7 +18,11 @@ const prefGet=(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:v}ca
 const prefSet=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
 let compactNodes=prefGet('hw_compact_nodes','0')==='1';
 let channelsCollapsed=prefGet('hw_ch_collapsed','0')==='1';
+let chMonCollapsed=prefGet('hw_ch_chart_collapsed','1')==='1';
+let selectedMonCh=prefGet('hw_ch_mon_sel','')||'';
+let connFilterCh='';
 let liveRates={up:0,down:0};
+let chHistory={},chLatest={};
 const channelTemplates=[
  ['YouTube 流媒体','youtube.com\nyoutu.be\ngooglevideo.com\nytimg.com'],
  ['GitHub 开发者','github.com\ngithubusercontent.com\ngithubassets.com\nnpmjs.org\npypi.org'],
@@ -132,17 +136,13 @@ function init(){
     if(file.size>1048576)return toast('文件不得超过 1 MiB',true);
     $('text').value=await file.text();$('filename').textContent=file.name;
  };
- $('plot').onmousemove=e=>{
-    if(!history.length)return;
-    const r=$('plot').getBoundingClientRect(),x=Math.max(0,Math.min(1,(e.clientX-r.left-52)/(r.width-61)));
-    const t=history.at(-1).at-60*(1-x);
-    const h=history.reduce((p,q)=>Math.abs(p.at-t)<Math.abs(q.at-t)?p:q);
-    $('hover').hidden=false;
-    $('hover').style.left=Math.min(r.width-152,Math.max(5,e.clientX-r.left))+'px';
-    $('hover').textContent='↑ '+fmt(h.up,true)+'   ↓ '+fmt(h.down,true);
- };
+ $('plot').onmousemove=e=>showPlotHover(e,$('plot'),$('hover'),history);
  $('plot').onmouseleave=()=>$('hover').hidden=true;
- window.addEventListener('resize',plot);
+ if($('chPlot')){
+   $('chPlot').onmousemove=e=>showPlotHover(e,$('chPlot'),$('chHover'),chHistory[selectedMonCh]||[]);
+   $('chPlot').onmouseleave=()=>$('chHover').hidden=true;
+ }
+ window.addEventListener('resize',()=>{plot();if(page==='connections'&&!chMonCollapsed)drawChannelPlot();});
  dark.onchange=paintTheme;
  document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='f'&&!$('modal').open){e.preventDefault();if(page!=='connections')go('nodes');$(page==='nodes'?'query':'filter').focus()}});
  go('home');paintTheme();applyAppearance();setInterval(clock,1000);
@@ -156,7 +156,7 @@ function go(next){
  if(page==='nodes'){drawChannels();drawNodes();}
  if(page==='rules'){fillActionSelect();drawBypass();drawRules();}
  if(page==='apps')drawApps();
- if(page==='connections')drawConnections();
+ if(page==='connections'){drawChannelMonitor();drawConnections();}
  if(page==='home')plot();
 }
 function paintTheme(){
@@ -264,27 +264,128 @@ function smoothPath(pts,top,bottom){
  }
  return d;
 }
-function plot(){
- const w=$('plot').clientWidth,h=$('plot').clientHeight;
+function showPlotHover(e,el,tip,series){
+ if(!series||!series.length)return;
+ const r=el.getBoundingClientRect(),x=Math.max(0,Math.min(1,(e.clientX-r.left-52)/(r.width-61)));
+ const ts=series.at(-1).at-60*(1-x);
+ const h=series.reduce((p,q)=>Math.abs(p.at-ts)<Math.abs(q.at-ts)?p:q);
+ tip.hidden=false;
+ tip.style.left=Math.min(r.width-152,Math.max(5,e.clientX-r.left))+'px';
+ tip.textContent='↑ '+fmt(h.up,true)+'   ↓ '+fmt(h.down,true);
+}
+function renderTrafficSvg(el,series,gradPrefix,label){
+ if(!el)return;
+ const w=el.clientWidth,h=el.clientHeight;
  if(w<100||h<50)return;
  const left=55,end=w-9,bottom=h-23,top=10;
- const max=Math.max(1024,...history.flatMap(s=>[s.down,s.up]))*1.12;
- const x=t=>end-(end-left)*t/60,y=v=>bottom-(bottom-top)*v/max;
+ const pts=series||[];
+ const max=Math.max(1024,...pts.flatMap(s=>[s.down,s.up]))*1.12;
+ const x=tSec=>end-(end-left)*tSec/60,y=v=>bottom-(bottom-top)*v/max;
  let output='';
  for(const v of [0,max/2,max]){
     output+='<text x="0" y="'+(y(v)+4)+'">'+fmt(v)+'</text><path d="M'+left+' '+y(v).toFixed(1)+'H'+end+'" stroke="var(--line)" stroke-opacity=".65" stroke-dasharray="3 4"/>';
  }
  for(const tSec of [60,45,30,15,0])output+='<text text-anchor="middle" x="'+x(tSec).toFixed(1)+'" y="'+(h-3)+'">'+(tSec?'-'+tSec+'s':t('traffic_now'))+'</text>';
  for(const [k,c] of [['down','var(--blue)'],['up','var(--aqua)']]){
-    if(!history.length)continue;
-    const points=history.map(s=>[x(history.at(-1).at-s.at),y(s[k])]);
+    if(!pts.length)continue;
+    const points=pts.map(s=>[x(pts.at(-1).at-s.at),y(s[k])]);
     const path=smoothPath(points,top,bottom);
-    output+='<defs><linearGradient id="g'+k+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+c+'" stop-opacity=".26"/><stop offset=".85" stop-color="'+c+'" stop-opacity=".03"/><stop offset="1" stop-color="'+c+'" stop-opacity="0"/></linearGradient></defs>';
-    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#g'+k+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
+    const gid=gradPrefix+k;
+    output+='<defs><linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+c+'" stop-opacity=".26"/><stop offset=".85" stop-color="'+c+'" stop-opacity=".03"/><stop offset="1" stop-color="'+c+'" stop-opacity="0"/></linearGradient></defs>';
+    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#'+gid+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
     const last=points.at(-1);
     output+='<circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity=".25" r="7"/><circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" r="3.5"/>';
  }
- $('plot').innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="过去六十秒的上传与下载曲线">'+output+'</svg>';
+ el.innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+esc(label)+'">'+output+'</svg>';
+}
+function plot(){
+ renderTrafficSvg($('plot'),history,'g','过去六十秒的上传与下载曲线');
+}
+function drawChannelPlot(){
+ const ch=(state.channels||[]).find(c=>c.id===selectedMonCh);
+ renderTrafficSvg($('chPlot'),chHistory[selectedMonCh]||[],'chg',(ch?ch.name:'频道')+' 过去六十秒实时流量曲线');
+}
+function updateChannelCardBadges(){
+ for(const c of (state.channels||[])){
+   const el=$('chLive_'+c.id);
+   if(!el)continue;
+   const st=chLatest[c.id];
+   const active=st&&(st.downRate>0||st.upRate>0||st.count>0||st.down>0||st.up>0);
+   el.hidden=!active;
+   if(active){
+     const rate=st.downRate>0||st.upRate>0?('↓ '+fmt(st.downRate,true)):('↓ '+fmt(st.down));
+     const liveDot=st.downRate>0||st.upRate>0||st.count>0?'<i></i>':'';
+     const connTxt=st.count?(' · '+t('ch_mon_conns',{n:st.count})):'';
+     el.innerHTML=liveDot+'<span>'+esc(rate+connTxt)+'</span><span class="ch-live-go">'+(getLang()==='en'?'Chart ↗':'曲线 ↗')+'</span>';
+   }
+ }
+}
+function drawChannelMonitor(){
+ const card=$('chMonCard'),body=$('chMonBody'),grid=$('chMonGrid'),detail=$('chMonDetail'),badge=$('chMonBadge'),brief=$('chMonBrief'),tog=$('chMonToggle');
+ if(!card||!grid)return;
+ const chs=state.channels||[];
+ const statOf=id=>chLatest[id]||{up:0,down:0,upRate:0,downRate:0,count:0,exits:[]};
+ const isLive=st=>st.downRate>0||st.upRate>0||st.count>0;
+ if(!chs.some(c=>c.id===selectedMonCh)){
+   const hot=chs.find(c=>isLive(statOf(c.id)))||chs.find(c=>c.enabled)||chs[0];
+   selectedMonCh=hot?hot.id:'';
+ }
+ const liveCount=chs.filter(c=>isLive(statOf(c.id))).length;
+ if(badge){
+   badge.textContent=liveCount?t('ch_mon_active',{on:liveCount,total:chs.length}):t('ch_total',{total:chs.length});
+   badge.className='tag '+(liveCount?'green':'');
+ }
+ if(brief){
+   brief.textContent=chMonCollapsed?t('ch_mon_collapsed_idle'):t('ch_mon_hint');
+ }
+ card.classList.toggle('is-collapsed',chMonCollapsed);
+ if(tog){
+   tog.setAttribute('aria-expanded',String(!chMonCollapsed));
+   tog.innerHTML=(chMonCollapsed?t('ch_mon_expand'):t('ch_mon_collapse'))+icon('chevron',15);
+ }
+ if(body)body.hidden=false;
+ if(!chs.length){
+   grid.innerHTML='<p class="small">'+esc(t('ch_mon_empty'))+'</p>';
+   if(detail)detail.hidden=true;
+   return;
+ }
+ grid.innerHTML=chs.map(c=>{
+   const st=statOf(c.id);
+   const glyph=channelGlyphs[c.preset]||'rules';
+   const sel=!chMonCollapsed&&c.id===selectedMonCh;
+   const live=isLive(st);
+   const routeLbl=c.enabled?(actionLabel(c.exit||'PROXY')||t('act_PROXY')):t('ch_mon_default');
+   return '<button type="button" class="ch-mon-tile'+(sel?' selected':'')+(live?' live':'')+'" data-do="selectMonCh" data-ch="'+esc(c.id)+'" aria-pressed="'+sel+'">'
+     +'<div class="ch-mon-tile-top"><span class="ch-icon">'+icon(glyph,15)+'</span><span class="ch-mon-name">'+esc(c.name)+'</span><span class="ch-mon-route'+(c.enabled?' on':'')+'" title="'+esc(routeLbl)+'">'+esc(routeLbl)+'</span></div>'
+     +'<div class="ch-mon-speeds"><span class="spd-d"><b>↓</b> '+esc(fmt(st.downRate,true))+'</span><span class="spd-u"><b>↑</b> '+esc(fmt(st.upRate,true))+'</span></div>'
+     +'<div class="ch-mon-foot"><span>↓ '+esc(fmt(st.down))+' · ↑ '+esc(fmt(st.up))+'</span><span class="right">'+(live?'<i class="ch-live-dot" aria-hidden="true"></i>':'')+esc(t('ch_mon_conns',{n:st.count}))+'</span></div>'
+     +'</button>';
+ }).join('');
+ if(detail)detail.hidden=chMonCollapsed;
+ if(chMonCollapsed)return;
+ const cur=chs.find(c=>c.id===selectedMonCh)||chs[0];
+ if(detail&&cur){
+   detail.hidden=false;
+   const st=statOf(cur.id);
+   const glyph=channelGlyphs[cur.preset]||'rules';
+   const routeLbl=cur.enabled?(actionLabel(cur.exit||'PROXY')||t('act_PROXY')):t('ch_mon_default');
+   const exitTag=st.exits&&st.exits.length?'<span class="tag route-node">'+esc(t('ch_mon_exit',{exit:st.exits.join(' / ')}))+'</span>':'';
+   $('chMonSelTitle').innerHTML='<span class="ch-icon" style="width:28px;height:28px">'+icon(glyph,15)+'</span><strong>'+esc(cur.name)+'</strong><span class="tag'+(cur.enabled?' green':'')+'">'+esc(routeLbl)+'</span>'+exitTag;
+   const ebtn=$('chMonEditBtn');
+   if(ebtn)ebtn.dataset.ch=cur.id;
+   const fbtn=$('chMonFilterBtn');
+   if(fbtn){
+     const on=connFilterCh===cur.id;
+     fbtn.textContent=on?t('ch_mon_filtered'):t('ch_mon_filter');
+     fbtn.classList.toggle('active',on);
+     fbtn.dataset.ch=cur.id;
+   }
+   $('chRates').innerHTML=[['down',t('traffic_down'),st.downRate],['up',t('traffic_up'),st.upRate]].map(([k,title,n])=>{
+     const [v,u]=display(n,true);return '<div class="rate"><span>'+icon(k,15)+title+'</span><b>'+v+'</b><small>'+u+'</small></div>';
+   }).join('');
+   $('chTotals').innerHTML='<span>'+esc(t('summary_active'))+' <b>'+st.count+'</b></span><span>'+esc(t('summary_tdown'))+' <b>'+esc(fmt(st.down))+'</b></span><span>'+esc(t('summary_tup'))+' <b>'+esc(fmt(st.up))+'</b></span>';
+   drawChannelPlot();
+ }
 }
 function drawRailCard(){
  const el=$('railCard');if(!el)return;
@@ -336,19 +437,31 @@ function stats(sample){
      return tile;
    }));
  }
- if(oldSample&&sample.at<oldSample.at){oldSample=null;history=[]}
+ if(oldSample&&sample.at<oldSample.at){oldSample=null;history=[];chHistory={};chLatest={}}
  const dt=oldSample?sample.at-oldSample.at:0;
  const delta=k=>dt>0?Math.max(0,(sample[k]-oldSample[k])/dt):0;
  const up=delta('up'),down=delta('down');
  liveRates={up,down};
  history.push({at:sample.at,up,down});
  history=history.filter(h=>sample.at-h.at<=60);oldSample=sample;
+ const chMap=sample.channels||{};
+ chLatest=chMap;
+ const validCh=new Set((state.channels||[]).map(c=>c.id));
+ for(const cid of Object.keys(chHistory)){if(!validCh.has(cid))delete chHistory[cid];}
+ for(const c of (state.channels||[])){
+   const st=chMap[c.id]||{up:0,down:0,upRate:0,downRate:0,count:0,exits:[]};
+   const arr=(chHistory[c.id]||=[]);
+   arr.push({at:sample.at,up:Number(st.upRate||0),down:Number(st.downRate||0)});
+   chHistory[c.id]=arr.filter(h=>sample.at-h.at<=60);
+ }
  $('rates').innerHTML=[['down',t('traffic_down'),down],['up',t('traffic_up'),up]].map(([k,title,n])=>{
    const [v,u]=display(n,true);return '<div class="rate"><span>'+icon(k,15)+title+'</span><b>'+v+'</b><small>'+u+'</small></div>'
  }).join('');
  $('totals').innerHTML=[['connections',t('summary_active'),sample.count],['down',t('summary_tdown'),fmt(sample.down)],['up',t('summary_tup'),fmt(sample.up)],['nodes',t('summary_nodes'),state.nodes.length]].map(([glyph,title,n])=>'<div class="item"><i>'+icon(glyph,17)+'</i>'+title+'<b>'+n+'</b></div>').join('');
  drawRailCard();
- plot();if(page==='connections'&&!pause)drawConnections();
+ plot();
+ if(page==='nodes')updateChannelCardBadges();
+ if(page==='connections'&&!pause){drawChannelMonitor();drawConnections();}
 }
 function drawPowerDial(on,busy=false){
  const ringStroke=on?'#34d399':'currentColor';
@@ -488,7 +601,7 @@ function render(){
  $('engineNote').textContent=s.rustOnly?'独立版仅使用 HarborWing Core。未支持的节点会被拒绝，不会切换至其他内核。'+(macDesktop?'':'Windows TUN 需要管理员权限和 Wintun。'):s.rustAvailable?'切换内核会断开已有连接。Rust 已支持 SS/2022、VMess、VLESS（含 Reality uTLS / Vision）、Trojan、Hysteria2（含 Salamander / 端口跳跃 / Brutal）、进程与 GeoIP/GeoSite 分流。Windows 双栈 TUN 需管理员权限和 Wintun 驱动。':'当前安装缺少 Rust 内核，请先构建原生组件。';
  if(s.nodes.length){
    const failed=s.nodes.filter(n=>n.rustIssue).length;
-   $('engineNote').textContent+=' Rust 配置预检通过 '+(s.nodes.length-failed)+' / '+s.nodes.length+(failed?'，请在节点页处理不兼容项后再启动。':'，连通性请通过测速确认。');
+   $('engineNote').textContent+=' Rust 配置预检通过 '+(s.nodes.length-failed)+' / '+s.nodes.length+(failed?('（切换时将自动跳过 '+failed+' 个暂不兼容节点，无需手动删除）。'):'，连通性请通过测速确认。');
  }
  $('status').textContent=s.busy?t('status_busy'):s.running?t('status_on'):t('status_off');
  $('status').className=s.running?'green':'';
@@ -530,9 +643,9 @@ function render(){
  if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true;$('autoTakeover').checked=s.autoTakeover??true}
  $('autostart').checked=!!s.autostart;
  if(previousStart!==s.started){
-    frozen=null;pause=false;$('pause').textContent='暂停刷新';oldSample=null;history=[];previousStart=s.started;
-    stats({at:Date.now()/1000,up:0,down:0,rows:[],count:0});
-    history=[];oldSample=null;plot();
+    frozen=null;pause=false;$('pause').textContent='暂停刷新';oldSample=null;history=[];chHistory={};chLatest={};previousStart=s.started;
+    stats({at:Date.now()/1000,up:0,down:0,rows:[],count:0,channels:{}});
+    history=[];chHistory={};oldSample=null;plot();
  }
  $('sourceList').innerHTML=s.sources.map((sub,i)=>drawSubCard(sub,i)).join('')||'<p class="small">'+esc(t('sub_empty'))+'</p>';
  if($('appVersionBadge'))$('appVersionBadge').textContent=s.appVersion?('v'+String(s.appVersion).replace(/^v/,'')):'';
@@ -542,6 +655,7 @@ function render(){
  if(rsl)rsl.innerHTML=(s.ruleSources||[]).map(r=>'<div class="item wrap"><span class="'+(r.enabled?'tag green':'tag')+'">'+esc(actionLabel(r.action)||r.action)+'</span><span><strong>'+esc(r.name)+'</strong><br><small>'+esc(r.domain)+' · '+r.count+' 条'+(r.updated?' · '+new Date(r.updated*1000).toLocaleString():'')+'</small></span><button class="right" data-do="rsToggle" data-arg="'+esc(r.id)+'">'+(r.enabled?'已启用':'已停用')+'</button><button data-do="rsAuto" data-arg="'+esc(r.id)+'">'+(r.auto?'24h自动更新':'手动')+'</button><button data-do="rsRefresh" data-arg="'+esc(r.id)+'">更新</button><button class="bare" data-do="rsRemove" data-arg="'+esc(r.id)+'">删除</button></div>').join('')||'<p class="small">暂无远程规则集订阅。点击右上角「＋ 添加远程规则集」即可添加自动更新规则源。</p>';
  portHint();regionChoices();drawPolicyBar();updateHeroDelay();drawRailCard();
  paintTheme();applyAppearance();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
+ if(page==='connections'){drawChannelMonitor();drawConnections();}
 }
 const channelGlyphs={gemini:'spark',openai:'chat',claude:'brain',ai:'layers'};
 function actionLabel(act){
@@ -610,8 +724,10 @@ function drawChannels(){
    const selectHtml='<select data-ch-exit="'+esc(c.id)+'" aria-label="'+esc(c.name)+'">'+exitOptionsHtml(c.exit||'PROXY',false)+'</select>';
    const rotBtn=state.nodes.length>=2?'<button class="bare" data-do="rotateChannel" data-ch="'+esc(c.id)+'">'+t('ch_rotate')+'</button>':'';
    const removeBtn=c.preset?'':'<button class="bare" data-do="removeChannel" data-ch="'+esc(c.id)+'">'+t('ch_del')+'</button>';
-   return '<div class="ch-card '+(on?'on':'')+'"><div class="row"><span class="ch-icon">'+icon(glyph,17)+'</span><div style="min-width:0"><strong>'+esc(c.name)+'</strong><br><small>'+(c.preset?t('ch_builtin'):t('ch_custom'))+'</small></div><button class="ch-toggle" role="switch" aria-checked="'+on+'" data-do="toggleChannel" data-ch="'+esc(c.id)+'"><i></i></button></div><div class="row">'+selectHtml+rotBtn+removeBtn+'</div></div>';
+   const liveBtn='<button type="button" class="ch-card-live" id="chLive_'+esc(c.id)+'" data-do="inspectChannel" data-ch="'+esc(c.id)+'" hidden></button>';
+   return '<div class="ch-card '+(on?'on':'')+'"><div class="row"><span class="ch-icon">'+icon(glyph,17)+'</span><div class="ch-card-title"><strong>'+esc(c.name)+'</strong><small>'+(c.preset?t('ch_builtin'):t('ch_custom'))+'</small></div><button class="ch-toggle" role="switch" aria-checked="'+on+'" data-do="toggleChannel" data-ch="'+esc(c.id)+'"><i></i></button></div>'+liveBtn+'<div class="row">'+selectHtml+rotBtn+removeBtn+'</div></div>';
  }).join('');
+ updateChannelCardBadges();
  grid.querySelectorAll('select[data-ch-exit]').forEach(sel=>{
    sel.onchange=()=>send('channel',{action:'update',id:sel.dataset.chExit,exit:sel.value});
  });
@@ -791,7 +907,14 @@ function drawBypass(){
 function drawConnections(){
  const snap=frozen||data;
  const group=$('group').checked,q=$('filter').value.toLowerCase();
- let list=snap.rows.filter(r=>[r.app,r.dest,r.rule,r.out,r.net].join(' ').toLowerCase().includes(q));
+ if(connFilterCh&&!(state.channels||[]).some(c=>c.id===connFilterCh))connFilterCh='';
+ const chip=$('connChChip');
+ if(chip){
+   const chObj=(state.channels||[]).find(c=>c.id===connFilterCh);
+   chip.hidden=!chObj;
+   if(chObj)chip.innerHTML=esc(t('ch_mon_chip',{name:chObj.name}))+'<button type="button" data-do="clearChFilter" aria-label="清除频道筛选">✕</button>';
+ }
+ let list=snap.rows.filter(r=>(!connFilterCh||(r.channels||[]).includes(connFilterCh))&&[r.app,r.dest,r.rule,r.out,r.net].join(' ').toLowerCase().includes(q));
  if(group){
    const groups=new Map();
    for(const r of list){
@@ -995,6 +1118,46 @@ function click(op,i){
  case 'pickRegion':$('speedArea').value=String(i||'');drawNodes();break;
  case 'density':compactNodes=!compactNodes;prefSet('hw_compact_nodes',compactNodes?'1':'0');drawNodes();break;
  case 'toggleChannelsBox':channelsCollapsed=!channelsCollapsed;prefSet('hw_ch_collapsed',channelsCollapsed?'1':'0');drawChannels();break;
+ case 'toggleChMonitor':
+   chMonCollapsed=!chMonCollapsed;
+   if(!chMonCollapsed){
+     const chs=state.channels||[];
+     const st=chLatest[selectedMonCh];
+     const curHot=st&&(st.downRate>0||st.upRate>0||st.count>0||st.down>0||st.up>0);
+     if(!curHot){
+       const hot=chs.find(c=>{const x=chLatest[c.id];return x&&(x.downRate>0||x.upRate>0||x.count>0||x.down>0||x.up>0);});
+       if(hot){selectedMonCh=hot.id;prefSet('hw_ch_mon_sel',selectedMonCh);}
+     }
+   }
+   prefSet('hw_ch_chart_collapsed',chMonCollapsed?'1':'0');drawChannelMonitor();break;
+ case 'editChDomains':{
+   const cid=String(i||selectedMonCh||'');
+   const ch=(state.channels||[]).find(c=>c.id===cid);
+   if(!ch)break;
+   const hint=ch.preset?'将在内置 AI 域名组之外额外监听并分流以下域名（每行或逗号分隔，可留空）：':'自定义频道匹配域名（每行或逗号分隔）：';
+   modal('补充监控与分流域名 · '+esc(ch.name),
+     '<label class="small">'+esc(hint)+'</label><textarea id="editChDoms" rows="5" placeholder="例如：daily-cloudcode-pa.googleapis.com">'+esc(ch.domains||'')+'</textarea>',
+     ()=>send('channel',{action:'update',id:ch.id,domains:$('editChDoms').value}));
+   break;
+ }
+ case 'selectMonCh':{
+   const cid=String(i||'');
+   if(!chMonCollapsed&&selectedMonCh===cid){chMonCollapsed=true;}
+   else{selectedMonCh=cid;chMonCollapsed=false;}
+   prefSet('hw_ch_mon_sel',selectedMonCh);prefSet('hw_ch_chart_collapsed',chMonCollapsed?'1':'0');
+   drawChannelMonitor();break;
+ }
+ case 'filterByCh':{
+   const cid=String(i||selectedMonCh||'');
+   connFilterCh=(connFilterCh===cid)?'':cid;
+   drawChannelMonitor();drawConnections();break;
+ }
+ case 'clearChFilter':connFilterCh='';drawChannelMonitor();drawConnections();break;
+ case 'openChannelsCfg':channelsCollapsed=false;prefSet('hw_ch_collapsed','0');go('nodes');break;
+ case 'inspectChannel':
+   selectedMonCh=String(i||'');prefSet('hw_ch_mon_sel',selectedMonCh);
+   chMonCollapsed=false;prefSet('hw_ch_chart_collapsed','0');
+   go('connections');break;
  case 'quickPolicy':{
    if(state.busy||state.mode==='follow')break;
    const next=String(i||'');
@@ -1228,6 +1391,30 @@ function checkView(){
  state.appearance={...defaultAppearance(),lang:'en'};applyAppearance();paintTheme();
  if(getLang()!=='en'||!$('tools').textContent.includes('中'))throw Error('i18n en');
  state.appearance=defaultAppearance();applyAppearance();paintTheme();
+ const prevChs=state.channels,prevChCol=chMonCollapsed,prevChSel=selectedMonCh,prevChFilt=connFilterCh;
+ chMonCollapsed=false;selectedMonCh='gemini';connFilterCh='';
+ state={...state,channels:[
+   {id:'gemini',name:'Gemini',preset:'gemini',domains:'',exit:'PROXY',enabled:true},
+   {id:'chatgpt',name:'ChatGPT',preset:'openai',domains:'',exit:'PROXY',enabled:false}
+ ]};
+ const nowSec=Date.now()/1000;
+ go('connections');
+ stats({at:nowSec-1,up:100,down:400,count:1,rows:[{id:'1',app:'app.exe',dest:'gemini.google.com:443',net:'TCP',out:'HK',rule:'DOMAIN-SUFFIX',up:100,down:400,channels:['gemini']}],channels:{gemini:{up:100,down:400,upRate:100,downRate:400,count:1,exits:['HK']},chatgpt:{up:0,down:0,upRate:0,downRate:0,count:0,exits:[]}}});
+ stats({at:nowSec,up:300,down:1200,count:2,rows:[{id:'1',app:'app.exe',dest:'gemini.google.com:443',net:'TCP',out:'HK',rule:'DOMAIN-SUFFIX',up:200,down:1000,channels:['gemini']},{id:'2',app:'app.exe',dest:'example.org:443',net:'TCP',out:'DIRECT',rule:'MATCH',up:100,down:200,channels:[]}],channels:{gemini:{up:200,down:1000,upRate:100,downRate:600,count:1,exits:['HK']},chatgpt:{up:0,down:0,upRate:0,downRate:0,count:0,exits:[]}}});
+ if(!$('chPlot').querySelector('svg')||$('chMonGrid').querySelectorAll('.ch-mon-tile').length!==2)throw Error('channel monitor chart');
+ click('filterByCh','gemini');
+ if($('connectionsList').querySelectorAll('tr').length!==1||$('connChChip').hidden)throw Error('channel conn filter');
+ click('clearChFilter');
+ if($('connectionsList').querySelectorAll('tr').length!==2||!$('connChChip').hidden)throw Error('channel filter clear');
+ click('toggleChMonitor');
+ if(!$('chMonDetail').hidden||$('chMonBody').hidden||$('chMonGrid').querySelectorAll('.ch-mon-tile').length!==2||!$('chMonCard').classList.contains('is-collapsed'))throw Error('channel monitor collapse');
+ click('selectMonCh','gemini');
+ if($('chMonDetail').hidden||$('chMonCard').classList.contains('is-collapsed'))throw Error('channel monitor expand');
+ click('selectMonCh','gemini');
+ if(!$('chMonDetail').hidden)throw Error('channel monitor accordion');
+ click('toggleChMonitor');
+ if($('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('channel monitor overflow');
+ state.channels=prevChs;chMonCollapsed=prevChCol;selectedMonCh=prevChSel;connFilterCh=prevChFilt;
  state.theme='dark';paintTheme();go('home');
  click('mode');if(document.querySelectorAll('.option').length!==4)throw Error('mode');click('dismiss');
  if(history.some((v,i)=>i&&history[i-1].at>v.at))throw Error('chart order');

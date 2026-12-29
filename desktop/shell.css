@@ -316,7 +316,7 @@ article{background:var(--paper);border-radius:var(--radius);box-shadow:var(--sha
 .plot svg{width:100%;height:100%;overflow:visible}
 .plot text{font-size:11px;fill:var(--sub)}
 .traffic{position:relative}
-#hover{position:absolute;bottom:42px;background:#0f172a;color:#fff;pointer-events:none;border-radius:8px;padding:6px 12px;font-size:12px;box-shadow:0 6px 16px #00000033}
+#hover,.plot-hover{position:absolute;bottom:42px;background:#0f172a;color:#fff;pointer-events:none;border-radius:8px;padding:6px 12px;font-size:12px;box-shadow:0 6px 16px #00000033;z-index:4;white-space:nowrap}
 .item{padding:11px 0;min-width:0}
 .item:last-child{padding-bottom:0}
 .item>span,.field>span{min-width:0;overflow-wrap:anywhere}
@@ -348,13 +348,64 @@ article{background:var(--paper);border-radius:var(--radius);box-shadow:var(--sha
 .ch-card.on .ch-icon{background:var(--blue);color:#fff}
 [data-theme=dark] .ch-card.on .ch-icon{color:#042022}
 .ch-card select{width:100%;padding:7px 10px;font-size:13px;border-radius:9px}
-.ch-toggle{padding:4px;border:0;background:none;margin-left:auto}
+.ch-toggle{padding:4px;border:0;background:none;margin-left:auto;flex-shrink:0}
 .ch-toggle:hover{background:none}
 .ch-toggle i{display:block;border-radius:999px;background:#cbd5e1;width:34px;height:20px;padding:2.5px;transition:background .2s}
 [data-theme=dark] .ch-toggle i{background:#2a3c59}
 .ch-toggle i:before{display:block;content:"";width:15px;height:15px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0003;transition:transform .18s cubic-bezier(.22,1,.36,1)}
 .ch-toggle[aria-checked=true] i{background:var(--green)}
 .ch-toggle[aria-checked=true] i:before{transform:translateX(14px)}
+.ch-card-title{flex:1;min-width:0}
+.ch-card-title strong,.ch-card-title small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ch-card-live{display:flex;align-items:center;gap:6px;width:100%;padding:5px 10px;border-radius:9px;font-size:11.5px;font-weight:600;background:var(--mint);color:var(--green);border:0;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:none;justify-content:flex-start}
+.ch-card-live:hover{filter:brightness(1.06)}
+.ch-card-live i{width:6px;height:6px;border-radius:50%;background:var(--green);flex-shrink:0}
+.ch-card-live .ch-live-go{margin-left:auto;opacity:.8;font-size:11px;font-weight:500}
+.ch-card-live[hidden]{display:none}
+
+/* Collapsible Dedicated Channel Live Traffic Monitor */
+.ch-mon-card{display:grid;gap:14px;position:relative}
+.ch-mon-card.is-collapsed .ch-collapse svg{transform:rotate(-90deg)}
+.ch-mon-head{gap:8px}
+.ch-mon-brief{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:460px}
+.ch-mon-body:not([hidden]){display:grid;gap:12px}
+.ch-mon-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(196px,1fr));gap:10px}
+.ch-mon-tile{display:grid;gap:7px;padding:12px 14px;border-radius:13px;border:1px solid var(--line);background:var(--bg);text-align:left;align-content:start;justify-items:stretch;white-space:normal;cursor:pointer;transition:border-color .16s,background .16s,box-shadow .16s,transform .14s;box-shadow:none}
+.ch-mon-tile:hover{border-color:color-mix(in srgb,var(--blue) 48%,var(--line));background:var(--paper);transform:translateY(-1px)}
+.ch-mon-tile.selected{border:1.5px solid var(--blue);background:linear-gradient(135deg,color-mix(in srgb,var(--tint) 52%,var(--paper)),var(--paper) 68%);box-shadow:0 0 0 3px color-mix(in srgb,var(--blue) 12%,transparent)}
+.ch-mon-tile-top{display:flex;align-items:center;gap:8px;min-width:0}
+.ch-mon-tile .ch-icon{width:28px;height:28px}
+.ch-mon-tile.live .ch-icon{background:var(--mint);color:var(--green)}
+.ch-mon-tile.selected .ch-icon{background:var(--blue);color:#fff}
+[data-theme=dark] .ch-mon-tile.selected .ch-icon{color:#042022}
+.ch-mon-name{font-size:13.5px;font-weight:650;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ch-mon-route{font-size:11px;color:var(--sub);padding:2px 7px;border-radius:999px;background:color-mix(in srgb,var(--line) 55%,transparent);margin-left:auto;white-space:nowrap;max-width:110px;overflow:hidden;text-overflow:ellipsis}
+.ch-mon-route.on{background:var(--mint);color:var(--green);font-weight:600}
+.ch-mon-speeds{display:flex;align-items:center;gap:12px;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text)}
+.ch-mon-speeds span{display:inline-flex;align-items:center;gap:4px}
+.ch-mon-speeds .spd-d b{color:var(--blue)}
+.ch-mon-speeds .spd-u b{color:var(--aqua)}
+.ch-mon-foot{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--sub);font-variant-numeric:tabular-nums;min-width:0}
+.ch-mon-foot>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ch-mon-foot .right{margin-left:auto;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0}
+.ch-live-dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 24%,transparent)}
+.ch-mon-detail{position:relative;gap:8px;padding:14px 16px;border-radius:14px;border:1px solid var(--line);background:var(--bg)}
+.ch-mon-detail:not([hidden]){display:grid}
+.ch-mon-detail-head{gap:8px}
+.ch-mon-sel-title{gap:8px;min-width:0;flex-wrap:wrap}
+.ch-mon-sel-title strong{font-size:14.5px}
+.ch-mon-detail-acts{gap:10px}
+.ch-mon-metrics{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.ch-rates{margin:2px 0 0;gap:28px}
+.ch-rates .rate b{font-size:21px}
+.ch-totals{display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.ch-totals span{display:inline-flex;align-items:center;gap:5px}
+.ch-totals b{color:var(--text);font-size:13px;font-weight:650}
+.ch-plot{height:clamp(116px,17vh,178px)}
+.q-btn.active{background:var(--mint);border-color:color-mix(in srgb,var(--green) 50%,var(--line));color:var(--green);font-weight:650}
+.conn-ch-chip{gap:6px;padding:4px 8px 4px 10px}
+.conn-ch-chip button{border:0;background:transparent;color:inherit;padding:0 2px;font-size:12px;line-height:1;box-shadow:none;min-height:0}
+.conn-ch-chip button:hover{opacity:.75;background:transparent}
 
 /* Clash-Style Nodes Bar, Region Chips, Signal Bars & Interactive Cards */
 .nodes-bar{display:grid;gap:10px}

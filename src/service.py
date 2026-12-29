@@ -147,6 +147,7 @@ class Service:
         self.bypass_count=0
         self.names={}
         self.delays={}
+        self.channel_tracker=processes.ChannelTracker()
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
         self.retries=0
@@ -330,7 +331,24 @@ class Service:
             label=" · ".join(("" if k=="all" else k.upper()+" ")+f'{v["server"]}:{v["port"]}' for k,v in servers.items())
             return cfg,snap,label or "系统直连"
         cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()))
-        if (d["automatic"] or d.get("autoFast")) and len(d["nodes"])>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
+        if d["engine"]=="rust" and cfg["proxies"]:
+            bad_idx={i for i,n in enumerate(d["nodes"]) if cores.node_issue(n)}
+            if bad_idx:
+                referenced=set()
+                for rule in cfg["rules"]:
+                    parts=rule.split(",")
+                    act=parts[-2] if parts[-1]=="no-resolve" else parts[-1]
+                    if len(act)>1 and act[0]=="N" and act[1:].isdigit():
+                        referenced.add(int(act[1:]))
+                for ri in sorted(referenced):
+                    if ri in bad_idx:
+                        raise ValueError(cores.node_issue(d["nodes"][ri]))
+                if len(bad_idx)==len(d["nodes"]):
+                    raise ValueError(cores.node_issue(d["nodes"][d["selected"]]))
+                for bi in bad_idx:
+                    cfg["proxies"][bi]={"name":f"N{bi}","type":"disabled"}
+        usable_cnt=sum(1 for n in cfg["proxies"] if n.get("type")!="disabled")
+        if (d["automatic"] or d.get("autoFast")) and usable_cnt>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
             health.enable(cfg,d["selected"],d["target"])
         return cfg,None,""
 
@@ -420,6 +438,7 @@ class Service:
                 self.log("未能保留 Fake-IP 映射，请刷新应用 DNS 缓存")
         core,self.core=self.core,None
         self.guard=None
+        self.channel_tracker.reset()
         self.started=self.port=self.bypass_count=0
         self.upstream=self.health_msg=""
         try:
@@ -470,7 +489,7 @@ class Service:
             cfg["dns"]["nameserver"]=[d["doh"]]
         if d["engine"]=="rust" and mode!="follow":
             cfg["fallback"]=bool(d.get("fallback",True))
-            cfg["node-regions"]=[(filters.node_region(n.get("name","")) or ("",))[0] for n in d["nodes"]]
+            cfg["node-regions"]=["" if cfg["proxies"][i].get("type")=="disabled" else (filters.node_region(n.get("name","")) or ("",))[0] for i,n in enumerate(d["nodes"])]
         # TUN has an internal resolver even with the standalone DNS listener off.
         fake_dns=d["engine"]=="rust" and cfg.get("dns",{}).get("enhanced-mode")=="fake-ip"
         if fake_dns and time.monotonic()-self.lease_time<300:
@@ -506,7 +525,8 @@ class Service:
                 await self.stop()
                 raise
         if cfg.get("proxy-groups"):
-            self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")))
+            eligible=[i for i,n in enumerate(cfg["proxies"]) if n.get("type")!="disabled"]
+            self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")),eligible=eligible)
         if self.port!=preferred:
             self.log(f"端口 {preferred} 已被占用或用作上游，当前使用 {self.port}，下次优先复用")
         self.log(cores.LABELS[d["engine"]]+" 已启动 127.0.0.1:"+str(self.port)+(" → "+label if label else ""))
@@ -1040,12 +1060,19 @@ class Service:
             if engine not in cores.LABELS: raise ValueError("未知内核")
             if engine==d["engine"]: return
             d["engine"]=engine
+            skipped_rust=0
+            if engine=="rust" and d["nodes"]:
+                compat=[i for i,n in enumerate(d["nodes"]) if not cores.node_issue(n)]
+                skipped_rust=len(d["nodes"])-len(compat)
+                if compat and d["selected"] not in compat:
+                    d["selected"]=next((i for i in compat if not nodes.is_info_node(d["nodes"][i])),compat[0])
             if not self.core: cores.validate(engine,self.config("local",d)[0])
             await self.commit(d,mode=self.mode if self.core else None)
             self.delays.clear()
             self.node_stats.clear()
             self.next_test=0
-            self.log("已切换到 "+cores.LABELS[engine])
+            suffix=f"（可用 {len(d['nodes'])-skipped_rust} / {len(d['nodes'])}，已自动跳过 {skipped_rust} 个暂不兼容节点）" if skipped_rust else ""
+            self.log("已切换到 "+cores.LABELS[engine]+suffix)
             return
         if op in ("import","refresh"):
             await self.merge(d,msg)
@@ -1195,6 +1222,9 @@ class Service:
         if op=="select":
             i=msg["i"]
             if not 0<=i<len(d["nodes"]): raise ValueError("未选择节点")
+            if d["engine"]=="rust":
+                iss=cores.node_issue(d["nodes"][i])
+                if iss: raise ValueError(f"该节点暂不兼容 Rust 内核（{iss}），请切换 Mihomo 或选择其他节点")
             d.update(selected=i,default="PROXY")
             if self.guard and self.data["default"]=="PROXY" and not self.guard.busy:
                 previous=self.guard.active
@@ -1631,7 +1661,8 @@ class Service:
                     self.guard_task=aio.create_task(self.probe(g))
             if core and self.core is core and not self.busy:
                 try:
-                    sample=await aio.to_thread(processes.describe,core,self.port,self.names)
+                    sample=await aio.to_thread(processes.describe,core,self.port,self.names,
+                        channels=self.data.get("channels",()),tracker=self.channel_tracker)
                     if isinstance(core,cores.RustCore) and self.core is core:
                         metrics=await core.metrics()
                         # Share counters only. Device identifiers and leases stay inside the service.

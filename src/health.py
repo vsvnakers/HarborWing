@@ -45,12 +45,15 @@ class NodeStats:
         self.samples.clear()
 
 def enable(cfg,selected,target):
-    if not cfg["proxies"] or len(cfg["proxies"])<2: raise ValueError("智能切换至少需要两个节点")
+    usable=[n["name"] for n in cfg["proxies"] if n.get("type")!="disabled"]
+    if len(usable)<2: raise ValueError("智能切换至少需要两个可用节点")
     u=urlsplit(target)
     if u.scheme!="https" or not u.hostname or u.username is not None:
         raise ValueError("请设置有效的 HTTPS 测速地址")
-    names=[n["name"] for n in cfg["proxies"]]
-    active=names.pop(selected)
+    active=cfg["proxies"][selected]["name"]
+    if active not in usable:
+        raise ValueError("当前所选节点不可用")
+    names=[n for n in usable if n!=active]
     rules=[]
     for rule in cfg["rules"]:
         fields=rule.split(",")
@@ -70,18 +73,24 @@ def select(core,index):
     if core.call("proxies/"+GROUP)["now"]!=f"N{index}": raise RuntimeError("节点切换未获确认")
 
 class Guard:
-    def __init__(self,core,active,count,target,stats=None,auto_fast=False):
+    def __init__(self,core,active,count,target,stats=None,auto_fast=False,eligible=None):
         self.core,self.active,self.count,self.target=core,active,count,target
         self.stats=stats if stats is not None else NodeStats()
         self.auto_fast=bool(auto_fast)
+        self.eligible=set(eligible) if eligible is not None else None
         self.failed=0
         self.next_at=0
         self.next_fast=time.monotonic()+300
         self.busy=False
         self.cooldown=0
 
+    def _candidates(self,exclude):
+        if self.eligible is not None:
+            return [i for i in range(self.count) if i!=exclude and i in self.eligible]
+        return [i for i in range(self.count) if i!=exclude]
+
     async def _scan_best(self,exclude):
-        others=[i for i in range(self.count) if i!=exclude][:25]
+        others=self._candidates(exclude)[:25]
         best=None
         for start in range(0,len(others),5):
             group=others[start:start+5]
@@ -117,7 +126,7 @@ class Guard:
             if self.failed<2: return "首次探测失败 · 30 秒后复查"
             if now<self.cooldown: return "切换冷却中 · 等待复查"
             # Probe small batches to avoid a request burst for large subscriptions.
-            others=[i for i in range(self.count) if i!=self.active]
+            others=self._candidates(self.active)
             for start in range(0,len(others),5):
                 group=others[start:start+5]
                 samples=await aio.gather(*(self.core.delay(i,self.target) for i in group))

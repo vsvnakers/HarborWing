@@ -237,6 +237,10 @@ def node_issue(node):
 def validate_nodes(nodes):
     for node in nodes:
         kind=node["type"]
+        if kind=="disabled":
+            if set(node)-{"name","type"}:
+                raise ValueError("无效占位节点")
+            continue
         if kind in ("http","socks5"):
             if (node.get("skip-cert-verify") or set(node)-SUPPORTED_FIELDS or
                     any(not isinstance(node[k], str) for k in ("username","password","sni","servername") if k in node)
@@ -282,7 +286,9 @@ def validate_nodes(nodes):
                     or not _valid_grpc_opts(node.get("grpc-opts"))
                     or not _valid_alpn(node.get("alpn"))
                     or not _valid_fingerprint(node.get("fingerprint"))
-                    or node.get("skip-cert-verify") or node.get("alterId",0)!=0
+                    or node.get("skip-cert-verify")
+                    or (kind=="vless" and node.get("alterId",0)!=0)
+                    or (kind=="vmess" and (isinstance(node.get("alterId",0),bool) or not isinstance(node.get("alterId",0),int) or not 0<=node.get("alterId",0)<=65535))
                     or not isinstance(node.get("tls",False),bool)
                     or node.get("encryption","none") not in ("none","")
                     or (kind=="vmess" and node.get("cipher","auto") not in ("auto","aes-128-gcm","chacha20-poly1305"))
