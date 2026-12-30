@@ -308,7 +308,7 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use std::net::SocketAddr;
     pub fn find(_src: SocketAddr, _dst_port: Option<u16>, _is_udp: bool) -> Option<String> {
@@ -316,10 +316,14 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+#[path = "process_macos.rs"]
+mod imp;
+
+#[cfg(any(windows, target_os = "macos"))]
 pub use imp::check_access;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn check_access() -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
@@ -329,11 +333,10 @@ pub fn find_process_name(src: SocketAddr, dst_port: Option<u16>, is_udp: bool) -
     imp::find(src, dst_port, is_udp)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn resolves_own_tcp_and_udp_process_name() {
         if let Err(err) = check_access() {
@@ -350,11 +353,12 @@ mod tests {
         let (_accepted, _) = srv.accept().await.unwrap();
         let src = cli.local_addr().unwrap();
         let name = find_process_name(src, Some(port), false).expect("tcp owner process");
-        assert!(name.ends_with(".exe"), "unexpected process name: {name}");
+        assert!(!cfg!(windows) || name.ends_with(".exe"), "unexpected process name: {name}");
 
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let uaddr = udp.local_addr().unwrap();
         let uname = find_process_name(uaddr, None, true).expect("udp owner process");
-        assert!(uname.ends_with(".exe"), "unexpected udp process name: {uname}");
+        assert_eq!(uname, name);
+        assert_eq!(uname, std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase());
     }
 }

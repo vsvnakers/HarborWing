@@ -281,8 +281,8 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_windows_process_routing(self):
         if not cores.rust_binary() or not cores.process_tables_available():
-            self.skipTest("Windows process table or Rust core unavailable")
-        my_exe = Path(os.sys.executable).name
+            self.skipTest("Process table or Rust core unavailable")
+        my_exe = Path(os.sys.executable).resolve().name if os.sys.platform == "darwin" else Path(os.sys.executable).name
         mix = b.freeport()
         cfg = b.config([], 0, mix, "DIRECT", f"BLOCK proc:{my_exe}")
         core = cores.RustCore()
@@ -432,7 +432,7 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_process_route_to_selected_node(self):
         if not cores.rust_binary() or not cores.process_tables_available():
-            self.skipTest("Windows process table or Rust core unavailable")
+            self.skipTest("Process table or Rust core unavailable")
         hits = []
 
         async def node(r, w):
@@ -453,7 +453,7 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(node_srv.wait_closed)
         self.addCleanup(node_srv.close)
         node_port = node_srv.sockets[0].getsockname()[1]
-        my_exe = Path(os.sys.executable).name
+        my_exe = Path(os.sys.executable).resolve().name if os.sys.platform == "darwin" else Path(os.sys.executable).name
         mix = b.freeport()
         pool = [{"name": "Proc-Node", "type": "http", "server": "127.0.0.1", "port": node_port}]
         cfg = b.config(pool, 0, mix, "DIRECT", f"PROXY proc:{my_exe}")

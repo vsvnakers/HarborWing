@@ -6,6 +6,7 @@ import os
 import itertools
 import json
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -168,7 +169,8 @@ def wintun_binary():
 
 def process_tables_available():
     if not bridge.WINDOWS:
-        return False
+        # The core independently verifies access using a live socket on startup.
+        return sys.platform == "darwin"
     import ctypes
     api = ctypes.windll.iphlpapi
     for fn, table in ((api.GetExtendedTcpTable, 5), (api.GetExtendedUdpTable, 1)):

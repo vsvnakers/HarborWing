@@ -145,7 +145,7 @@ class ProxyOccupied(RuntimeError):
 
 
 def system_on(port, force=False, clean_restore=False, bypass=None):
-    if MAC_APP: return mac_platform.system_on(port,BACKUP)
+    if MAC_APP: return mac_platform.system_on(port,BACKUP,bypass)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         if BACKUP.exists(): raise RuntimeError("请先恢复上次的系统代理")
         if (read(k,"AutoConfigURL") or [""])[0]: raise ProxyOccupied("检测到 PAC，请先自行处理自动配置")
@@ -172,8 +172,9 @@ def system_on(port, force=False, clean_restore=False, bypass=None):
             raise
 
 def update_system_bypass(bypass):
-    """Live-update Windows ProxyOverride while HarborWing owns system proxy without breaking restore()."""
-    if not WINDOWS or MAC_APP or not BACKUP.exists():
+    """Update exceptions only while the original proxy transaction is still ours."""
+    if MAC_APP: return mac_platform.update_bypass(BACKUP, bypass)
+    if not WINDOWS or not BACKUP.exists():
         return
     override=[";".join(bypass or ()),winreg.REG_SZ] if bypass else None
     old,new=json.loads(BACKUP.read_text())
@@ -245,6 +246,7 @@ def _autostart_cmd():
     return f'"{exe}" "{launcher}"'
 
 def autostart_get():
+    if MAC_APP: return mac_platform.login_enabled()
     if not WINDOWS: return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,RUN_KEY,0,winreg.KEY_READ) as k:
@@ -254,6 +256,7 @@ def autostart_get():
         return False
 
 def autostart_set(enabled):
+    if MAC_APP: return mac_platform.set_login(enabled)
     if not WINDOWS: raise RuntimeError("当前系统不支持 Windows 开机自启")
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,RUN_KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         write(k,AUTOSTART_NAME,[_autostart_cmd(),winreg.REG_SZ] if enabled else None)

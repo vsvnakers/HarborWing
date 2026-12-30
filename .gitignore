@@ -36,3 +36,9 @@ config.yml
 .idea/
 docs/LEARNING_GUIDE.md
 docs/LEARNING_VISUAL.html
+
+# Local Xcode preferences and developer signing profiles
+xcuserdata/
+*.xcuserstate
+*.mobileprovision
+DerivedData/

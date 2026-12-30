@@ -63,7 +63,7 @@ const modeTitle=k=>t('mode_'+k);
 const modeDesc=k=>(macDesktop&&k==='tun'&&getLang()==='zh')?'通过 macOS 虚拟网卡接管 IPv4 和 IPv6 流量，需要管理员授权。停止后自动移除路由':(macDesktop&&k==='system'&&getLang()==='zh')?'将当前网络的 HTTP 和 HTTPS 代理指向本机，停止时恢复，可能需要管理员授权':t('mode_'+k+'_desc');
 const pageLink=k=>'<button title="'+navTitle(k)+'" data-page="'+k+'">'+icon(k)+navTitle(k)+'</button>';
 function drawNav(){
- $('nav').innerHTML='<small>'+t('nav_work')+'</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>'+t('nav_net')+'</small>'+['connections','clinic','rules','apps','logs'].filter(k=>!macDesktop||k!=='apps').map(pageLink).join('');
+ $('nav').innerHTML='<small>'+t('nav_work')+'</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>'+t('nav_net')+'</small>'+['connections','clinic','rules','apps','logs'].map(pageLink).join('');
  $('settingsLink').innerHTML=icon('settings')+navTitle('settings');
  $('settingsLink').title=navTitle('settings');
  $('title').textContent=navTitle(page);
@@ -81,7 +81,8 @@ function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.n
 function init(){
  drawNav();
  if(macDesktop){
-   $('autostart').closest('label').hidden=true;
+   $('autoTakeover').closest('label').hidden=true;
+   $('envSwitch').closest('article').hidden=true;
    $('webAction').closest('article').hidden=true;
  }
 
@@ -1053,13 +1054,13 @@ function drawApps(){
  const apps=ah.apps||[];
  const list=$('appHostList');if(!list)return;
  list.innerHTML=apps.map(a=>{
-   const badges='<span class="tag '+(a.hosted?'green':'')+'">'+(a.hosted?'已托管原图标':'未托管图标')+'</span>'
+   const badges=macDesktop?'<span class="tag">macOS</span>'+ (a.injectEnv?'<span class="tag">环境变量</span>':'')+(a.chromium?'<span class="tag">Chromium 参数</span>':''):'<span class="tag '+(a.hosted?'green':'')+'">'+(a.hosted?'已托管原图标':'未托管图标')+'</span>'
      +(a.injectEnv?'<span class="tag">环境变量</span>':'')
      +(a.chromium?'<span class="tag">Chromium 参数</span>':'');
    const hostBtn=a.hasShortcut?'<button data-do="toggleHostApp" data-arg="'+esc(a.id)+'" data-act="'+(a.hosted?'0':'1')+'">'+(a.hosted?'还原原图标':'托管原图标')+'</button>':'';
    const bindBtn=state.nodes.length?'<button data-do="pickRuleExit" data-target="proc:'+esc(a.exeName)+'" title="为该软件绑定专属地区或节点">指定节点</button>':'';
    return '<div class="app-card '+(a.hosted?'hosted':'')+'"><div class="row"><strong style="font-size:15px">'+esc(a.name)+'</strong><span class="small right">'+esc(a.exeName)+'</span></div><div class="row">'+badges+'</div><div class="row"><button class="primary" data-do="launchApp" data-arg="'+esc(a.id)+'">立即代理启动</button>'+hostBtn+bindBtn+'<button class="bare right" data-do="editApp" data-arg="'+esc(a.id)+'">参数</button><button class="bare" data-do="removeApp" data-arg="'+esc(a.id)+'">移除</button></div></div>';
- }).join('')||empty('apps','尚未托管任何应用','点击右上角「扫描桌面与开始菜单」，一键托管 Antigravity、Cursor、VS Code 等软件，之后直接双击原图标即可走代理。','<button class="primary" data-do="scanApps">立即扫描本机快捷方式</button>');
+ }).join('')||empty('apps','尚未托管任何应用',macDesktop?'扫描应用程序目录，添加后可从港翼启动并注入代理设置。':'点击右上角「扫描桌面与开始菜单」，一键托管 Antigravity、Cursor、VS Code 等软件，之后直接双击原图标即可走代理。','<button class="primary" data-do="scanApps">扫描可用应用</button>');
  const env=ah.env||{};
  if($('envSwitch'))$('envSwitch').setAttribute('aria-checked',String(!!env.enabled));
  if($('envAutoClear'))$('envAutoClear').checked=env.autoClear??true;
@@ -1077,7 +1078,7 @@ function drawAppScan(){
  list.innerHTML=rows.map((x,idx)=>{
    const realIdx=scannedApps.indexOf(x);
    return '<div class="scan-item"><div><strong title="'+esc(x.name)+'">'+esc(x.name)+'</strong><small>'+esc(x.source)+' · '+esc(x.exeName)+(x.chromium?' · Chromium':'')+'</small></div><button class="'+(x.alreadyAdded?'':'primary')+'" data-do="quickHostScan" data-arg="'+realIdx+'" '+(x.alreadyAdded?'disabled':'')+'>'+(x.alreadyAdded?'已添加':'一键托管')+'</button></div>';
- }).join('')||'<p class="small">未匹配到快捷方式，可使用右上角「手动添加软件」填入任意 .exe 或 .lnk 路径。</p>';
+ }).join('')||'<p class="small">未找到应用，请使用右上角的手动添加。</p>';
 }
 let confirmAction;
 function modal(title,html,confirm){
@@ -1287,7 +1288,7 @@ function click(op,i){
  case 'restore':case 'importSystem':case 'geoUpdate':send(op);break;
  case 'addRuleSource':{
    modal('添加远程规则集（自动更新）',
-     '<label class="small">规则集名称</label><input id="rsName" maxlength="40" placeholder="例如：国内直连补充 / 广告拦截">'
+     '<label class="small">规则集名称</label><input id="rsName" maxlength="40" placeholder="例如：常用服务直连补充 / 广告拦截">'
      +'<label class="small">HTTPS 规则集地址（支持 YAML payload / 域名 / CIDR / 经典规则）</label><input id="rsUrl" type="url" placeholder="https://...">'
      +'<label class="small">命中后的出口动作</label><select id="rsExit">'+exitOptionsHtml('DIRECT',true)+'</select>'
      +'<label class="check"><input type="checkbox" id="rsAuto" checked>每 24 小时自动检查更新</label>',
@@ -1346,7 +1347,7 @@ function click(op,i){
    modal('套用推荐分流方案','<p>将用所选推荐方案替换当前分流规则并自动保存生效（你随时可以手动修改）。继续吗？</p>',()=>{ruleDirty=false;send('rulePreset',{preset:i})});
    break;
  case 'scanApps':
-   toast('正在扫描当前用户的桌面与开始菜单快捷方式...');
+   toast(macDesktop?'正在扫描应用程序目录…':'正在扫描当前用户的桌面与开始菜单快捷方式...');
    send('appHost',{action:'scan'});break;
  case 'closeScan':$('appScanBox').hidden=true;break;
  case 'quickHostScan':{
@@ -1359,13 +1360,13 @@ function click(op,i){
  case 'addAppModal':{
    const routeOpts='<option value="NONE">不单独添加规则（跟随全局分流）</option>'+exitOptionsHtml('',false);
    modal('手动添加托管软件',
-     '<label class="small">软件路径（支持 .exe 程序或 .lnk 快捷方式，直接粘贴路径即可）</label><input id="ahPath" placeholder="粘贴应用程序或桌面快捷方式的路径">'
+     (macDesktop?'<label class="small">应用程序路径</label><input id="ahPath" placeholder="/Applications/Example.app">':'<label class="small">软件路径（支持 .exe 程序或 .lnk 快捷方式，直接粘贴路径即可）</label><input id="ahPath" placeholder="粘贴应用程序或桌面快捷方式的路径">')
      +'<label class="small">显示名称（留空自动取文件名）</label><input id="ahName" maxlength="60" placeholder="例如：Antigravity">'
      +'<label class="check"><input type="checkbox" id="ahEnv" checked>自动注入代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）</label>'
      +'<label class="check"><input type="checkbox" id="ahChrome" checked>同时附加 Chromium / Electron 的 --proxy-server 参数</label>'
-     +'<label class="check"><input type="checkbox" id="ahDesk" checked>为 .exe 在桌面生成带原图标的托管快捷方式（.lnk 则原地托管并备份）</label>'
+     +(macDesktop?'':'<label class="check"><input type="checkbox" id="ahDesk" checked>为 .exe 在桌面生成带原图标的托管快捷方式（.lnk 则原地托管并备份）</label>')
      +'<label class="small">可选：同时为该软件绑定专属地区或节点</label><select id="ahRoute">'+routeOpts+'</select>',
-     ()=>send('appHost',{action:'add',path:$('ahPath').value,name:$('ahName').value,injectEnv:$('ahEnv').checked,chromium:$('ahChrome').checked,autoHost:true,createDesktopLnk:$('ahDesk').checked,routeExit:$('ahRoute').value}));
+     ()=>send('appHost',{action:'add',path:$('ahPath').value,name:$('ahName').value,injectEnv:$('ahEnv').checked,chromium:$('ahChrome').checked,autoHost:true,createDesktopLnk:!!$('ahDesk')?.checked,routeExit:$('ahRoute').value}));
    break;
  }
  case 'toggleHostApp':
@@ -1382,7 +1383,7 @@ function click(op,i){
    break;
  }
  case 'removeApp':
-   modal('移除托管应用','<p>移除前会自动还原该软件的原始快捷方式并清理托管启动器，不影响原软件本身。继续吗？</p>',()=>send('appHost',{action:'remove',id:i}));break;
+   modal('移除托管应用',macDesktop?'<p>从列表移除此应用？原应用会保留。</p>':'<p>移除前会自动还原该软件的原始快捷方式并清理托管启动器，不影响原软件本身。继续吗？</p>',()=>send('appHost',{action:'remove',id:i}));break;
  case 'toggleEnv':{
    const cur=!!((state.appHost||{}).env||{}).enabled;
    send('appHost',{action:'env',enabled:!cur,autoClear:$('envAutoClear').checked,noProxy:$('envNoProxy').value});break;

@@ -471,6 +471,17 @@ impl Config {
     ) -> ((Exit, &'static str), Option<String>) {
         let has_proc = self.rules.read().unwrap().has_proc_rules;
         let name = if has_proc {
+            #[cfg(target_os = "macos")]
+            {
+                // Avoid blocking the reactor or starting unbounded process scans.
+                static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                let permit = SLOTS.acquire().await.unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    crate::process::find_process_name(src, dst_port, udp)
+                }).await.ok().flatten()
+            }
+            #[cfg(not(target_os = "macos"))]
             crate::process::find_process_name(src, dst_port, udp)
         } else {
             None

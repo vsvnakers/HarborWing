@@ -167,7 +167,10 @@ class Delegate(NSObject):
             self.copyAddress_(None)
         elif text.startswith("{"):
             msg = json.loads(text)
-            if msg.get("cmd") not in ("appHost", "autostart", "web"):
+            if msg.get("cmd") == "appHost" and msg.get("action") not in {
+                    "add", "scan", "remove", "launch", "update", "tool"}:
+                return
+            if msg.get("cmd") != "web":
                 self.submit(msg)
 
     @objc.python_method
@@ -204,7 +207,10 @@ class Delegate(NSObject):
             self.smoke_step = "render"
             self.view.evaluateJavaScript_completionHandler_(
                 "document.getElementById('local').textContent.includes('127.0.0.1:') && "
-                "!document.getElementById('local').disabled && !!document.querySelector('[data-do=tun]')",
+                "!document.getElementById('local').disabled && !!document.querySelector('[data-do=tun]') && "
+                "!!document.querySelector('#nav [data-page=apps]') && "
+                "!document.getElementById('autostart').closest('label').hidden && "
+                "document.getElementById('autoTakeover').closest('label').hidden",
                 self.checked)
 
     @objc.python_method

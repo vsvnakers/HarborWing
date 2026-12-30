@@ -67,6 +67,62 @@ class MacDesktop(unittest.TestCase):
         mac.restore(self.backup)
         self.assertFalse(self.backup.exists())
 
+    def test_proxy_exceptions_update_and_rollback(self):
+        original = self.config.copy()
+        mac.system_on(8111, self.backup, ["<local>", "*.test"])
+        self.assertEqual(self.config["ExceptionsList"], ["*.test"])
+        self.assertEqual(self.config["ExcludeSimpleHostnames"], 1)
+        mac.update_bypass(self.backup, ["*.example"])
+        self.assertEqual(self.config["ExcludeSimpleHostnames"], 0)
+        self.assertEqual(self.config["ExceptionsList"], ["*.example"])
+        mac.restore(self.backup)
+        self.assertEqual(self.config, original)
+
+    def test_exception_conflict_preserves_external_change(self):
+        mac.system_on(8111, self.backup, [])
+        self.config["ExceptionsList"] = ["outside.test"]
+        with self.assertRaises(RuntimeError):
+            mac.update_bypass(self.backup, ["ours.test"])
+        with self.assertRaises(RuntimeError):
+            mac.restore(self.backup)
+        self.assertEqual(self.config["ExceptionsList"], ["outside.test"])
+        self.assertNotIn("HTTPPort", self.config)
+
+    def test_login_item_only_changes_on_request(self):
+        import ServiceManagement as sm
+        with patch.object(sm, "SMAppService") as api:
+            item = api.mainAppService.return_value
+            item.status.side_effect = [sm.SMAppServiceStatusNotRegistered, sm.SMAppServiceStatusEnabled,
+                                       sm.SMAppServiceStatusEnabled, sm.SMAppServiceStatusNotRegistered]
+            item.registerAndReturnError_.return_value = (True, None)
+            item.unregisterAndReturnError_.return_value = (True, None)
+            self.assertTrue(mac.set_login(True))
+            self.assertFalse(mac.set_login(False))
+            item.registerAndReturnError_.assert_called_once()
+            item.unregisterAndReturnError_.assert_called_once()
+
+    def test_bundle_launcher_confined_to_macos_executable(self):
+        import apphost
+        import plistlib
+        root = self.backup.parent
+        bundle = root / "Example.app"
+        exe = bundle / "Contents/MacOS/Example"
+        exe.parent.mkdir(parents=True)
+        exe.touch(mode=0o700)
+        info = bundle / "Contents/Info.plist"
+        info.write_bytes(plistlib.dumps({"CFBundleExecutable": "Example"}))
+        with patch.multiple(bridge, MAC_APP=True, HOME=root), patch.object(apphost, "STATE_FILE", root/"apps.json"), \
+             patch.object(apphost.subprocess, "Popen") as launch:
+            app = apphost.add_app("", str(bundle))
+            apphost.launch_now(app["id"], 8123)
+            self.assertEqual(launch.call_args.args[0], [str(exe.resolve())])
+            self.assertEqual(launch.call_args.kwargs["env"]["HTTP_PROXY"], "http://127.0.0.1:8123")
+            self.assertNotIn("HARBORWING_CORE", launch.call_args.kwargs["env"])
+            info.write_bytes(plistlib.dumps({"CFBundleExecutable": "/bin/sh"}))
+            with self.assertRaises(ValueError):
+                apphost.launch_now(app["id"], 8123)
+            launch.assert_called_once()
+
     def test_follow(self):
         self.snapshot.return_value = dict(HTTPEnable=1, HTTPProxy="localhost", HTTPPort=8888,
             ExceptionsList=["*.example.org"], ExcludeSimpleHostnames=1)

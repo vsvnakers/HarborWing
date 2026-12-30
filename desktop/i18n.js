@@ -76,12 +76,12 @@ const I18N={
   clinic_radar_count:'{n} 条记录',clinic_radar_probe:'深度排查',clinic_radar_via:'→ 已自动切换 {node}',
   bypass_title:'排除域名（绕过代理）',bypass_desc:'列表内的域名、通配符或局域网 IP 将直接绕过系统代理与代理转发（支持 *zhihu.com、*.local、127.*、172.16.* 等格式）。',
   bypass_ph:'输入排除域名，如 *zhihu.com、*.local、192.168.*',bypass_search_ph:'筛选已有排除项',
-  bypass_add:'添加',bypass_game:'＋ 常见游戏与平台直连',bypass_cn:'＋ 常用国内/局域网',bypass_sys:'从系统读取',bypass_bulk:'批量编辑',bypass_reset:'恢复默认',
+  bypass_add:'添加',bypass_game:'＋ 常见游戏与平台直连',bypass_cn:'＋ 常用服务与局域网',bypass_sys:'从系统读取',bypass_bulk:'批量编辑',bypass_reset:'恢复默认',
   bypass_count:'共 {n} 项',bypass_empty:'暂无排除域名，可在上方输入添加或点击「恢复默认」。',bypass_del:'移除此排除项',
   bypass_bulk_title:'批量编辑排除域名',bypass_bulk_hint:'每行一条，或用分号 ; 分隔：',
   preset_title:'小白一键分流方案',preset_desc:'不知道怎么写规则？选一套常用方案，一键配置并立即生效',preset_active:'生效中',
-  cn_risk_title:'当前未启用「国内直连」保护',cn_risk_desc:'钉钉、飞书、企业办公与网银可能走海外节点触发异地登录风控',cn_risk_fix:'一键补齐国内直连（保留原规则）',cn_risk_view:'查看规则 ↗',
-  preset_cn:'国内直连 + 去广告 + 海外代理',preset_cn_desc:'推荐 · 国内网站和微信不绕路，海外自动走代理',
+  cn_risk_title:'当前未启用「常用服务直连」保护',cn_risk_desc:'部分服务可能经代理连接，触发额外的登录验证',cn_risk_fix:'一键补齐常用服务直连（保留原规则）',cn_risk_view:'查看规则 ↗',
+  preset_cn:'智能分流 + 去广告',preset_cn_desc:'推荐 · 常用服务直连，其他站点使用代理',
   preset_ai:'AI 与开发轻量模式',preset_ai_desc:'仅 ChatGPT / Gemini / Claude / GitHub 走代理，其余全直连',
   preset_global:'极简全局代理',preset_global_desc:'除局域网和广告拦截外，全部流量走代理出口',
   rules_title:'地址分流',rules_default:'默认出口',rules_save:'保存并应用',
@@ -211,12 +211,12 @@ const I18N={
   clinic_radar_count:'{n} events',clinic_radar_probe:'Inspect',clinic_radar_via:'→ Rescued via {node}',
   bypass_title:'Bypass Domains (Exclude List)',bypass_desc:'Domains, wildcards, and LAN CIDRs below bypass both OS system proxy and forwarding (supports *zhihu.com, *.local, 127.*, 172.16.*, <local>).',
   bypass_ph:'Add domain or pattern, e.g. *zhihu.com, *.local, 192.168.*',bypass_search_ph:'Filter bypass list',
-  bypass_add:'Add',bypass_game:'+ Game & Launcher Direct',bypass_cn:'+ Common CN & LAN',bypass_sys:'Import System',bypass_bulk:'Bulk Edit',bypass_reset:'Reset Default',
+  bypass_add:'Add',bypass_game:'+ Game & Launcher Direct',bypass_cn:'+ Common services & LAN',bypass_sys:'Import System',bypass_bulk:'Bulk Edit',bypass_reset:'Reset Default',
   bypass_count:'{n} items',bypass_empty:'No bypass entries. Add one above or click Reset Default.',bypass_del:'Remove bypass entry',
   bypass_bulk_title:'Bulk Edit Bypass Domains',bypass_bulk_hint:'One entry per line, or separated by semicolons (;):',
   preset_title:'One-Click Routing Presets',preset_desc:'Pick a ready-made routing profile and apply immediately',preset_active:'Active',
-  cn_risk_title:'Mainland CN Direct protection is off',cn_risk_desc:'DingTalk, Feishu, enterprise SSO & banking may route through overseas nodes and trigger foreign-login alerts',cn_risk_fix:'Enable CN Direct (Keep Custom Rules)',cn_risk_view:'Inspect Rules ↗',
-  preset_cn:'CN Direct + AdBlock + Global Proxy',preset_cn_desc:'Recommended · Direct for China/LAN, proxy for global sites',
+  cn_risk_title:'Direct routing for common services is off',cn_risk_desc:'Some services may require additional sign-in verification when using a proxy',cn_risk_fix:'Add direct rules (keep custom rules)',cn_risk_view:'Inspect Rules ↗',
+  preset_cn:'Smart routing + Ad blocking',preset_cn_desc:'Recommended · Direct for common services, proxy for other sites',
   preset_ai:'AI & Dev Light Mode',preset_ai_desc:'Proxy only ChatGPT, Gemini, Claude & GitHub; direct for everything else',
   preset_global:'Clean Global Proxy',preset_global_desc:'Proxy all traffic except LAN and blocked ads',
   rules_title:'Address Routing',rules_default:'Default Exit',rules_save:'Save & Apply',
@@ -271,6 +271,18 @@ const I18N={
   regions:{HK:'Hong Kong',TW:'Taiwan',JP:'Japan',SG:'Singapore',US:'United States',UK:'United Kingdom',KR:'South Korea',DE:'Germany',CA:'Canada',AU:'Australia',EU:'Europe'}
  }
 };
+if(window.macPanel){
+ Object.assign(I18N.zh, {
+  apps_title:'应用代理启动', apps_scan:'扫描应用程序',
+  apps_desc:'从港翼启动应用时注入代理环境变量或 Chromium 参数。请先退出已打开的应用。原应用图标和系统设置保持不变。',
+  set_autostart:'登录 macOS 时启动 HarborWing'
+ });
+ Object.assign(I18N.en, {
+  apps_title:'Launch apps with a proxy', apps_scan:'Scan Applications',
+  apps_desc:'Quit the app first, then launch it from HarborWing with proxy variables or Chromium flags. Original app icons and system settings stay unchanged.',
+  set_autostart:'Open HarborWing at login'
+ });
+}
 let currentLang='zh';
 function getLang(){return currentLang==='en'?'en':'zh'}
 function t(key,vars){

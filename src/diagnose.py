@@ -12,7 +12,7 @@ MODE_LABELS = {"follow": "跟随系统", "local": "本地代理", "system": "系
 
 RULE_PRESETS = {
     "cn_smart": {
-        "name": "国内直连 + 去广告 + 海外代理（推荐）",
+        "name": "智能分流 + 去广告（推荐）",
         "default": "PROXY",
         "lines": "\n".join([
             "BLOCK geosite:ads",
@@ -313,8 +313,8 @@ async def run(service):
             items.append(dict(
                 name="分流规则配置",
                 status="warn",
-                detail=f"规则语法正常（{len(parsed)} 条），但未配置国内直连，建议一键套用推荐分流。",
-                fix=dict(op="preset_cn", label="一键套用国内直连"),
+                detail=f"规则语法正常（{len(parsed)} 条），但未配置常用服务直连，建议一键套用推荐分流。",
+                fix=dict(op="preset_cn", label="一键套用常用服务直连"),
             ))
         else:
             items.append(dict(

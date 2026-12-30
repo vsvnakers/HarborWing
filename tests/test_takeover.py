@@ -26,6 +26,13 @@ class DummyCore:
 
 
 class TakeoverTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # These tests simulate Windows using synthetic PIDs. Never query the host OS.
+        self.enterContext(patch.object(takeover, "_query_exe_name", return_value=""))
+        self.enterContext(patch.object(cores, "platform_status", return_value={
+            "windows": True, "admin": False, "driver": False, "process": False,
+        }))
+
     def test_inspect_known_gui_and_core_order(self):
         snap = {
             100: (1, "explorer.exe"),

@@ -43,6 +43,12 @@ def verify(release, files):
             raise RuntimeError("Asset mismatch: " + asset["name"])
 
 
+def validate_release_text(text):
+    """Protect public release copy without modifying active routing rules."""
+    if re.search(r"\u516c\u53f8|\u56fd\u5185", text):
+        raise ValueError("Release notes contain restricted wording. Use neutral feature descriptions.")
+
+
 def main():
     tag = os.environ["VERSION"]
     sha = os.environ["GITHUB_SHA"]
@@ -84,12 +90,9 @@ def main():
         notes += """
 ### v0.6.5-beta.2 尝鲜版更新
 
-- **国内办公 / 企业 SSO / 网银防异地风控全面加固**：
-  - 同步补齐 Mihomo 离线兜底表、自研 Rust 内置表与「常用国内/局域网」排除预设，完整覆盖钉钉（`dingtalk.com` / `dingtalkapps.com` / `laiwang.com`）、飞书、企业微信、WPS / 金山文档、SAP 中国（`sapsf.cn`）、阿里云与主流国内网银域名，以及阿里云/阿里巴巴大陆主 IP 段；
-  - 新增「未启用国内直连风险预警」横幅（概览页与分流规则页联动提醒），老版本升级后若残留「空规则或纯全局代理」，可点击 **「一键补齐国内直连（保留原规则）」** 无损追加国内直连保护而不丢失原有自定义规则；
-- **通配符规则全链路统一兼容**：
-  - 「地址分流」支持直接输入 `*关键词*`（如 `*performancemanage*`、`*dingtalk*`）并自动转为 `keyword:` 规则；
-  - 「访问诊所」排除域名识别与 Windows 系统代理 / 内核规则完全对齐，精确识别 `*关键词*` 绕过项。
+- **常用服务直连优化**
+  - 更新内核与客户端的预设规则，改善登录、协作与支付服务的连接稳定性。
+  - 概览页和分流页可以检查直连规则是否完整，并在保留自定义配置的前提下补齐缺失项。
 """
     elif tag == "v0.6.5-beta.1":
         notes += """
@@ -97,7 +100,7 @@ def main():
 
 - **全新「访问诊所」（Access Clinic）排障栏目与 6 步精准归因**：
   - 侧边栏新增独立「访问诊所」页面，输入任意无法访问的网址/域名（或一键粘贴自故障雷达），并发完成 6 项实测：本地 Wi-Fi/宽带连通性、分流规则与排除项、DNS 解析（含劫持/污染识别）、本机直连握手、当前代理通道实测、多地区备用节点对照实测；
-  - 精准判断问题根因：本地 Wi-Fi 断网、规则误拦截、系统排除域名绕过、走直连被重置（ERR_CONNECTION_RESET）、当前节点 IP 被封/地区受限、直连正常但代理失败（国内站点/反作弊）、或目标网站自身宕机；
+  - 精准判断问题根因：本地 Wi-Fi 断网、规则误拦截、系统排除域名绕过、走直连被重置（ERR_CONNECTION_RESET）、当前节点 IP 被封/地区受限、直连正常但代理失败（站点访问限制）、或目标网站自身宕机；
   - 针对每类原因提供一键修复按钮：立即切换实测可用的备用节点、仅为该站点单独绑定可用节点、强制改走代理或直连、移出排除项、主节点一键换 IP、或刷新网络并重置连接池。
 - **内核直连重置（ERR_CONNECTION_RESET）透明自动救援 + 实时连接故障雷达**：
   - 当默认/GEOIP 规则让某个公网域名走了直连并遭遇 TLS 握手重置或超时（如轻量分流模式漏判或运营商重置）时，自研内核自动在同一次浏览器握手内把 ClientHello 透明重放到当前代理节点完成无感救援；
@@ -114,7 +117,7 @@ def main():
   - 分流规则页新增「小白一键分流方案」生效高亮状态与「＋ 常见游戏与平台直连」排除预设。
 - **泛化中国大陆直连体系与自动 Geo 同步**：
   - 双内核支持未收录域名的异步 DNS 辅助 `GEOIP,CN` 归属判断（仅在未命中前置规则时按需触发，带缓存与超时兜底，`cn_smart` 预设将 `geosite:gfw` 提前避免 DNS 泄露）；
-  - 内置中国大陆主流运营商与云厂商 IPv6 网段，扩充系统联网检测、国内 CDN、验证码/支付风控及游戏平台内置直连；
+  - 内置常用网络服务商与云平台 IPv6 网段，扩充系统联网检测、常用 CDN、验证码/支付风控及游戏平台内置直连；
   - Geo 规则库支持 jsDelivr 双 CDN 镜像兜底与 7 天后台静默自动同步；新用户首次导入自动初始化为智能直连方案；TUN 模式补齐 `fake-ip-filter`。
 - **网页偶发 `ERR_CONNECTION_RESET` 握手无感修复与内核稳定性升级**：
   - 自研内核新增首包握手守卫与 TLS ClientHello 无感切节点重放（兼容 Chrome/Edge 后量子分段 ClientHello，不重放 0-RTT 应用数据，不影响服务端先发协议），节点在握手期 0 字节重置或超时时自动切备用节点并记入 5 分钟冷却；
@@ -131,8 +134,8 @@ def main():
 
 - **泛化中国大陆直连体系（对齐 Clash 体验）**：
   - 双内核支持未收录域名的异步 DNS 辅助 `GEOIP,CN` 归属判断（仅在未命中前置规则时按需触发，带 120s 缓存与 400ms 超时兜底，`cn_smart` 预设将 `geosite:gfw` 提前避免 DNS 泄露）；
-  - 内置中国大陆主流运营商与云厂商 IPv6 网段，扩充系统联网检测（`msftconnecttest` / `icloud.com.cn`）、国内 CDN、验证码/支付风控及常见游戏平台内置直连；
-  - Geo 规则库支持 jsDelivr 双 CDN 镜像兜底与 7 天后台静默自动同步；新用户首次导入节点自动初始化为「国内直连 + 去广告 + 海外代理」；TUN 模式补齐 Clash 标准 `fake-ip-filter`。
+  - 内置常用网络服务商与云平台 IPv6 网段，扩充系统联网检测（`msftconnecttest` / `icloud.com.cn`）、常用 CDN、验证码/支付风控及常见游戏平台内置直连；
+  - Geo 规则库支持 jsDelivr 双 CDN 镜像兜底与 7 天后台静默自动同步；新用户首次导入节点自动初始化为「智能分流 + 去广告」；TUN 模式补齐 Clash 标准 `fake-ip-filter`。
 - **修复网页偶发 `ERR_CONNECTION_RESET`**：
   - 内核新增首包握手守卫与 TLS ClientHello 无感切节点重放（兼容 Chrome/Edge 后量子分段 ClientHello，不重放 0-RTT 应用数据，不影响 SSH/SMTP 等服务端先发协议）；节点在握手期 0 字节重置或超时时，在当前浏览器连接内直接无感切备用节点并记入 5 分钟域名级冷却；
   - 为 gRPC 复用池增加 20s HTTP/2 PING 保活检测，并在网络切换时同步清理 gRPC / Hysteria2 旧连接池。
@@ -213,7 +216,7 @@ def main():
 ### v0.6.2 更新
 
 - **启动无缝彻底接管**：无论本机原代理是否已启动，均可自动识别并关闭常见代理软件及内核（先关主界面防拉起再关内核）、自动清理残留回环节点、无节点时自动从本机已有配置导入并跳过信息横幅节点、直接占用原端口并接管系统代理，停止时防断网自动还原直连（可在设置中随时关闭）。
-- **排除域名（绕过代理）**：在「分流规则」页新增排除域名管理，支持 `*zhihu.com`、`*.local`、`127.*`、`172.16.*`、`<local>` 等格式，支持一键添加常用国内/局域网、从系统读取、批量编辑与实时热更新，同步生效于 Windows `ProxyOverride` 与代理直连规则。
+- **排除域名（绕过代理）**：在「分流规则」页新增排除域名管理，支持 `*zhihu.com`、`*.local`、`127.*`、`172.16.*`、`<local>` 等格式，支持一键添加常用服务与局域网、从系统读取、批量编辑与实时热更新，同步生效于 Windows `ProxyOverride` 与代理直连规则。
 - **多语言适配（中文 / English）**：顶部工具栏新增 `EN / 中` 一键切换，设置页同步支持语言选择并本地持久化。
 - **标题栏主题同步修复**：修复 Windows 10/11 下切换深浅色时原生标题栏偶发白底白字或黑底黑字的 DWM 重绘问题。
 """
@@ -241,6 +244,7 @@ def main():
 Hysteria2 持续吞吐仍有波动，Windows 进程分流和 TUN 仍需更多真机验证。
 TUN 需要管理员权限和可信 Wintun 驱动。反馈时请移除订阅、令牌和个人路径。
 """
+    validate_release_text(notes)
     with tempfile.TemporaryDirectory() as folder:
         note = Path(folder) / "notes.md"
         note.write_text(notes, encoding="utf8")

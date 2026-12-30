@@ -343,7 +343,7 @@ def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy
                 actions=[
                     dict(kind="rule_proxy", host=host, label=f"将 {host} 强制走代理"),
                     dict(kind="bind_node", host=host, index=best_alt["index"], label=f"直接绑定节点 {best_alt['name']}"),
-                    dict(kind="preset_cn", label="切回「国内直连 + 海外代理」"),
+                    dict(kind="preset_cn", label="切回「智能分流」"),
                 ],
             )
         if proxy_step and proxy_step["ok"]:
@@ -353,7 +353,7 @@ def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy
                 summary=f"当前规则将 {host} 判为直连导致失败，改走代理即可正常连接。",
                 actions=[
                     dict(kind="rule_proxy", host=host, label=f"将 {host} 强制走代理"),
-                    dict(kind="preset_cn", label="切回「国内直连 + 海外代理」"),
+                    dict(kind="preset_cn", label="切回「智能分流」"),
                 ],
             )
 
@@ -380,7 +380,7 @@ def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy
             return dict(
                 level="warn", code="proxy_failed_direct_ok",
                 title="直连正常但代理失败，建议该网址改为直连",
-                summary=f"本机直连 {host} 正常（{direct_step['ms']} ms），但当前代理节点无法连通（常见于国内站点/游戏或反作弊拦截海外 IP）。",
+                summary=f"本机直连 {host} 正常（{direct_step['ms']} ms），但当前代理节点无法连通（常见于站点或游戏服务限制了代理访问）。",
                 actions=[
                     dict(kind="rule_direct", host=host, label=f"将 {host} 设为直连"),
                     dict(kind="rotate_ip", label="换个代理 IP"),

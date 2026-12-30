@@ -56,5 +56,8 @@
 
 ## 平台与文档
 
+- [共享 Rust 内核与桌面兼容说明](docs/EMBEDDING.md) 覆盖库接口、系统代理和各平台功能差异。
+- [iOS 开发版](native/ios/README.md) 包含 SwiftUI 应用、订阅管理、策略组、低内存 Packet Tunnel 扩展和按需联网检测，已完成无签名构建，待真机验证。
+
 - **支持平台**：Windows x64（独立 EXE）、macOS Apple Silicon（本地构建 `.app` / `.dmg`）、Linux（源码运行 `python3 HarborWing.pyw`）。
 - **相关链接**：[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[移动端规则演示](https://vsvnakers.github.io/HarborWing/mobile.html)　·　[第三方组件与许可](THIRD_PARTY.md)

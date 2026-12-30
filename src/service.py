@@ -900,7 +900,7 @@ class Service:
             return
         if op=="autostart":
             enabled=b.autostart_set(bool(msg.get("enabled")))
-            self.log("已开启 Windows 开机自启" if enabled else "已关闭 Windows 开机自启")
+            self.log("已开启登录时启动" if enabled else "已关闭登录时启动")
             return
         if op=="diagnose":
             report=await diagnose.run(self)
@@ -1363,7 +1363,7 @@ class Service:
                 note=f"已移除排除域名 {removed}"
             elif act=="preset_cn":
                 d["bypass"]=inherit.normalize_bypass_list(inherit.COMMON_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
-                note=f"已添加常用国内与局域网排除项（共 {len(d['bypass'])} 项）"
+                note=f"已添加常用服务与局域网排除项（共 {len(d['bypass'])} 项）"
             elif act=="preset_game":
                 d["bypass"]=inherit.normalize_bypass_list(inherit.GAME_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
                 note=f"已添加常见游戏与平台直连排除项（共 {len(d['bypass'])} 项）"
@@ -1391,7 +1391,7 @@ class Service:
             if key=="ensure_cn":
                 d["lines"]=diagnose.merge_cn_direct_lines(d.get("lines",""))
                 await self.commit(d)
-                self.log("已补齐「国内直连」保护（保留原有自定义规则），钉钉与国内办公/网银将自动直连")
+                self.log("已补齐「常用服务直连」保护（保留原有自定义规则），匹配的服务将自动直连")
                 return
             tpl=diagnose.RULE_PRESETS.get(key)
             if not tpl: raise ValueError("未知推荐分流方案")

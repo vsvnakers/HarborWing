@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# Reproduce the Packet Tunnel buffer policy in host benchmarks.
+low-memory = []
+
 [dependencies]
+tokio-util = "0.7"
 regex-syntax = "0.8"
 regex-automata = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
@@ -49,3 +54,14 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+# Emit native object code without LLVM bitcode that older Apple linkers cannot read.
+[profile.embedded]
+inherits = "release"
+lto = "off"
+
+[build-dependencies]
+cc = "1"

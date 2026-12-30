@@ -1573,19 +1573,18 @@ impl Datagram {
                 Ok(len)
             }
             Self::Socks5 { socket, .. } => {
-                let mut raw = vec![0u8; 65536];
-                let n = socket.recv(&mut raw).await?;
-                if n < 10 || !raw.starts_with(&[0, 0, 0]) {
+                // Both callers provide a full datagram buffer. Strip the SOCKS
+                // prefix in place rather than allocating another 64 KiB per receive.
+                if buf.len() < 65535 { return Err(bad()); }
+                let n = socket.recv(buf).await?;
+                if n < 10 || !buf.starts_with(&[0, 0, 0]) {
                     return Err(bad());
                 }
-                let mut cursor = &raw[3..n];
+                let mut cursor = &buf[3..n];
                 let _host = protocol::address(&mut cursor).await?;
                 let _port = cursor.read_u16().await?;
                 let payload_len = cursor.len();
-                if payload_len > buf.len() {
-                    return Err(bad());
-                }
-                buf[..payload_len].copy_from_slice(cursor);
+                buf.copy_within(n - payload_len..n, 0);
                 Ok(payload_len)
             }
             Self::Hysteria2(u) => u.recv(buf).await,

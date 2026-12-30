@@ -50,7 +50,7 @@ async fn pump(
     }
 }
 
-pub(super) fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<TunHandle> {
+pub(super) fn start(c: Arc<Config>, stats: Arc<Stats>, failed: fn()) -> io::Result<TunHandle> {
     let fd = std::env::var("HARBORWING_UTUN_FD")
         .ok()
         .and_then(|s| s.parse::<i32>().ok())
@@ -83,7 +83,7 @@ pub(super) fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<TunHandle> 
     let watcher = tokio::spawn(async move {
         if pump(device, input, output, mtu).await.is_err() && !stopping.load(Relaxed) {
             // Release the interface and let the desktop detect the failed transport.
-            std::process::exit(1);
+            failed();
         }
     });
     Ok(TunHandle {

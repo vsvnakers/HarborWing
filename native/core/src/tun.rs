@@ -31,9 +31,13 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_TUN_TCP: usize = 512;
-const MAX_TUN_UDP: usize = 256;
-const TCP_SOCK_BUF: usize = 64 * 1024;
+const MAX_TUN_TCP: usize = if crate::LOW_MEMORY { 64 } else { 512 };
+const MAX_TUN_UDP: usize = if crate::LOW_MEMORY { 48 } else { 256 };
+const TCP_SOCK_BUF: usize = if crate::LOW_MEMORY { 16384 } else { 65536 };
+const BRIDGE_DEPTH: usize = if crate::LOW_MEMORY { 4 } else { 32 };
+const READ_CHUNK: usize = if crate::LOW_MEMORY { 8192 } else { 16384 };
+const WRITE_CHUNK: usize = if crate::LOW_MEMORY { 8192 } else { 32768 };
+const UDP_DEPTH: usize = if crate::LOW_MEMORY { 8 } else { 64 };
 const UDP_IDLE_SECS: u64 = 60;
 
 /// RFC 1071 ones-complement internet checksum.
@@ -318,11 +322,10 @@ impl Device for VirtualDevice {
 /// AsyncRead + AsyncWrite stream exposed to the proxy pipeline for one accepted TUN TCP flow.
 struct TunTcpStream {
     rx: mpsc::Receiver<Vec<u8>>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: tokio_util::sync::PollSender<Vec<u8>>,
     wake: mpsc::Sender<()>,
     read_buf: Vec<u8>,
     read_pos: usize,
-    pending_write: Option<Vec<u8>>,
     shutdown: bool,
 }
 
@@ -339,7 +342,7 @@ impl AsyncRead for TunTcpStream {
             buf.put_slice(&avail[..n]);
             this.read_pos += n;
             if this.read_pos >= this.read_buf.len() {
-                this.read_buf.clear();
+                this.read_buf = Vec::new();
                 this.read_pos = 0;
             }
             let _ = this.wake.try_send(());
@@ -378,24 +381,13 @@ impl AsyncWrite for TunTcpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = buf.len().min(32 * 1024);
-        match this.tx.try_send(buf[..take].to_vec()) {
-            Ok(()) => {
-                let _ = this.wake.try_send(());
-                Poll::Ready(Ok(take))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tun tcp peer gone",
-            ))),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Register a short waker via poll_flush / yield so stack can drain
-                let _ = this.wake.try_send(());
-                let _ = this.pending_write.take();
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
+        // Reserve before copying so a full bridge parks instead of allocating
+        // and waking itself until the TCP window opens.
+        std::task::ready!(this.tx.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let take = buf.len().min(WRITE_CHUNK);
+        this.tx.send_item(buf[..take].to_vec()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let _ = this.wake.try_send(());
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -406,8 +398,9 @@ impl AsyncWrite for TunTcpStream {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.shutdown = true;
-        // Signal EOF by sending an empty sentinel chunk
-        let _ = this.tx.try_send(Vec::new());
+        // The receiver observes EOF after draining even when the queue is full.
+        this.tx.abort_send();
+        this.tx.close();
         let _ = this.wake.try_send(());
         Poll::Ready(Ok(()))
     }
@@ -736,7 +729,7 @@ fn dispatch_udp(
                 udp_flows.remove(&oldest);
             }
         }
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(UDP_DEPTH);
         let (c, stats, tx_out) = (c.clone(), stats.clone(), tx_out.clone());
         tasks.spawn(async move {
             let _ = handle_tun_udp(key.0, key.1, c, stats, rx, tx_out).await;
@@ -787,15 +780,14 @@ fn dispatch_tcp(
             };
             if sock.listen(ep).is_ok() {
                 let handle = sockets.add(sock);
-                let (to_app_tx, to_app_rx) = mpsc::channel(32);
-                let (from_app_tx, from_app_rx) = mpsc::channel(32);
+                let (to_app_tx, to_app_rx) = mpsc::channel(BRIDGE_DEPTH);
+                let (from_app_tx, from_app_rx) = mpsc::channel(BRIDGE_DEPTH);
                 let stream = TunTcpStream {
                     rx: to_app_rx,
-                    tx: from_app_tx,
+                    tx: tokio_util::sync::PollSender::new(from_app_tx),
                     wake: wake_tx.clone(),
                     read_buf: Vec::new(),
                     read_pos: 0,
-                    pending_write: None,
                     shutdown: false,
                 };
                 let (c, stats) = (c.clone(), stats.clone());
@@ -1021,7 +1013,7 @@ fn pump_tcp_bridges(
 
         // 1. smoltcp -> Tokio app
         if sock.can_recv() && !bridge.to_app.is_closed() {
-            let mut tmp = [0u8; 16384];
+            let mut tmp = [0u8; READ_CHUNK];
             while sock.can_recv() {
                 if bridge.to_app.capacity() == 0 {
                     break;
@@ -1047,7 +1039,7 @@ fn pump_tcp_bridges(
                             bridge.last_active = now;
                             bridge.pending_pos += n;
                             if bridge.pending_pos >= bridge.pending_tx.len() {
-                                bridge.pending_tx.clear();
+                                bridge.pending_tx = Vec::new();
                                 bridge.pending_pos = 0;
                             }
                             continue;
@@ -1139,7 +1131,7 @@ impl Drop for TunHandle {
     }
 }
 
-pub async fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<Option<TunHandle>> {
+pub async fn start(c: Arc<Config>, stats: Arc<Stats>, _failed: fn()) -> io::Result<Option<TunHandle>> {
     if !c.tun.enable {
         return Ok(None);
     }
@@ -1149,7 +1141,7 @@ pub async fn start(c: Arc<Config>, stats: Arc<Stats>) -> io::Result<Option<TunHa
     }
     #[cfg(target_os = "macos")]
     {
-        macos::start(c, stats).map(Some)
+        macos::start(c, stats, _failed).map(Some)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -1634,6 +1626,24 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bridge_full_queue_parks_then_drains_before_eof() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (wake, _events) = mpsc::channel(1);
+        let mut stream = TunTcpStream {
+            rx: mpsc::channel(1).1, tx: tokio_util::sync::PollSender::new(sender),
+            wake, read_buf: Vec::new(), read_pos: 0, shutdown: false,
+        };
+        stream.write_all(b"first").await.unwrap();
+        assert!(timeout(Duration::from_millis(10), stream.write_all(b"blocked")).await.is_err());
+        assert_eq!(receiver.recv().await.unwrap(), b"first");
+        stream.write_all(b"last").await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(receiver.recv().await.unwrap(), b"last");
+        assert!(receiver.recv().await.is_none());
+    }
+
     use serde_json::json;
     use smoltcp::wire::IpEndpoint;
     use tokio::net::{TcpListener, UdpSocket};

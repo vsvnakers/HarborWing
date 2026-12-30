@@ -49,7 +49,7 @@ def build():
     shutil.copy2(notices(target), licenses)
     shutil.copy2(Path(sysconfig.get_path("stdlib")) / "LICENSE.txt", licenses / "Python.txt")
     for name in ("PyYAML", "pyobjc-core", "pyobjc-framework-Cocoa", "pyobjc-framework-WebKit",
-                 "pyobjc-framework-Security", "pyobjc-framework-SystemConfiguration", "cryptography", "cffi"):
+                 "pyobjc-framework-Security", "pyobjc-framework-ServiceManagement", "pyobjc-framework-SystemConfiguration", "cryptography", "cffi"):
         package = distribution(name)
         for path in package.files:
             if path.name.upper().startswith("LICENSE"):

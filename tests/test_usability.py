@@ -54,7 +54,8 @@ class Usability(unittest.IsolatedAsyncioTestCase):
     def test_port_restart_and_reclaim(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as other:
-                other.bind(("127.0.0.1", 0))
+                # Reclaim requires both protocols to be free after closing other.
+                other.bind(("127.0.0.1", b.freeport()))
                 if kind == socket.SOCK_STREAM:
                     other.listen()
                 port = other.getsockname()[1]

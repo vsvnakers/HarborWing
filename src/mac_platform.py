@@ -103,7 +103,47 @@ def proxy_settings(service_id):
         security.AuthorizationFree(auth, 0)
 
 
-def system_on(port, backup):
+def _record(backup, record):
+    temp = backup.with_suffix(".tmp")
+    try:
+        with temp.open("w", encoding="utf8") as stream:
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(backup)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _exceptions(bypass):
+    return {"ExceptionsList": [item for item in bypass if item != "<local>"],
+            "ExcludeSimpleHostnames": int("<local>" in bypass)}
+
+
+def update_bypass(backup, bypass):
+    if not backup.exists():
+        return
+    record = json.loads(backup.read_text("utf8"))
+    with proxy_settings(record["service"]) as (config, commit):
+        new = record["new"]
+        if primary_service() != record["service"] or any(config.get(k) != v for k, v in new.items()):
+            raise RuntimeError("网络或代理设置已被其他程序修改，未覆盖系统排除列表")
+        changes = _exceptions(bypass or ())
+        if all(new.get(k) == v for k, v in changes.items()):
+            return
+        for key in changes:
+            if key not in new and key in config:
+                record["old"][key] = config[key]
+        record["previous"] = {k: config[k] for k in changes if k in config}
+        new.update(changes)
+        _record(backup, record)
+        config.update(changes)
+        commit()
+        del record["previous"]
+        _record(backup, record)
+
+
+def system_on(port, backup, bypass=None):
     service_id = primary_service()
     with proxy_settings(service_id) as (config, commit):
         if backup.exists():
@@ -115,19 +155,11 @@ def system_on(port, backup):
             raise bridge.ProxyOccupied()
         if primary_service() != service_id:
             raise RuntimeError("网络已变更，请重试")
-        new = {}
+        new = _exceptions(bypass) if bypass is not None else {}
         for kind in ("HTTP", "HTTPS"):
             new.update({kind + "Enable": 1, kind + "Proxy": "127.0.0.1", kind + "Port": port})
         old = {key: config[key] for key in new if key in config}
-        temp = backup.with_suffix(".tmp")
-        try:
-            with temp.open("w", encoding="utf8") as stream:
-                json.dump(dict(service=service_id, old=old, new=new), stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temp.replace(backup)
-        finally:
-            temp.unlink(missing_ok=True)
+        _record(backup, dict(service=service_id, old=old, new=new))
         config.update(new)
         commit()
 
@@ -140,13 +172,15 @@ def restore(backup):
         old, new = record["old"], record["new"]
         # HTTP and HTTPS can be independently replaced by another client.
         conflict = False
-        for kind in ("HTTP", "HTTPS"):
-            keys = [kind + suffix for suffix in ("Enable", "Proxy", "Port")]
+        groups = [[kind + suffix for suffix in ("Enable", "Proxy", "Port")] for kind in ("HTTP", "HTTPS")]
+        if "ExceptionsList" in new:
+            groups.append(["ExceptionsList", "ExcludeSimpleHostnames"])
+        for keys in groups:
             current = {key: config[key] for key in keys if key in config}
             previous = {key: old[key] for key in keys if key in old}
             if current == previous:
                 continue
-            if current != {key: new[key] for key in keys}:
+            if current != {key: new[key] for key in keys} and not (keys[0] == "ExceptionsList" and current == record.get("previous")):
                 conflict = True
                 continue
             for key in keys:
@@ -157,3 +191,25 @@ def restore(backup):
             backup.replace(backup.with_name("proxy-conflict.json"))
             raise RuntimeError("已保留其他应用修改的代理，请检查系统网络设置")
         backup.unlink()
+
+
+def login_enabled():
+    import ServiceManagement as sm
+    return (hasattr(sm, "SMAppService") and
+            sm.SMAppService.mainAppService().status() == sm.SMAppServiceStatusEnabled)
+
+
+def set_login(enabled):
+    import ServiceManagement as sm
+    if not hasattr(sm, "SMAppService"):
+        raise RuntimeError("登录时启动需要 macOS 13 或更高版本")
+    item = sm.SMAppService.mainAppService()
+    if enabled and login_enabled():
+        return True
+    change = item.registerAndReturnError_ if enabled else item.unregisterAndReturnError_
+    ok, error = change(None)
+    if not ok:
+        raise RuntimeError(str(error.localizedDescription()) if error else "无法修改登录项")
+    if enabled and not login_enabled():
+        raise RuntimeError("请在系统设置的登录项中允许 HarborWing")
+    return login_enabled()

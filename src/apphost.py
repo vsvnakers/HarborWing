@@ -228,8 +228,43 @@ $s.Save()
     )
 
 
+def mac_executable(bundle):
+    import plistlib
+    if bundle.suffix.lower() != ".app" or not bundle.is_dir():
+        raise ValueError("请选择 macOS .app 应用程序")
+    try:
+        with (bundle / "Contents/Info.plist").open("rb") as f:
+            name = plistlib.load(f)["CFBundleExecutable"]
+        if not isinstance(name, str) or not name or Path(name).name != name:
+            raise ValueError("应用的可执行文件名无效")
+        exe = (bundle / "Contents/MacOS" / name).resolve(strict=True)
+        if not exe.is_relative_to(bundle.resolve()) or not exe.is_file() or not os.access(exe, os.X_OK):
+            raise ValueError("应用的可执行文件无效")
+        return exe
+    except (OSError, KeyError, plistlib.InvalidFileException) as exc:
+        raise ValueError("无法读取应用程序包") from exc
+
+
+def scan_mac_apps():
+    added = {a["exe"] for a in load_state()["apps"]}
+    items = []
+    for root in (Path("/Applications"), Path.home() / "Applications"):
+        for bundle in root.glob("*.app"):
+            if "harborwing" in bundle.name.lower():
+                continue
+            try:
+                exe = mac_executable(bundle)
+            except ValueError:
+                continue
+            items.append(dict(name=bundle.stem, exeName=exe.name, shortcut=str(bundle),
+                              source=str(root), chromium=is_chromium_exe(exe), alreadyAdded=str(exe) in added))
+    return sorted(items, key=lambda item: item["name"].casefold())
+
+
 def scan_shortcuts():
     """Scan current-user Desktop and Start Menu shortcuts (read-only)."""
+    if b.MAC_APP:
+        return scan_mac_apps()
     if not WINDOWS:
         return []
     script = r"""
@@ -325,13 +360,17 @@ def add_app(name, path, chromium=None, inject_env=True, no_proxy=DEFAULT_NO_PROX
     if not raw_path:
         raise ValueError("请输入软件的 .exe 或 .lnk 快捷方式路径")
     p = Path(raw_path)
-    if not p.is_file():
+    if not b.MAC_APP and not p.is_file():
         raise ValueError("找不到指定的文件，请检查路径是否正确")
     shortcut = ""
     args = ""
     workdir = ""
     icon = ""
-    if p.suffix.lower() == ".lnk":
+    if b.MAC_APP:
+        exe = str(mac_executable(p))
+        workdir = str(Path(exe).parent)
+        display = str(name or p.stem).strip()[:60]
+    elif p.suffix.lower() == ".lnk":
         info = read_shortcut(p)
         exe = str((info or {}).get("target") or "").strip()
         if not exe or not Path(exe).is_file():
@@ -382,6 +421,8 @@ def add_app(name, path, chromium=None, inject_env=True, no_proxy=DEFAULT_NO_PROX
         "hosted": False,
         "backup": None,
     }
+    if b.MAC_APP:
+        app["bundle"] = str(p.resolve())
     state["apps"].append(app)
     save_state(state)
     if auto_host and app["shortcut"]:
@@ -483,6 +524,8 @@ def launch_now(app_id, port=None):
     if not app:
         raise ValueError("未找到对应的托管应用")
     exe = Path(app["exe"])
+    if b.MAC_APP and mac_executable(Path(app.get("bundle", ""))) != exe:
+        raise ValueError("应用路径已更改，请重新添加")
     if not exe.is_file():
         raise ValueError("目标程序文件不存在，请检查是否已卸载或移动")
     active_port = int(port) if port else get_runtime_port(0)
@@ -513,6 +556,9 @@ def launch_now(app_id, port=None):
         cmd.extend(shlex.split(app["extraArgs"], posix=not WINDOWS))
     workdir = app.get("workdir")
     cwd = workdir if workdir and Path(workdir).is_dir() else str(exe.parent)
+    if b.MAC_APP:
+        # Keep PyInstaller and HarborWing runtime state out of child apps.
+        env = {k:v for k,v in env.items() if not k.startswith(("_PYI_", "HARBORWING_", "DYLD_"))}
     flags = subprocess.DETACHED_PROCESS if WINDOWS else 0
     subprocess.Popen(cmd, env=env, cwd=cwd, close_fds=True, creationflags=flags)
     return app["name"]
@@ -570,6 +616,8 @@ def set_user_env(enable, port, no_proxy=None, auto_clear=None):
 # ==================== Dev & AI Tool Proxy Sync ====================
 def _ide_configs():
     appdata = Path(os.environ.get("APPDATA", "")) if WINDOWS else Path.home() / ".config"
+    if b.MAC_APP:
+        appdata = Path.home() / "Library/Application Support"
     return {
         "ide_antigravity": ("Antigravity IDE", appdata / "Antigravity" / "User" / "settings.json"),
         "ide_vscode": ("VS Code", appdata / "Code" / "User" / "settings.json"),
