@@ -13,6 +13,8 @@
 		3BD86D6BEBBD32155CEE6257 /* Subscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA15327D8A973CB1C359C0DB /* Subscription.swift */; };
 		5257E7C27189315F18533442 /* Profile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07ADA80E98EE62124BB3E056 /* Profile.swift */; };
 		58D232A85A317500F9712359 /* harbor.png in Resources */ = {isa = PBXBuildFile; fileRef = 4401A514EE9F6B9A49230BF3 /* harbor.png */; };
+		5F5F8217A6EBE4620FB51B5D /* Overview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83352A4EBDEFA93634070436 /* Overview.swift */; };
+		700B1E221C7F911D5F5118A3 /* Traffic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6154E86737C7F7D9CAF8F004 /* Traffic.swift */; };
 		7F81F4A2C62B22DE6A85932F /* PacketTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 6B3F5623B00C9E5B3D9D36C6 /* PacketTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		858342D63AB5034437649D4E /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 54BE6F02D78EA94423EBA572 /* Security.framework */; };
 		90FF5825C1340B841A4D5A4E /* Vault.swift in Sources */ = {isa = PBXBuildFile; fileRef = 463DD7FD35B74750525C6F4E /* Vault.swift */; };
@@ -20,6 +22,7 @@
 		A535A0CBA8F549569EBF2AB5 /* HarborWingCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 354DDF2F05419C2B353FCFD1 /* HarborWingCore.xcframework */; };
 		A569BADFCF60CBE8CA1EB028 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3ACD8E703B8EDE4A7D8AD9AD /* NetworkExtension.framework */; };
 		C32A09C07323C9AE750B8CE4 /* HarborWingApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 353A6D43F397478AB2E70EB5 /* HarborWingApp.swift */; };
+		CF4A4928FA2676FCE4A773EB /* Connections.swift in Sources */ = {isa = PBXBuildFile; fileRef = 133F25F5A01A0BA2866BC9A6 /* Connections.swift */; };
 		D6285E6CD04CE93CCCA865A5 /* FlatProxyList.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6509A92DD759E8952B94EE7 /* FlatProxyList.swift */; };
 		E1158A75E3517771CA5D7B37 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3ACD8E703B8EDE4A7D8AD9AD /* NetworkExtension.framework */; };
 		E9553366CA0A2101B8495CC8 /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = D90A2F07A9A97FA68C824A5F /* libresolv.tbd */; };
@@ -56,6 +59,7 @@
 /* Begin PBXFileReference section */
 		07ADA80E98EE62124BB3E056 /* Profile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Profile.swift; sourceTree = "<group>"; };
 		1156E3CAE84E19385A037C76 /* TunnelModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelModel.swift; sourceTree = "<group>"; };
+		133F25F5A01A0BA2866BC9A6 /* Connections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connections.swift; sourceTree = "<group>"; };
 		353A6D43F397478AB2E70EB5 /* HarborWingApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarborWingApp.swift; sourceTree = "<group>"; };
 		354DDF2F05419C2B353FCFD1 /* HarborWingCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = HarborWingCore.xcframework; path = ../../build/ios/HarborWingCore.xcframework; sourceTree = "<group>"; };
 		3ACD8E703B8EDE4A7D8AD9AD /* NetworkExtension.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NetworkExtension.framework; path = System/Library/Frameworks/NetworkExtension.framework; sourceTree = SDKROOT; };
@@ -63,8 +67,10 @@
 		4401A514EE9F6B9A49230BF3 /* harbor.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = harbor.png; sourceTree = "<group>"; };
 		463DD7FD35B74750525C6F4E /* Vault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Vault.swift; sourceTree = "<group>"; };
 		54BE6F02D78EA94423EBA572 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		6154E86737C7F7D9CAF8F004 /* Traffic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Traffic.swift; sourceTree = "<group>"; };
 		69FC4273C43CDD735F7EA032 /* Catalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Catalog.swift; sourceTree = "<group>"; };
 		6B3F5623B00C9E5B3D9D36C6 /* PacketTunnel.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		83352A4EBDEFA93634070436 /* Overview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overview.swift; sourceTree = "<group>"; };
 		A15B26B4CB062A463380DB65 /* CatalogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogView.swift; sourceTree = "<group>"; };
 		B6509A92DD759E8952B94EE7 /* FlatProxyList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlatProxyList.swift; sourceTree = "<group>"; };
 		C4AC765DA40722C217ECCE55 /* Connectivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connectivity.swift; sourceTree = "<group>"; };
@@ -101,10 +107,13 @@
 			isa = PBXGroup;
 			children = (
 				A15B26B4CB062A463380DB65 /* CatalogView.swift */,
+				133F25F5A01A0BA2866BC9A6 /* Connections.swift */,
 				C4AC765DA40722C217ECCE55 /* Connectivity.swift */,
 				B6509A92DD759E8952B94EE7 /* FlatProxyList.swift */,
 				353A6D43F397478AB2E70EB5 /* HarborWingApp.swift */,
+				83352A4EBDEFA93634070436 /* Overview.swift */,
 				EA15327D8A973CB1C359C0DB /* Subscription.swift */,
+				6154E86737C7F7D9CAF8F004 /* Traffic.swift */,
 				1156E3CAE84E19385A037C76 /* TunnelModel.swift */,
 			);
 			path = App;
@@ -286,11 +295,14 @@
 			files = (
 				F84B4E8FB5A2D84224AFF7FD /* Catalog.swift in Sources */,
 				2CEB88C79070FBAC248C1403 /* CatalogView.swift in Sources */,
+				CF4A4928FA2676FCE4A773EB /* Connections.swift in Sources */,
 				14EF938EC257425ED45168E8 /* Connectivity.swift in Sources */,
 				D6285E6CD04CE93CCCA865A5 /* FlatProxyList.swift in Sources */,
 				C32A09C07323C9AE750B8CE4 /* HarborWingApp.swift in Sources */,
+				5F5F8217A6EBE4620FB51B5D /* Overview.swift in Sources */,
 				FBA4FBF00FD0B5116FDFD2C3 /* Profile.swift in Sources */,
 				3BD86D6BEBBD32155CEE6257 /* Subscription.swift in Sources */,
+				700B1E221C7F911D5F5118A3 /* Traffic.swift in Sources */,
 				FDDB0B7986C36124AC76A7B5 /* TunnelModel.swift in Sources */,
 				186E0F612D6263D25D0C576F /* Vault.swift in Sources */,
 			);

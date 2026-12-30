@@ -3,6 +3,20 @@ import Foundation
 
 @main struct BridgeSmoke {
     static func main() throws {
+        var history = TrafficHistory()
+        for t in 0...40 {
+            history.record(
+                Traffic(uploadTotal: Int64(t * 80), downloadTotal: Int64(t * 240)), at: Double(t * 2))
+        }
+        precondition(history.rates.count == 31 && history.rates.first?.time == 20)
+        precondition(history.rates.last?.upload == 40 && history.rates.last?.download == 120)
+        history.record(Traffic(), at: 78)
+        precondition(history.totals.downloadTotal == 9600)
+        history.record(Traffic(), at: 82)
+        precondition(history.rates.isEmpty)
+        history.record(Traffic(), at: 84)
+        history.record(Traffic(), at: 100)
+        precondition(history.rates.isEmpty)
         try subscriptions()
         var p = Profile()
         p.server = "127.0.0.1"

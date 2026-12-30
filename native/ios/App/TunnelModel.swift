@@ -1,18 +1,21 @@
 import Foundation
 import NetworkExtension
 
-struct Traffic: Decodable {
-    var uploadTotal: Int64 = 0
-    var downloadTotal: Int64 = 0
-    var totalConnections = 0
-    var activeTcp = 0
-    var activeUdp = 0
-    var packetInputDrops = 0
-    var failedDials = 0
-    var fallbackRecovered = 0
-}
-
 @MainActor final class TunnelModel: ObservableObject {
+    struct Event: Identifiable {
+        let id = UUID()
+        let time = Date()
+        let text: String
+    }
+
+    @Published private(set) var events: [Event] = []
+
+    // Keep only generic, session-local activity. Never include node addresses or subscription URLs.
+    private func note(_ text: String) {
+        events.insert(Event(text: text), at: 0)
+        if events.count > 3 { events.removeLast() }
+    }
+
     @Published private(set) var catalog = Catalog()
     @Published private(set) var updating: UUID?
     var configured: Bool { catalog.primary != nil }
@@ -25,7 +28,9 @@ struct Traffic: Decodable {
         return "\(p.kind.title) · \(p.port)"
     }
     @Published var status = NEVPNStatus.invalid
-    @Published var traffic = Traffic()
+    @Published private(set) var history = TrafficHistory()
+    var traffic: Traffic { history.totals }
+    var connectedSince: Date? { manager?.connection.connectedDate }
     @Published var error: String?
     @Published var busy = false
     private var manager: NETunnelProviderManager?
@@ -67,6 +72,15 @@ struct Traffic: Decodable {
         var next = catalog
         try mutate(&next)
         try Vault.save(next)
+        if updating != nil {
+            note("订阅已更新")
+        } else if next.bypass != catalog.bypass {
+            note("分流规则已更新")
+        } else if next.selected != catalog.selected {
+            note("代理选择已更新")
+        } else {
+            note("配置已保存")
+        }
         catalog = next
         error = nil
     }
@@ -110,9 +124,12 @@ struct Traffic: Decodable {
 
     func refresh() {
         let previous = status
-        status = manager?.connection.status ?? .invalid
+        let current = manager?.connection.status ?? .invalid
+        guard current != previous else { return }
+        status = current
+        note(statusText)
         if stopped {
-            traffic = Traffic()
+            history = TrafficHistory()
             if previous == .connecting { error = "连接未建立，请检查配置和 VPN 权限。" }
         }
     }
@@ -130,12 +147,15 @@ struct Traffic: Decodable {
             return
         }
         do {
+            let requested = ProcessInfo.processInfo.systemUptime
+            let started = connectedSince
             try session.sendProviderMessage(Data("metrics".utf8)) { [weak self] data in
                 guard let data, let sample = try? JSONDecoder().decode(Traffic.self, from: data) else {
                     return
                 }
                 Task { @MainActor in
-                    if self?.status == .connected { self?.traffic = sample }
+                    guard let self, self.status == .connected, self.connectedSince == started else { return }
+                    self.history.record(sample, at: requested)
                 }
             }
         } catch { refresh() }
