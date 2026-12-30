@@ -4,7 +4,6 @@ from pathlib import PureWindowsPath
 from contextlib import closing, nullcontext
 import hashlib
 import ipaddress
-import json
 import secrets
 import sqlite3
 import threading
@@ -84,9 +83,7 @@ def _custom_id(channel):
     return "custom:" + hashlib.blake2s(channel["id"].encode(), digest_size=8).hexdigest()
 
 
-def node_id(node):
-    data = [node.get(field) for field in ("name", "type", "server", "port")]
-    return hashlib.blake2s(json.dumps(data).encode(), digest_size=16).hexdigest()
+node_id = filters.node_id
 
 
 def _delta(pair, previous):
@@ -438,8 +435,13 @@ class History:
         scope = msg.get("exit", "")
         search = msg.get("search", "")
         application = msg.get("app", "")
+        service_filter = msg.get("service", "")
+        address_filter = msg.get("address", "")
+        search_by = msg.get("searchBy", mode)
+        if search_by not in ("app", "service", "address", "node"):
+            raise ValueError()
         if mode not in ("service", "address", "node", "app") or not all(
-                isinstance(x, str) and len(x) <= 253 for x in (selected, scope, search, application)):
+                isinstance(x, str) and len(x) <= 253 for x in (selected, scope, search, application, service_filter, address_filter)):
             raise ValueError()
         nodes_by_id = {node_id(n): n.get("name", "") for n in nodes}
         services = SERVICES.copy()
@@ -486,8 +488,14 @@ class History:
                 app_labels[app_key] = app_name
                 if application and app_key != application:
                     continue
-                key = {"service":service, "node":node, "address":host or UNKNOWN, "app":app_key}[mode]
-                if needle and needle not in (name(mode, key) or key).casefold():
+                if service_filter and service != service_filter:
+                    continue
+                if address_filter and (host or UNKNOWN) != address_filter:
+                    continue
+                dimensions = {"service":service, "node":node, "address":host or UNKNOWN, "app":app_key}
+                key = dimensions[mode]
+                search_key = dimensions[search_by]
+                if needle and needle not in (name(search_by, search_key) or search_key).casefold():
                     continue
                 _increment(counts, key, up, down)
                 if selected and key != selected:
@@ -506,11 +514,18 @@ class History:
             up, down = counts[k]
             return (-{"up":up, "down":down}.get(sort, up+down), k)
         top = sorted(counts, key=order)[:1000]
+        if selected in counts and selected not in top:
+            top[-1] = selected
         rows = [dict(id=k, name=name(mode,k), up=counts[k][0], down=counts[k][1]) for k in top]
         totals = tuple(map(sum, zip(*counts.values()))) if len(counts)>1000 else None
         details = [dict(host=h, service=s, label=name("service", s), exit=k,
                         node=name("node", k), app=a, up=u, down=d)
                    for (h,s,k,a),(u,d) in sorted(breakdown.items(), key=lambda row:-sum(row[1]))[:100]]
+        # A zero-match intersection must never cause a client to drop an active filter.
+        if scope:
+            exits[scope] = name("node", scope)
+        if application:
+            app_labels[application] = name("app", application)
         def options(labels):
             return [dict(id=k,name=v) for k,v in sorted(labels.items(),key=lambda row:row[1])]
         return dict(rows=rows, points=points, start=start, end=end, step=step, node=selected,

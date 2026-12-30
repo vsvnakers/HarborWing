@@ -1,6 +1,8 @@
 """Address rules shared by preview and core generation."""
 from ipaddress import ip_address, ip_network
 import re
+import hashlib
+import json
 from urllib.parse import urlsplit
 from engine import domain
 import nodes as node_mod
@@ -46,19 +48,34 @@ def available_regions(nodes):
     return [buckets[code] for code, _, _ in REGIONS if code in buckets]
 
 
+def node_id(node):
+    data = [node.get(field) for field in ("name", "type", "server", "port")]
+    return hashlib.blake2s(json.dumps(data).encode(), digest_size=16).hexdigest()
+
+
+def eligible(node, code=""):
+    if (node.get("disabled") or node.get("enabled") is False
+            or node.get("type") == "disabled" or node_mod.is_info_node(node)):
+        return False
+    if not code:
+        return True
+    region = (node_region(node.get("name")) or ("",))[0]
+    return region in AI_REGIONS if code == "AI" else region == code
+
+
 def ai_eligible(node):
-    return (not node.get("disabled") and node.get("enabled") is not False
-            and node.get("type") != "disabled" and not node_mod.is_info_node(node)
-            and (node_region(node.get("name")) or ("",))[0] in AI_REGIONS)
+    return eligible(node, "AI")
 
 
-def resolve_region(code, nodes, delays=None, stats=None):
+def resolve_region(code, nodes, delays=None, stats=None, preferred=None):
     code = str(code or "").upper()
     if code not in REGION_LABELS:
         return None
-    matches = [i for i, n in enumerate(nodes or ())
-               if (ai_eligible(n) if code == "AI" else
-                   n.get("type") != "disabled" and (node_region(n.get("name")) or ("",))[0] == code)]
+    matches = [i for i, n in enumerate(nodes or ()) if eligible(n, code)]
+    if preferred:
+        for i in matches:
+            if node_id(nodes[i]) == preferred:
+                return i
     if not matches:
         return None
     def rank(i):
@@ -85,7 +102,7 @@ def normalize_action(raw):
     return None
 
 
-def resolve_exit(ex, actions, nodes=(), delays=None, stats=None, strict=True):
+def resolve_exit(ex, actions, nodes=(), delays=None, stats=None, strict=True, preferred=None):
     act = normalize_action(ex)
     if act == "DIRECT":
         return "DIRECT"
@@ -104,7 +121,7 @@ def resolve_exit(ex, actions, nodes=(), delays=None, stats=None, strict=True):
     if is_region_action(act):
         code = act[7:]
         node_list = () if isinstance(nodes, int) else (nodes or ())
-        idx = resolve_region(code, node_list, delays=delays, stats=stats)
+        idx = resolve_region(code, node_list, delays=delays, stats=stats, preferred=preferred)
         if code == "AI":
             # Never silently drop an unmatched AI rule into the default route.
             if idx is None:
@@ -354,7 +371,10 @@ def compile_channels(channels, actions, nodes, delays=None, stats=None):
     for ch in channels or ():
         if not isinstance(ch, dict) or not ch.get("enabled"):
             continue
-        target = resolve_exit(ch.get("exit") or "PROXY", actions, nodes, delays=delays, stats=stats, strict=False)
+        target = resolve_exit(ch.get("exit") or "PROXY", actions, nodes, delays=delays,
+                              stats=stats, strict=False, preferred=ch.get("regionNode"))
+        if not target and is_region_action(ch.get("exit")):
+            target = "REJECT"
         if not target:
             continue
         for d in channel_domains(ch):
@@ -481,7 +501,12 @@ def parse_rules(text):
     return rules
 
 
-def describe_action(act, nodes=(), selected=0, delays=None, stats=None):
+def describe_action(act, nodes=(), selected=0, delays=None, stats=None, lang="zh"):
+    if lang != "zh":
+        ex = resolve_exit(act, {"PROXY": f"N{selected}"}, nodes, delays, stats, strict=False)
+        if ex and is_node_action(ex) and 0 <= (idx := int(ex[1:])) < len(nodes):
+            return f"{act} → {nodes[idx]['name']}"
+        return act + (" → REJECT" if is_region_action(act) or is_node_action(act) else "")
     act = normalize_action(act) or str(act)
     if act == "DIRECT": return "直连"
     if act == "BLOCK": return "拦截"
@@ -504,23 +529,34 @@ def describe_action(act, nodes=(), selected=0, delays=None, stats=None):
     return act
 
 
-def preview_detail(text, raw, default, channels=(), nodes=(), selected=0, delays=None, stats=None):
+def preview_detail(text, raw, default, channels=(), nodes=(), selected=0, delays=None, stats=None, lang="zh"):
+    import messages
+
+    def source(line):
+        return messages.text(lang, "line", line) if line else messages.text(lang, "default")
+
     if raw.strip().lower().startswith(("proc:","process:","network:","port:")):
         target=normalize(raw)
         line,action,_=preview(text,raw,default)
-        label=describe_action(action,nodes,selected,delays,stats)
-        return f"{target} → {label} · " + (f"第 {line} 条" if line else "默认策略") + "（单条件预览）"
+        label=describe_action(action,nodes,selected,delays,stats,lang)
+        return f"{target} → {label} · " + source(line) + " · " + messages.text(lang, "single")
     host = host_of(raw)
     for ch in channels or ():
         if not isinstance(ch, dict) or not ch.get("enabled"):
             continue
         doms = list(CHANNEL_DOMAINS.get(ch.get("preset") or "", ())) + parse_domain_list(ch.get("domains") or "")
         if any(host == d or host.endswith("." + d) for d in doms):
-            lbl = describe_action(ch.get("exit") or "PROXY", nodes, selected, delays, stats)
+            act = ch.get("exit") or "PROXY"
+            lbl = describe_action(act, nodes, selected, delays, stats, lang)
+            if is_region_action(act):
+                idx = resolve_region(act[7:], nodes, delays, stats, ch.get("regionNode"))
+                lbl = (REGION_LABELS[act[7:]] if lang == "zh" else act) + " → " + (nodes[idx]["name"] if idx is not None else "REJECT")
+            if lang != "zh":
+                return f"{host} → {lbl} · {ch.get('preset') or ch.get('name', '')}"
             return f"{host}  →  {lbl}  ·  {ch.get('name', '专用频道')} 频道"
     line, action, target = preview(text, raw, default)
-    lbl = describe_action(action, nodes, selected, delays, stats)
-    return f"{target}  →  {lbl}  ·  " + (f"第 {line} 行" if line else "默认策略")
+    lbl = describe_action(action, nodes, selected, delays, stats, lang)
+    return f"{target}  →  {lbl}  ·  " + source(line)
 
 def preview(text,raw,default):
     if raw.strip().lower().startswith(("proc:","process:","network:","port:")):

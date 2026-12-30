@@ -7,6 +7,7 @@ import bridge as b
 import cores
 import filters
 import inherit
+import messages
 
 MODE_LABELS = {"follow": "跟随系统", "local": "本地代理", "system": "系统代理", "tun": "TUN 模式"}
 
@@ -151,6 +152,7 @@ def pick_next_node(nodes, current_idx, delays=None, stats=None):
 
 async def run(service):
     """Run 5 fast, read-only checks and return structured beginner-friendly results."""
+    lang = getattr(service, "appearance", {}).get("lang", "zh")
     d = service.data
     items = []
     nodes = d.get("nodes", [])
@@ -162,7 +164,8 @@ async def run(service):
         items.append(dict(
             name="代理内核状态",
             status="error",
-            detail="转发当前未启动，所有代理和分流规则均未生效。",
+            detail="转发当前未启动，所有代理和分流规则均未生效。" if lang == "zh" else
+                   messages.text(lang, "core_off"),
             fix=dict(op="start", label="一键启动"),
         ))
     else:
@@ -171,13 +174,15 @@ async def run(service):
             items.append(dict(
                 name="代理内核状态",
                 status="ok",
-                detail=f"{engine_label} 运行正常 · {MODE_LABELS.get(service.mode, service.mode)} · 监听 127.0.0.1:{service.port}",
+                detail=f"{engine_label} 运行正常 · {MODE_LABELS.get(service.mode, service.mode)} · 监听 127.0.0.1:{service.port}" if lang == "zh" else
+                       messages.text(lang, "core_on", engine_label, service.mode, service.port),
             ))
         else:
             items.append(dict(
                 name="代理内核状态",
                 status="error",
-                detail=f"内核进程存在，但本地端口 127.0.0.1:{service.port} 无响应。",
+                detail=f"内核进程存在，但本地端口 127.0.0.1:{service.port} 无响应。" if lang == "zh" else
+                       messages.text(lang, "core_fail", service.port),
                 fix=dict(op="start", label="重新启动"),
             ))
 
@@ -186,7 +191,8 @@ async def run(service):
         items.append(dict(
             name="系统代理与冲突",
             status="error",
-            detail="检测到上次异常退出残留的系统代理备份，可能影响联网。",
+            detail="检测到上次异常退出残留的系统代理备份，可能影响联网。" if lang == "zh" else
+                   messages.text(lang, "system_backup"),
             fix=dict(op="restore", label="一键恢复代理"),
         ))
     else:
@@ -206,14 +212,16 @@ async def run(service):
             items.append(dict(
                 name="系统代理与冲突",
                 status="warn",
-                detail=f"系统代理指向了未监听的本机端口 127.0.0.1:{conflict}，浏览器可能无法联网。",
+                detail=f"系统代理指向了未监听的本机端口 127.0.0.1:{conflict}，浏览器可能无法联网。" if lang == "zh" else
+                       messages.text(lang, "system_port", conflict),
             ))
         else:
             priv = "管理员权限（支持 TUN）" if is_admin else "普通用户权限"
             items.append(dict(
                 name="系统代理与冲突",
                 status="ok",
-                detail=f"无残留系统代理冲突 · {priv}",
+                detail=f"无残留系统代理冲突 · {priv}" if lang == "zh" else
+                       messages.text(lang, "system_ok") + (" · " + messages.text(lang, "admin" if is_admin else "user_priv") if b.WINDOWS else ""),
             ))
 
     # 3. Local DNS check
@@ -223,13 +231,15 @@ async def run(service):
             items.append(dict(
                 name="本地 DNS 解析",
                 status="ok",
-                detail=f"Rust 本地 DNS（{d['dnsMode']}）在 127.0.0.1:{d['dnsPort']} 响应正常。",
+                detail=f"Rust 本地 DNS（{d['dnsMode']}）在 127.0.0.1:{d['dnsPort']} 响应正常。" if lang == "zh" else
+                       messages.text(lang, "dns_on", d["dnsMode"], d["dnsPort"]),
             ))
         else:
             items.append(dict(
                 name="本地 DNS 解析",
                 status="warn",
-                detail=f"本地 DNS 端口 127.0.0.1:{d['dnsPort']} 未收到应答，请检查端口占用。",
+                detail=f"本地 DNS 端口 127.0.0.1:{d['dnsPort']} 未收到应答，请检查端口占用。" if lang == "zh" else
+                       messages.text(lang, "dns_fail", d["dnsPort"]),
             ))
     else:
         try:
@@ -237,13 +247,15 @@ async def run(service):
             items.append(dict(
                 name="本地 DNS 解析",
                 status="ok",
-                detail="系统基础解析正常（未启用独立本地 DNS 监听）。",
+                detail="系统基础解析正常（未启用独立本地 DNS 监听）。" if lang == "zh" else
+                       messages.text(lang, "dns_system"),
             ))
         except OSError:
             items.append(dict(
                 name="本地 DNS 解析",
                 status="warn",
-                detail="系统基础 DNS 解析异常，请检查本机网络连接。",
+                detail="系统基础 DNS 解析异常，请检查本机网络连接。" if lang == "zh" else
+                       messages.text(lang, "resolution"),
             ))
 
     # 4. Node connectivity
@@ -251,7 +263,8 @@ async def run(service):
         items.append(dict(
             name="代理节点连通性",
             status="warn" if service.mode == "follow" else "error",
-            detail="尚未导入任何代理节点。若需科学分流请先添加订阅或节点链接。",
+            detail="尚未导入任何代理节点。若需科学分流请先添加订阅或节点链接。" if lang == "zh" else
+                   messages.text(lang, "no_nodes"),
             fix=dict(op="go_subs", label="去导入节点"),
         ))
     elif service.core and service.mode != "follow":
@@ -266,7 +279,8 @@ async def run(service):
             items.append(dict(
                 name="代理节点连通性",
                 status="ok",
-                detail=f"当前节点「{node_name}」畅通，实测延迟 {delay} ms{fb_hint}。",
+                detail=f"当前节点「{node_name}」畅通，实测延迟 {delay} ms{fb_hint}。" if lang == "zh" else
+                       messages.text(lang, "node_ok", node_name, delay),
             ))
         else:
             service.delays[active] = -1
@@ -274,14 +288,16 @@ async def run(service):
             items.append(dict(
                 name="代理节点连通性",
                 status="error",
-                detail=f"当前节点「{node_name}」探测超时，建议立刻换一个备用节点。",
+                detail=f"当前节点「{node_name}」探测超时，建议立刻换一个备用节点。" if lang == "zh" else
+                       messages.text(lang, "node_fail", node_name),
                 fix=fix,
             ))
     else:
         items.append(dict(
             name="代理节点连通性",
             status="ok",
-            detail=f"已导入 {len(nodes)} 个节点（当前处于「{MODE_LABELS.get(service.mode, service.mode)}」或未开启独立代理）。",
+            detail=f"已导入 {len(nodes)} 个节点（当前处于「{MODE_LABELS.get(service.mode, service.mode)}」或未开启独立代理）。" if lang == "zh" else
+                   messages.text(lang, "node_count", len(nodes)),
             fix=dict(op="speed", label="全部测速"),
         ))
 
@@ -300,33 +316,38 @@ async def run(service):
             items.append(dict(
                 name="分流规则配置",
                 status="warn",
-                detail=f"规则里指定了「地区 · {missing_reg}」，但当前节点列表里没有该地区节点。",
+                detail=f"规则里指定了「地区 · {missing_reg}」，但当前节点列表里没有该地区节点。" if lang == "zh" else
+                       messages.text(lang, "no_region"),
             ))
         elif default_out == "BLOCK":
             items.append(dict(
                 name="分流规则配置",
                 status="warn",
-                detail="默认出口当前设为「拦截」，未命中规则的普通网站会被全部挡住。",
+                detail="默认出口当前设为「拦截」，未命中规则的普通网站会被全部挡住。" if lang == "zh" else
+                       messages.text(lang, "blocked_default"),
                 fix=dict(op="preset_cn", label="套用推荐分流"),
             ))
         elif not any(pat in ("geoip:cn", "geosite:cn") for _, _, pat in parsed):
             items.append(dict(
                 name="分流规则配置",
                 status="warn",
-                detail=f"规则语法正常（{len(parsed)} 条），但未配置常用服务直连，建议一键套用推荐分流。",
+                detail=f"规则语法正常（{len(parsed)} 条），但未配置常用服务直连，建议一键套用推荐分流。" if lang == "zh" else
+                       messages.text(lang, "rules_warn", len(parsed)),
                 fix=dict(op="preset_cn", label="一键套用常用服务直连"),
             ))
         else:
             items.append(dict(
                 name="分流规则配置",
                 status="ok",
-                detail=f"规则健康（{len(parsed)} 条规则，已启用 {enabled_ch} 个专用频道，默认出口：{default_out}）。",
+                detail=f"规则健康（{len(parsed)} 条规则，已启用 {enabled_ch} 个专用频道，默认出口：{default_out}）。" if lang == "zh" else
+                       messages.text(lang, "rules_ok", len(parsed), enabled_ch, default_out),
             ))
     except ValueError as exc:
         items.append(dict(
             name="分流规则配置",
             status="error",
-            detail=f"分流规则存在语法错误：{exc}",
+            detail=f"分流规则存在语法错误：{exc}" if lang == "zh" else
+                   messages.text(lang, "syntax"),
             fix=dict(op="preset_cn", label="重置为推荐规则"),
         ))
 
@@ -342,4 +363,10 @@ async def run(service):
         overall = "ok"
         summary = "全部 5 项检查通过，当前代理与分流状态非常健康！"
 
+    if lang != "zh":
+        summary = messages.text(lang, "summary", errs, warns)
+        for item, key in zip(items, ("core", "system", "dns", "nodes", "rules")):
+            item["name"] = messages.text(lang, key)
+            if fix := item.get("fix"):
+                fix["label"] = messages.text(lang, "rotate_ip" if fix["op"] == "rotate" else fix["op"])
     return dict(event="diagnose", overall=overall, summary=summary, items=items, time=time.strftime("%H:%M:%S"))

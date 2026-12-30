@@ -6,6 +6,7 @@ import struct
 import time
 from pathlib import PureWindowsPath
 import filters
+import traffic_history
 from ranking import top_rows
 
 def clients(port):
@@ -144,6 +145,13 @@ def describe(core,port,names,channels=None,tracker=None,usage=None,compact=False
             dest=(m.get("host") or m.get("destinationIP") or "—")+":"+str(m.get("destinationPort","")),
             net=str(m.get("network","")).upper(),out=" → ".join(names.get(x,x) for x in reversed(item.get("chains") or [])),
             rule=item.get("rule"),up=item.get("upload",0),down=item.get("download",0))
+        requested=item.get("requested")
+        actual=(item.get("chains") or [None])[0]
+        host=traffic_history.address(m.get("host") or m.get("destinationIP") or "")
+        row.update(host=host,service=traffic_history.classify(host,process),
+                   ruleIndex=item.get("ruleIndex"),policy=item.get("policy"),
+                   requested=names.get(requested,requested),
+                   fallback=(requested!=actual) if requested and actual else None)
         if channels is not None:
             row["channels"]=conn_channels.get(str(item.get("id") or ""),[])
         rows.append(row)

@@ -780,3 +780,26 @@ button.usage-line:hover,button.usage-line.picked{background:var(--tint);color:va
 .usage-breakdown span,.usage-breakdown small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .usage-breakdown strong{text-align:right}
 @media(max-width:760px){#usageDetails{padding:8px}.usage-breakdown>div{font-size:11px;grid-template-columns:minmax(0,1fr) auto}.usage-breakdown span:nth-child(2){grid-row:2}.usage-breakdown strong{grid-column:2;grid-row:1/3}#usageBy button{padding:5px 8px}}
+/* Explicit selection scope, compact traffic views and connection details. */
+#effectiveMode{gap:5px;margin-top:8px}
+#effectiveMode .tag{font-size:11px;padding:3px 7px}
+.selection-line{gap:8px 12px;margin-top:3px}
+.selection-line strong,#selectionRoute,#probeTarget{overflow-wrap:anywhere;min-width:0}
+.selection-line button,#usageChips button,.usage-peak button{padding:5px 10px;font-size:12px}
+#nodeGrid.windowed{grid-auto-rows:150px;overflow-anchor:none}
+#nodeGrid.windowed.compact{grid-auto-rows:110px}
+#nodeGrid.windowed .node{overflow:hidden}
+#nodeGrid.windowed .rust-warning{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.node:focus-visible,#usageChart g:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+#trafficTabs{width:fit-content;max-width:100%;padding:4px;border-radius:12px;background:var(--paper);border:1px solid var(--line);gap:3px}
+#trafficTabs button{border:0;box-shadow:none;padding:7px 14px;background:none;color:var(--sub)}
+#trafficTabs button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
+#usageChips button{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+#usageChart svg g{cursor:zoom-in}
+#connLive{min-width:0;display:grid;gap:12px}
+button.route-link{padding:0;border:0;box-shadow:none;border-radius:0;max-width:100%;background:transparent;color:var(--blue);text-align:left;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;vertical-align:middle}
+button.route-link:hover{text-decoration:underline}
+.route-path{display:grid;gap:10px;min-width:0}
+.route-path>div{display:grid;grid-template-columns:minmax(90px,1fr) minmax(0,2fr);gap:12px;padding-bottom:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.route-path>div strong{font-size:13px}
+.route-path p{margin:6px 0}

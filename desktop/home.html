@@ -24,7 +24,7 @@
 <svg class="waves" viewBox="0 0 600 220" preserveAspectRatio="none" aria-hidden="true" id="waves"></svg>
 <div class="hero-copy">
 <div class="eyeline"><span class="lamp"></span><span id="online">连接中</span><span id="clock"></span><span id="heroDelay" class="hero-delay" hidden></span></div>
-<h2 id="active">跟随系统</h2><div id="route"></div>
+<h2 id="active">跟随系统</h2><div id="route"></div><div class="row wrap" id="effectiveMode"></div>
 <div class="heroBottom"><div class="endpoint"><button data-do="portDialog" id="local"></button><button data-do="copy" id="copyPort"></button></div><button data-do="mode" id="modeBtn"></button><button data-do="takeoverModal" id="takeoverBtn" hidden></button><button data-do="importSystem" id="importSysBtn" hidden></button><button data-do="rotate" id="rotateBtn" hidden></button><button data-do="diagnose" id="diagnoseBtn"></button></div>
 </div>
 <button class="power" data-do="toggle" id="power" title="启动或停止代理"></button>
@@ -36,7 +36,7 @@
 <div class="rates" id="rates"></div>
 <div id="plot" class="plot"></div><div id="hover" hidden></div>
 </article>
-<article class="summary"><div class="row"><h3 data-i18n="summary_title">连接概况</h3><button class="bare right" data-page="connections" data-i18n="summary_detail">详情 ↗</button></div><div id="totals"></div></article>
+<article class="summary"><div class="row"><h3 data-i18n="summary_title">连接概况</h3><button class="bare right" data-do="liveConnections" data-i18n="summary_detail">详情 ↗</button></div><div id="totals"></div></article>
 </div>
 <article class="recent"><div class="row"><h3 data-i18n="recent_title">最近活动</h3><button data-page="logs" class="bare right" data-i18n="recent_all">全部日志 ↗</button></div><div id="last"></div></article>
 </section>
@@ -53,11 +53,14 @@
 <div class="nodes-bar">
 <div class="row wrap"><input id="query" data-i18n-ph="nodes_search" placeholder="搜索节点、地址或协议    Ctrl + F" type="search"><select id="speedArea" data-i18n-aria="area_hint" aria-label="按节点名称识别地区" data-i18n-title="area_hint" title="根据节点名称识别地区，可结合地址搜索"><option value="" data-i18n="nodes_all_regions">全部地区</option></select><select id="sort"><option data-i18n="sort_default">默认顺序</option><option data-i18n="sort_delay">延迟优先</option><option data-i18n="sort_name">按名称</option></select>
 <button id="densityBtn" type="button" class="icon-btn" data-do="density" data-i18n-title="nodes_compact_off" title="切换卡片紧凑度"></button>
-<button id="speedButton" data-do="speed" class="right probe" aria-label="全部测速"></button><button data-do="fast" data-i18n="nodes_fast">选最快</button><button class="primary" data-page="subs" data-i18n="nodes_add">＋ 添加节点</button></div>
+<button id="speedButton" data-do="speed" class="right probe" aria-label="全部测速"></button><button data-do="fast" id="fastButton"></button><button data-do="lowest" data-i18n="lowest"></button><button class="primary" data-page="subs" data-i18n="nodes_add">＋ 添加节点</button></div>
 <div id="regionChips" class="region-chips" role="tablist" data-i18n-aria="region" aria-label="按地区快速筛选"></div>
 <div id="probeBar" class="probe-bar" hidden><i id="probeBarFill"></i></div>
 </div>
-<p id="nodeCount"></p><div id="nodeGrid" class="grid"></div>
+<div class="row wrap selection-line"><strong id="selectionTarget"></strong><span id="selectionRoute" class="small"></span>
+<button data-do="undoSelection" id="undoSelection" class="bare" data-i18n="undo_selection" hidden></button>
+<button data-do="startSaved" id="startSaved" class="right" hidden></button></div>
+<div class="row wrap"><p id="nodeCount"></p><small class="right" id="probeTarget"></small></div><div id="nodeGrid" class="grid"></div>
 </section>
 <section hidden id="subs">
 <article><div class="row wrap"><h3 data-i18n="subs_mig_title">从本机其他代理软件一键迁移</h3><button data-do="scanClients" class="right primary" data-i18n="subs_mig_btn">扫描本机代理配置</button></div>
@@ -73,6 +76,11 @@
 </article><article><h3 data-i18n="subs_saved_title">已保存的订阅</h3><p data-i18n="subs_saved_desc">自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
 <section hidden id="connections">
 <div id="connStats" class="conn-stats"></div>
+<div id="trafficTabs" class="row wrap" role="group">
+ <button data-do="trafficTab" data-arg="history" data-i18n="usage_title"></button>
+ <button data-do="trafficTab" data-arg="live" data-i18n="live_connections"></button>
+ <button data-do="trafficTab" data-arg="channels" data-i18n="ch_title"></button>
+</div>
 <article class="usage-card" id="usageCard">
  <div class="row wrap usage-head">
   <h3 data-i18n="usage_title">流量排行</h3>
@@ -107,7 +115,8 @@
   <label id="usageEndField"><span data-i18n="usage_end">结束</span> <input type="datetime-local" id="usageEnd"></label>
   <button data-do="usageApply" class="primary" data-i18n="usage_apply">查询</button>
  </div>
- <div class="row wrap usage-caption"><span class="small" id="usageCaption"></span><span class="small" id="usageCoverage" hidden></span><button id="usageClear" class="bare" data-do="usageClear" hidden></button></div>
+ <div id="usageChips" class="row wrap" hidden></div>
+ <div class="row wrap usage-caption"><span class="small" id="usageCaption"></span><span class="small" id="usageCoverage" hidden></span><button id="usageOnlyPick" class="bare" data-do="usageOnlyPick" data-i18n="drill_only" hidden></button><button id="usageDrill" class="bare" data-do="usageDrill" data-i18n="drill_address" hidden></button><button id="usageClear" class="bare" data-do="usageClear" hidden></button></div>
  <div id="usageTotals" class="usage-totals"></div>
  <div id="usageChart" hidden></div>
  <div id="usageDetails" hidden></div>
@@ -128,9 +137,13 @@
 </div>
 </div>
 </article>
-<div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><span id="connChChip" class="tag green conn-ch-chip" hidden></span><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
-<p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></section>
+<div id="connLive" hidden><div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><span id="connChChip" class="tag green conn-ch-chip" hidden></span><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
+<p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></div></section>
 <section hidden id="clinic">
+<article><div class="row wrap"><h3 data-i18n="service_check"></h3>
+<select id="checkService" data-i18n-aria="service_check"><option value="chatgpt">ChatGPT</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
+<button data-do="serviceCheck" data-i18n="service_try" id="checkServiceBtn"></button></div>
+<p id="serviceResult" role="status"></p><small data-i18n="service_note"></small></article>
 <article class="clinic-card">
 <div class="row wrap"><h3 data-i18n="clinic_title">访问诊所 · 网址故障一键排查</h3><span class="small" data-i18n="clinic_desc">输入打不开或报错（如 ERR_CONNECTION_RESET）的网址，自动判断是本地 Wi-Fi、分流规则、DNS、当前节点 IP 还是目标站点问题</span></div>
 <div class="row wrap"><input id="clinicInput" data-i18n-ph="clinic_ph" placeholder="粘贴打不开的网址或域名，例如 https://example.com"><button id="clinicRunBtn" class="primary" data-do="runClinic" data-i18n="clinic_run">开始排查</button></div>

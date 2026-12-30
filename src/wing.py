@@ -26,7 +26,8 @@ async def launch(test=False, samples=()):
             await panel.listen()
             service.state()
             await panel.open()
-            service.log("浏览器控制台 · "+panel.origin+" · 连接后关闭窗口仍在后台运行")
+            import messages
+            service.log(messages.variants("browser",panel.origin))
         except (ValueError, OSError, RuntimeError):
             service.log("无法打开管理页，请检查默认浏览器和管理端口","error")
 

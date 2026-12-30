@@ -20,6 +20,7 @@ import filters
 import geodata
 import health
 import inherit
+import messages
 import migrate
 import nodes
 import processes
@@ -95,7 +96,7 @@ def _remove_node_index(d, i, empty_default="BLOCK"):
     d["lines"] = "\n".join(reindexed)
 
 
-UI_LANGUAGES = ("zh", "zh-Hant", "en", "ja", "ko")
+UI_LANGUAGES = messages.LANGUAGES
 
 def _default_appearance():
     return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",hasBg=False,bgMime="",lang="zh")
@@ -155,6 +156,12 @@ class Service:
         self.bypass_count=0
         self.names={}
         self.delays={}
+        self.probe_times={}
+        self.selection_undo=None
+        self.route_revision=0
+        self.compiled_regions={}
+        self.checking_service=False
+        self._undo_revision=-1
         self.probe_issues={}
         self.channel_tracker=processes.ChannelTracker()
         self.history=traffic_history.History(b.HOME,b.RUST_ONLY)
@@ -231,8 +238,15 @@ class Service:
         task.add_done_callback(self.tasks.discard)
         return task
 
+    @property
+    def language(self):
+        return self.appearance.get("lang","zh")
+
     def log(self,msg,kind="info"):
-        self.send(dict(event="notice",message=msg,kind=kind,time=time.strftime("%H:%M:%S")))
+        # Retain translations only in the bounded UI log, never in history storage.
+        labels=msg if isinstance(msg,dict) else {l:messages.localize(l,msg) for l in UI_LANGUAGES}
+        self.send(dict(event="notice",message=labels[self.language],translations=labels,
+                       kind=kind,time=time.strftime("%H:%M:%S")))
 
     def _system_proxy_owner(self):
         if self.system or not b.WINDOWS:
@@ -283,21 +297,25 @@ class Service:
         if self._checked_nodes is not d["nodes"]:
             self._issues=[cores.node_issue(n) for n in d["nodes"]]
             self._checked_nodes=d["nodes"]
-        self.send(dict(event="state",platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
+        pinned=set(d.get("pins",()))
+        resolved=self.compiled_regions if self.core and self.mode!="follow" else self.region_choices(d)
+        self.send(dict(event="state",routeRevision=self.route_revision,canUndo=self._can_undo(),
+            regionChoices=resolved,probeTimes=self.probe_times,systemActive=self.system,platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
             port=self.port,upstream=self.upstream,bypassCount=self.bypass_count,
             systemProxyOwner=self._public_proxy_owner(),
             portOccupant=self._port_occupant(),
             portMode=d["portMode"],inheritedPort=self.ports.last,portTarget=self.port_target,
             manualTakeover=self.manual_takeover,
             portShifted=bool(self.core and self.port!=self.port_target),
-            speedScope=self.speed_scope,speedRegion=d["speedRegion"],speedDone=self.speed_done,speedTotal=self.speed_total,
+            speedScope=messages.scope(self.language,self.speed_scope,filters.REGION_LABELS),speedRegion=d["speedRegion"],speedDone=self.speed_done,speedTotal=self.speed_total,
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
             preferred=d["selected"],active=self.guard.active if self.guard else d["selected"],
             appVersion=updater.current_version(),
-            recovery=b.BACKUP.exists() and not self.system,health=self.health_msg,
-            nodes=[dict(name=n["name"],type=n["type"],server=n["server"],port=n["port"],rustIssue=issue,
-                        pinned=self._node_key(n) in set(d.get("pins",())))
+            recovery=b.BACKUP.exists() and not self.system,health=messages.localize(self.language,self.health_msg),
+            nodes=[dict(name=n["name"],type=n["type"],server=n["server"],port=n["port"],rustIssue=messages.localize(self.language,issue),
+                        eligible=filters.eligible(n) and not (d["engine"]=="rust" and issue),
+                        aiEligible=filters.ai_eligible(n),pinned=self._node_key(n) in pinned)
                    for n,issue in zip(d["nodes"],self._issues)],
             regions=filters.available_regions(d["nodes"]),
             delays=self.delays,probeIssues=self.probe_issues,nodeHealth=self.node_stats.snapshot(),
@@ -343,6 +361,14 @@ class Service:
         if d["engine"]!="rust":
             return d["nodes"]
         return [dict(n,type="disabled") if cores.node_issue(n) else n for n in d["nodes"]]
+
+    def region_choices(self,d):
+        groups=[c for c in d["channels"] if c.get("enabled") and filters.is_region_action(c.get("exit"))]
+        if not groups:
+            return {}
+        pool=self.policy_nodes(d)
+        return {c["id"]:filters.resolve_region(c["exit"][7:],pool,self.delays,self.node_stats,c.get("regionNode"))
+                for c in groups}
 
     def config(self,mode,d,port=None,snapshot=None):
         port=int(d["port"]) if port is None else int(port)
@@ -401,6 +427,7 @@ class Service:
             except Exception:
                 await aio.to_thread(session.sample,{},True)
         self.core=self.usage_session=None
+        self.compiled_regions={}
         self.guard=None
         self.channel_tracker.reset()
         self.started=self.port=self.bypass_count=0
@@ -466,6 +493,7 @@ class Service:
                 if mode=="follow": raise
         preferred,listen_port,original=self._plan_port(mode,d,source,claimed)
         cfg,snap,label=self.config(mode,d,port=listen_port,snapshot=source)
+        regions=self.region_choices(d) if mode!="follow" else {}
         cores.validate(d["engine"],cfg)
         if (d["engine"]=="rust" and any(rule.startswith("PROCESS-NAME,") for rule in cfg["rules"])
                 and not cores.process_tables_available()):
@@ -489,6 +517,7 @@ class Service:
         core.fake_dns=fake_dns
         await core.start(cfg)
         self.core=core
+        self.compiled_regions=regions
         self.usage_session=traffic_history.Session(self.history,d["nodes"],mode=="follow")
         self.started=time.time()
         self.port=cfg["mixed-port"]
@@ -517,11 +546,12 @@ class Service:
                 await self.stop()
                 raise
         if cfg.get("proxy-groups"):
-            eligible=[i for i,n in enumerate(cfg["proxies"]) if n.get("type")!="disabled"]
+            eligible=[i for i,n in enumerate(cfg["proxies"]) if n.get("type")!="disabled" and filters.eligible(d["nodes"][i])]
             self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")),eligible=eligible)
         if self.port!=preferred:
-            self.log(f"端口 {preferred} 已被占用或用作上游，当前使用 {self.port}，下次优先复用")
-        self.log(cores.LABELS[d["engine"]]+" 已启动 127.0.0.1:"+str(self.port)+(" → "+label if label else ""))
+            self.log(messages.variants("port_changed",preferred,self.port))
+        self.log({lang:messages.text(lang,"started",cores.LABELS[d["engine"]],self.port,
+                                " → "+messages.localize(lang,label) if label else "") for lang in UI_LANGUAGES})
         if occupied_msg:
             self.log(occupied_msg,"error")
 
@@ -535,6 +565,7 @@ class Service:
         cfg, _, _ = self.config(self.mode, data, port=self.port)
         if bool(cfg.get("proxy-groups")) != bool(self.guard):
             return False
+        regions=self.region_choices(data)
         previous = core.current_rules
         try:
             await core.reload_rules(cfg["rules"])
@@ -550,6 +581,8 @@ class Service:
                 await self.stop()
             raise
         self.data = data
+        self.compiled_regions=regions
+        self.route_revision+=1
         self.log("分流规则已热更新，现有连接继续运行")
         return True
 
@@ -574,11 +607,13 @@ class Service:
             self.clear_probes()
             self.node_stats.clear()
         self.data=d
+        self.route_revision+=1
         self._checked_nodes=None
 
     def clear_probes(self):
         self.delays.clear()
         self.probe_issues.clear()
+        self.probe_times.clear()
 
     def record_probe(self,i,ms,issue):
         if issue:
@@ -587,9 +622,10 @@ class Service:
             self.probe_issues.pop(i,None)
         if issue!="unsupported":
             self.node_stats.record(i,ms)
+        self.probe_times[i]=int(time.time())
         self.delays[i]=ms or -1
         self.speed_done+=1
-        self.send(dict(event="delay",index=i,delay=self.delays[i],issue=issue,
+        self.send(dict(event="delay",index=i,at=self.probe_times[i],delay=self.delays[i],issue=issue,
                        health=self.node_stats.summary(i),speedDone=self.speed_done))
 
     def queue_speed(self,indices=None,region=""):
@@ -638,7 +674,7 @@ class Service:
                         compat.append(i)
                 probe_chosen=compat
             if not probe_chosen:
-                self.log(f"{self.speed_scope}测速完成，已跳过 {len(chosen)} 个不兼容节点")
+                self.log(messages.variants("skipped",len(chosen)))
                 return
             pool=[d["nodes"][i] for i in probe_chosen]
             await runner.start(b.config(pool,0,0,"DIRECT",""))
@@ -661,10 +697,13 @@ class Service:
                     group.create_task(one(slot,i))
             ok=sum(self.delays.get(i,-1)>0 for i in chosen)
             skipped=len(chosen)-len(probe_chosen)
-            summary=f"{self.speed_scope}测速完成，{ok} / {len(probe_chosen)} 测通"
-            if skipped: summary+=f"，跳过 {skipped} 个不兼容节点"
-            if not ok: summary+="。本次未测通不代表节点不可用，可在设置中检查 HTTPS 测速地址"
-            self.log(summary)
+            def summary(lang):
+                scope=messages.scope(lang,self.speed_scope,filters.REGION_LABELS)
+                parts=[messages.text(lang,"probe_result",scope,ok,len(probe_chosen))]
+                if skipped: parts.append(messages.text(lang,"skipped",skipped))
+                if not ok: parts.append(messages.text(lang,"probe_hint"))
+                return " · ".join(parts)
+            self.log({l:summary(l) for l in UI_LANGUAGES})
             # A scoped probe never changes the active route. Manual selection wins.
             if d.get("autoFast") and indices is None and not region and guard:
                 async with self.lock:
@@ -681,7 +720,7 @@ class Service:
                         guard.failed=0
                         guard.cooldown=time.monotonic()+90
                         self.health_msg=f"测速自动优选 · {ms} ms · 仅影响新连接"
-                        self.log(f"测速后自动优选 · {d['nodes'][best]['name']} ({ms} ms)")
+                        self.log(messages.variants("best",d["nodes"][best]["name"],ms))
         except aio.CancelledError:
             if not self.closing: self.log("已停止本轮测速，代理继续使用当前配置")
             raise
@@ -774,9 +813,108 @@ class Service:
         await self.commit(d,reload=bool(added or updated))
         if added or updated: self.clear_probes()
         reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
-        self.log(f"新增 {added} 个，更新 {updated} 个"+("，跳过 "+reasons if reasons else ""))
+        labels=messages.variants("import",added,updated)
+        if reasons:
+            for lang in labels:
+                labels[lang]+= "，跳过 "+reasons if lang=="zh" else " · "+messages.text(lang,"import_skip",sum(counts.values()))
+        self.log(labels)
         if msg["cmd"]=="import": self.send({"event":"imported"})
         if added or updated: self.next_test=0
+
+    def _can_undo(self):
+        return self.selection_undo is not None and self._undo_revision==self.route_revision
+
+    async def _apply_main(self,d,launch=False):
+        # A choice made while stopped or following the system only updates preferences.
+        if launch and (not self.core or self.mode=="follow"):
+            await self.commit(d,mode="local")
+        elif not self.core or self.mode=="follow":
+            await self.commit(d,reload=False)
+        elif self.guard and not self.guard.busy and self.data["default"]==d["default"]=="PROXY":
+            previous=self.guard.active
+            await aio.to_thread(health.select,self.core,d["selected"])
+            try:
+                await self.commit(d,reload=False)
+            except Exception:
+                await aio.to_thread(health.select,self.core,previous)
+                raise
+            self.guard.active=d["selected"]
+            self.guard.failed=0
+            self.guard.cooldown=time.monotonic()+90
+        else:
+            await self.commit(d,mode=self.mode)
+
+    async def change_selection(self,d,msg):
+        if msg.get("revision",self.route_revision)!=self.route_revision:
+            raise ValueError("配置已变更，请重新选择")
+        if msg["cmd"]=="undoSelection":
+            if not self._can_undo():
+                raise ValueError("配置已变更，请重新选择")
+            previous=self.selection_undo
+            d.update(previous)
+            if "channels" in previous:
+                await self.commit(d)
+            else:
+                await self._apply_main(d)
+            self.selection_undo=None
+            self.log("已撤销节点切换")
+            return
+        cid=msg.get("id") if msg.get("scope")=="channel" else None
+        group=next((c for c in d["channels"] if c.get("id")==cid),None) if cid else None
+        if msg.get("scope")=="channel" and not group:
+            raise ValueError("未找到频道")
+        auto=msg.get("strategy") in ("smart","latency")
+        rotate=msg["cmd"]=="rotate"
+        pool=self.policy_nodes(d)
+        active=self.guard.active if self.guard else d["selected"]
+        policy=group.get("exit") if group and group.get("enabled") else "PROXY"
+        region=policy[7:] if filters.is_region_action(policy) else ""
+        current=active
+        if region:
+            # A fresh probe alone does not alter the route already compiled into the engine.
+            if cid in self.compiled_regions:
+                current=self.compiled_regions[cid]
+            else:
+                current=filters.resolve_region(region,pool,self.delays,self.node_stats,group.get("regionNode"))
+        elif filters.is_node_action(policy):
+            current=int(policy[1:])
+        if rotate or auto:
+            allowed=set(self.test_indices("",msg["indices"])) if auto and "indices" in msg else None
+            choices=[i for i,n in enumerate(pool) if filters.eligible(n,region)
+                     and (not rotate or i!=current) and (allowed is None or i in allowed)
+                     and (not auto or self.delays.get(i,-1)>0)]
+            if not choices:
+                raise ValueError("没有符合条件的可用节点，已保留原选择")
+            if rotate and not region and current is not None and 0<=current<len(pool):
+                reg=filters.node_region(pool[current]["name"])
+                choices=[i for i in choices if reg and filters.node_region(pool[i]["name"])==reg] or choices
+            def rank(i):
+                delay=self.delays.get(i,0)
+                if delay<=0:
+                    return (2 if i in self.delays else 1,0,i)
+                return (0,delay if msg.get("strategy")=="latency" else self.node_stats.score(i,delay),i)
+            idx=min(choices,key=rank)
+        else:
+            idx=msg.get("i")
+            if type(idx) is not int or not 0<=idx<len(pool) or not filters.eligible(pool[idx]):
+                raise ValueError("未选择节点或节点不可用")
+        if group:
+            previous=dict(channels=self.data["channels"])
+            if region and (rotate or auto):
+                # A preference survives index changes, never a change of policy/eligibility.
+                group["regionNode"]=filters.node_id(pool[idx])
+            else:
+                group.pop("regionNode",None)
+                group["exit"]=f"N{idx}"
+            group["enabled"]=True
+            await self.commit(d)
+        else:
+            previous=dict(selected=d["selected"],default=d["default"])
+            d.update(selected=idx,default="PROXY")
+            await self._apply_main(d,msg.get("launch") is True)
+        self.selection_undo=previous
+        self._undo_revision=self.route_revision
+        self.log(("分组出口" if group else "已选择主节点")+" · "+pool[idx]["name"])
 
     async def action(self,msg):
         op=msg["cmd"]
@@ -854,10 +992,11 @@ class Service:
         if op=="preview":
             text=filters.preview_detail(msg["lines"],msg["host"],msg["default"],
                 channels=self.data.get("channels",()),nodes=self.data.get("nodes",()),
-                selected=self.data.get("selected",0),delays=self.delays,stats=self.node_stats)
+                selected=self.guard.active if self.guard else self.data.get("selected",0),
+                delays=self.delays,stats=self.node_stats,lang=self.language)
             if any(f"{kind}:" in msg["lines"].lower() and geodata.dat_tags(kind)
                    for kind in geodata.DAT_FILES):
-                text+=" · 预览未查询 DAT，实际结果以运行时连接记录为准"
+                text+=" · "+messages.text(self.language,"dat")
             self.send(dict(event="preview",text=text))
             return
         if op=="speed":
@@ -888,15 +1027,19 @@ class Service:
             self.send(report)
             return
         if op=="clinic":
-            report=await clinic.diagnose_url(self,msg.get("target",""))
-            self.send(dict(event="clinic",**report))
+            try:
+                report=await clinic.diagnose_url(self,msg.get("target",""))
+            except Exception:
+                self.send(dict(event="clinic",failed=True))
+                raise
+            self.send(dict(event="clinic",revision=self.route_revision,**report))
             return
         if op=="incidents":
             rows=[]
             if isinstance(self.core,cores.RustCore):
                 try:
                     raw=await self.core.incidents()
-                    rows=clinic.format_incidents((raw or {}).get("incidents",()),self.names)
+                    rows=clinic.format_incidents((raw or {}).get("incidents",()),self.names,self.language)
                 except Exception:
                     rows=[]
             self.send(dict(event="incidents",rows=rows))
@@ -1069,13 +1212,17 @@ class Service:
             self._occ_cache=None
             await self.start(mode,d,expected_owner=owner,claimed=target_port)
             self.data=d
+            self.route_revision+=1
             b.save(d)
             procs="、".join(stopped["stopped"])
             app_name=stopped["app"] or app_hint or imported_app or "原代理"
-            extra=f"，并自动导入 {imported_count} 个节点" if imported_count else ""
-            prefix=f"已关闭 {app_name}（{procs}），" if procs else ""
-            entry="系统代理" if self.system else "本地代理"
-            self.log(f"{prefix}{entry}已启动 127.0.0.1:{self.port}{extra}")
+            def takeover_notice(lang):
+                entry=messages.text(lang,"system_mode" if self.system else "local_mode")
+                parts=[messages.text(lang,"closed",app_name,procs)] if procs else []
+                parts.append(messages.text(lang,"started",entry,self.port,""))
+                if imported_count: parts.append(messages.text(lang,"node_count",imported_count))
+                return " · ".join(parts)
+            self.log({l:takeover_notice(l) for l in UI_LANGUAGES})
             if imported_count and d["nodes"] and not self.testing:
                 self.queue_speed()
             return
@@ -1114,8 +1261,11 @@ class Service:
             self.clear_probes()
             self.node_stats.clear()
             self.next_test=0
-            suffix=f"（可用 {len(d['nodes'])-skipped_rust} / {len(d['nodes'])}，已自动跳过 {skipped_rust} 个暂不兼容节点）" if skipped_rust else ""
-            self.log("已切换到 "+cores.LABELS[engine]+suffix)
+            labels=messages.variants("engine",cores.LABELS[engine])
+            if skipped_rust:
+                for lang in labels:
+                    labels[lang]+=" · "+messages.text(lang,"skipped",skipped_rust)
+            self.log(labels)
             return
         if op in ("import","refresh"):
             await self.merge(d,msg)
@@ -1161,7 +1311,7 @@ class Service:
                 self.task(self.probe(self.guard))
                 repaired.append("已触发连通性复检")
             if repaired:
-                self.log("休眠唤醒 / 网络切换自愈 · "+"，".join(repaired))
+                self.log({l:" · ".join([messages.text(l,"wake")]+[messages.localize(l,r) for r in repaired]) for l in UI_LANGUAGES})
             return
         if op=="checkUpdate":
             proxies=None
@@ -1176,11 +1326,11 @@ class Service:
                 info=await aio.to_thread(updater.check_updates,None)
             self.send({"event":"updateInfo",**info})
             if info["hasStableUpdate"]:
-                self.log(f"发现新正式版 {info['latestStable']}（当前 {info['current']}）")
+                self.log(messages.variants("new_stable",info["latestStable"],info["current"]))
             elif info["hasBetaUpdate"]:
-                self.log(f"发现新体验版 {info['latestBeta']}（当前 {info['current']}）")
+                self.log(messages.variants("new_beta",info["latestBeta"],info["current"]))
             else:
-                self.log(f"当前已是最新版本 ({info['current']})")
+                self.log(messages.variants("latest",info["current"]))
             return
         if op=="openRelease":
             updater.open_release_url(msg.get("url"))
@@ -1263,69 +1413,8 @@ class Service:
             self.clear_probes()
             self.log("已从备份恢复配置并生效")
             return
-        if op=="select":
-            i=msg["i"]
-            if not 0<=i<len(d["nodes"]): raise ValueError("未选择节点")
-            if d["engine"]=="rust":
-                iss=cores.node_issue(d["nodes"][i])
-                if iss: raise ValueError(f"该节点暂不兼容 Rust 内核（{iss}），请切换 Mihomo 或选择其他节点")
-            d.update(selected=i,default="PROXY")
-            if self.guard and self.data["default"]=="PROXY" and not self.guard.busy:
-                previous=self.guard.active
-                await aio.to_thread(health.select,self.core,i)
-                try: await self.commit(d,reload=False)
-                except Exception:
-                    await aio.to_thread(health.select,self.core,previous)
-                    raise
-                self.guard.active=i
-                self.guard.failed=0
-                self.guard.cooldown=time.monotonic()+90
-            else: await self.commit(d,mode="local" if not self.core or self.mode=="follow" else self.mode)
-            self.log("当前出口 · "+d["nodes"][i]["name"])
-            return
-        if op=="rotate":
-            if len(d["nodes"])<2: raise ValueError("至少需要两个节点才能一键换 IP")
-            scope=msg.get("scope","main")
-            if scope=="channel":
-                cid=str(msg.get("id",""))
-                ch=next((c for c in d["channels"] if c["id"]==cid),None)
-                if not ch: raise ValueError("未找到对应频道")
-                cur_ex=str(ch.get("exit","PROXY"))
-                if filters.is_node_action(cur_ex): cur_i=int(cur_ex[1:])
-                elif filters.is_region_action(cur_ex):
-                    cur_i=filters.resolve_region(cur_ex[7:],self.policy_nodes(d),self.delays,self.node_stats)
-                    if cur_i is None: cur_i=d["selected"]
-                else: cur_i=self.guard.active if self.guard else d["selected"]
-                if cur_ex=="REGION:AI":
-                    pool=list(self.policy_nodes(d))
-                    pool[cur_i]=dict(pool[cur_i],type="disabled")
-                    nxt=filters.resolve_region("AI",pool,self.delays,self.node_stats)
-                    same_reg=False
-                else:
-                    nxt,same_reg=diagnose.pick_next_node(d["nodes"],cur_i,self.delays,self.node_stats)
-                if nxt is None: raise ValueError("暂无可轮换的备用节点")
-                ch["exit"]=f"N{nxt}"
-                ch["enabled"]=True
-                await self.commit(d)
-                self.log(f"{ch['name']} 已切换{'同地区' if same_reg else '备用'}节点 · {d['nodes'][nxt]['name']}")
-                return
-            cur=self.guard.active if self.guard else d["selected"]
-            nxt,same_reg=diagnose.pick_next_node(d["nodes"],cur,self.delays,self.node_stats)
-            if nxt is None: raise ValueError("暂无可轮换的备用节点")
-            d.update(selected=nxt,default="PROXY")
-            if self.guard and self.data["default"]=="PROXY" and not self.guard.busy:
-                previous=self.guard.active
-                await aio.to_thread(health.select,self.core,nxt)
-                try: await self.commit(d,reload=False)
-                except Exception:
-                    await aio.to_thread(health.select,self.core,previous)
-                    raise
-                self.guard.active=nxt
-                self.guard.failed=0
-                self.guard.cooldown=time.monotonic()+90
-            else:
-                await self.commit(d,mode="local" if not self.core or self.mode=="follow" else self.mode)
-            self.log(f"已切换{'同地区' if same_reg else '备用'} IP · {d['nodes'][nxt]['name']}")
+        if op in ("select","rotate","undoSelection"):
+            await self.change_selection(d,msg)
             return
         if op=="bypass":
             act=str(msg.get("action",""))
@@ -1335,7 +1424,7 @@ class Service:
                 incoming=inherit.normalize_bypass_list(raw)
                 if not incoming: raise ValueError("请输入要排除的域名、通配符或 IP 段")
                 d["bypass"]=inherit.normalize_bypass_list(incoming+cur)
-                note=f"已添加 {len(incoming)} 条排除域名"
+                note=messages.variants("bypass_add",len(incoming))
             elif act=="remove":
                 if "index" in msg:
                     idx=int(msg["index"])
@@ -1346,24 +1435,24 @@ class Service:
                     cur=[x for x in cur if x.lower()!=val]
                     removed=val
                 d["bypass"]=cur
-                note=f"已移除排除域名 {removed}"
+                note=messages.variants("bypass_remove",removed)
             elif act=="preset_cn":
                 d["bypass"]=inherit.normalize_bypass_list(inherit.COMMON_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
-                note=f"已添加常用服务与局域网排除项（共 {len(d['bypass'])} 项）"
+                note=messages.variants("bypass_preset",len(d["bypass"]))
             elif act=="preset_game":
                 d["bypass"]=inherit.normalize_bypass_list(inherit.GAME_CN_BYPASS+cur+inherit.DEFAULT_BYPASS)
-                note=f"已添加常见游戏与平台直连排除项（共 {len(d['bypass'])} 项）"
+                note=messages.variants("bypass_game",len(d["bypass"]))
             elif act=="import_system":
                 snap=inherit.read_system()
                 if not snap[1]: raise ValueError("当前系统代理未设置排除域名")
                 d["bypass"]=inherit.normalize_bypass_list(snap[1].split(";")+cur)
-                note=f"已合并系统代理排除域名（共 {len(d['bypass'])} 项）"
+                note=messages.variants("bypass_merge",len(d["bypass"]))
             elif act=="reset":
                 d["bypass"]=list(inherit.DEFAULT_BYPASS)
                 note="已恢复默认排除域名列表"
             elif act=="replace":
                 d["bypass"]=inherit.normalize_bypass_list(msg.get("text",""))
-                note=f"已更新排除域名列表（共 {len(d['bypass'])} 项）"
+                note=messages.variants("bypass_update",len(d["bypass"]))
             else:
                 raise ValueError("未知排除域名操作")
             await self.commit(d)
@@ -1384,7 +1473,7 @@ class Service:
             d["lines"]=tpl["lines"]
             d["default"]=tpl["default"] if (tpl["default"]!="PROXY" or d["nodes"]) else "DIRECT"
             await self.commit(d)
-            self.log("已套用方案 · "+tpl["name"])
+            self.log({l:messages.text(l,"preset_set")+" · "+(tpl["name"] if l=="zh" else key) for l in UI_LANGUAGES})
             return
         if op=="rename":
             name=msg["name"].strip()[:90]
@@ -1449,6 +1538,7 @@ class Service:
                 cid=msg.get("id") or "ai"
                 ch=next((c for c in chs if c["id"]==cid),None)
                 if not ch: raise ValueError("未找到频道")
+                ch.pop("regionNode",None)
                 ch.update(enabled=True,exit="REGION:AI")
                 if cid=="ai":
                     # Specific presets precede the umbrella. Preserve explicit
@@ -1487,6 +1577,7 @@ class Service:
                     ex=filters.normalize_action(msg["exit"])
                     if not ex or (filters.is_node_action(ex) and not 0<=int(ex[1:])<len(d["nodes"])):
                         raise ValueError("无效出口节点")
+                    ch.pop("regionNode",None)
                     ch["exit"]=ex
                 if "domains" in msg:
                     parsed=filters.parse_domain_list(msg["domains"])
@@ -1547,14 +1638,14 @@ class Service:
             d["lines"]="\n".join(prefix+[ln for ln in existing if ln.strip() and ln.strip() not in prefix])
             await self.commit(d,reload=bool(self.core and self.mode!="follow"))
             self.ports.remember(inherit.system_port(snap))
-            self.log(f"已导入原机系统代理（新增 {added} 个节点，合并 {len(merged_bypass)} 条例外直连规则）")
+            self.log(messages.variants("imported",added,len(merged_bypass)))
             return
         elif op=="scanClients":
             items,secret_map=await aio.to_thread(migrate.scan_clients)
             self._client_candidates=secret_map
             self.send(dict(event="clientScan",items=items))
             if items:
-                self.log(f"发现本机 {len(items)} 份已有代理配置，可一键导入节点")
+                self.log(messages.variants("found",len(items)))
             else:
                 self.log("未在本机常见代理软件目录中发现可导入的订阅配置")
             return
@@ -1574,7 +1665,7 @@ class Service:
             if self.core and d["engine"]=="rust":
                 await self.start(self.mode,d)
             total=sum(res.values())
-            self.log(f"Geo 数据库已更新，共 {total:,} 个标签" if dat else f"文本库已更新，共 {total:,} 条记录")
+            self.log(messages.variants("geo" if dat else "geo_text",f"{total:,}"))
             return
         elif op=="ruleSource":
             act=str(msg.get("action",""))
@@ -1598,7 +1689,7 @@ class Service:
                 except Exception:
                     await aio.to_thread(geodata.delete_ruleset_cache,rid)
                     raise
-                self.log(f"已添加远程规则集「{name}」（{len(lines)} 条，跳过 {skipped} 条）")
+                self.log(messages.variants("rule_added",name,len(lines),skipped))
                 return
             rid=str(msg.get("id",""))
             idx=next((k for k,r in enumerate(rs_list) if r.get("id")==rid),None)
@@ -1621,7 +1712,7 @@ class Service:
                     await aio.to_thread(geodata.delete_ruleset_cache,cache)
                     raise
                 await aio.to_thread(geodata.delete_ruleset_cache,old_cache)
-                self.log(f"已更新规则集「{item['name']}」（{len(lines)} 条）")
+                self.log(messages.variants("rule_updated",item["name"],len(lines)))
                 return
             if act=="toggle":
                 item["enabled"]=not bool(item.get("enabled",True))
@@ -1675,7 +1766,7 @@ class Service:
         await self.commit(d)
         self.log("已保存"+("，跟随系统时沿用上游规则" if self.mode=="follow" else ""))
 
-    async def usage_report(self,msg):
+    def renew_details(self,msg):
         # A visible connections view renews its lease every 10 s. Other tabs
         # cannot revoke it and abandoned views automatically expire.
         view=msg.get("view")
@@ -1684,16 +1775,47 @@ class Service:
             self.detail_views={k:v for k,v in self.detail_views.items() if v>now}
             if view in self.detail_views or len(self.detail_views)<64:
                 self.detail_views[view]=now+15
+
+    async def usage_report(self,msg):
+        self.renew_details(msg)
         reply=dict(event="usage",request=msg.get("request"))
         try:
             reply.update(await aio.to_thread(self.history.report,msg,self.data["nodes"],channels=self.data.get("channels",())))
+            if reply.get("details"):
+                matchers=filters.compile_channel_matchers(self.data.get("channels",()))
+                for row in reply["details"]:
+                    row["channels"]=filters.match_channel_ids(row["host"],matchers) if row["host"] else []
         except ValueError:
             reply["error"]="range"
         except Exception:
             reply["error"]="storage"
         return reply
 
+    async def service_check(self,key):
+        if not isinstance(key,str) or key not in clinic.SERVICE_HOSTS:
+            return dict(event="serviceCheck",reason="error")
+        reply=dict(event="serviceCheck",service=key)
+        if self.checking_service or not self.core:
+            return dict(reply,reason="busy" if self.core else "stopped")
+        self.checking_service=True
+        core,revision=self.core,self.route_revision
+        try:
+            result=await clinic.check_service(self.port,key)
+            if core is not self.core or revision!=self.route_revision:
+                result=dict(reason="changed")
+            return dict(reply,**result)
+        except Exception:
+            return dict(reply,reason="error")
+        finally:
+            self.checking_service=False
+
     async def execute(self,msg):
+        if msg.get("cmd")=="serviceCheck":
+            self.send(await self.service_check(msg.get("service")))
+            return
+        if msg.get("cmd")=="trafficLive":
+            self.renew_details(msg)
+            return
         if msg.get("cmd")=="trafficIdle":
             if isinstance(msg.get("view"),str):
                 self.detail_views.pop(msg["view"],None)
@@ -1737,7 +1859,7 @@ class Service:
             res = await aio.to_thread(geodata.update_geo_all, proxy or None)
             if not self.closing and res:
                 total = sum(res.values())
-                self.log(f"已自动同步完整 Geo 规则库（共 {total:,} 条，下次重载或重启生效）")
+                self.log(messages.variants("geo_sync",f"{total:,}"))
                 self.state()
         except Exception:
             pass
@@ -1821,7 +1943,7 @@ class Service:
                         sample["native"].update({k:metrics["dns"][k] for k in ("hits","misses","activeLeases","upstreamErrors")})
                         try:
                             inc=await core.incidents()
-                            sample["incidents"]=clinic.format_incidents((inc or {}).get("incidents",()),self.names)
+                            sample["incidents"]=clinic.format_incidents((inc or {}).get("incidents",()),self.names,self.language)
                         except Exception:
                             sample["incidents"]=[]
                     if self.core is core: self.send(dict(event="stats",at=time.time(),**sample))

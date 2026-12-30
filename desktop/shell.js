@@ -77,10 +77,77 @@ function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.n
 let usageData=null,usagePage=0,usageNode='',usageRequest=0,usageNext=0,usageWindow={hours:24};
 const usageSize=6;
 let usageBy='service',usageExit='',usageApp='',usageDebounce;
+let usageService='',usageAddress='',usageSearchBy='',usagePickLabel='',usageZoomBack=null;
+let usageLabels={};
+const usageKinds={app:'apps',node:'nodes',service:'services',address:'addresses'};
+function clearUsageScope(scope){
+ if(!scope||scope==='app')usageApp='';
+ if(!scope||scope==='node')usageExit='';
+ if(!scope||scope==='service')usageService='';
+ if(!scope||scope==='address')usageAddress='';
+ if(!scope||scope==='search'){$('usageSearch').value='';usageSearchBy=''}
+ if(!scope){$('usageOnly').checked=false;prefSet('hw_usage_nodes','0');usageLabels={}}
+ if(!scope)resetUsage();else refreshUsage();
+}
+function scopePickedRow(){
+ if(usageNode){
+   usageLabels[usageBy]=usagePickLabel;
+   if(usageBy==='app')usageApp=usageNode;
+   if(usageBy==='node')usageExit=usageNode;
+   if(usageBy==='service')usageService=usageNode;
+   if(usageBy==='address')usageAddress=usageNode;
+ }
+}
+function changeDimension(kind){
+ if(kind===usageBy)return;
+ scopePickedRow();
+ usageBy=kind;prefSet('hw_usage_by',kind);resetUsage();
+}
+function zoomUsage(i){
+ const d=usageData;
+ if(!d?.points?.[i])return;
+ usageZoomBack??={range:$('usageRange').value,window:usageWindow};
+ const start=d.start+i*d.step;
+ setUsagePeriod('custom',{start,end:Math.min(start+d.step,d.end)});
+}
+function setUsagePeriod(range,period){
+ $('usageRange').value=range;
+ if(range==='custom'){
+  $('usageStart').value=usageStamp(period.start,true);$('usageEnd').value=usageStamp(period.end,true);
+ }else $('usageHours').value=period.hours;
+ usageWindow=period;usageEditor(false);usagePage=0;requestUsage();
+}
+function drawUsageChips(){
+ const items=[];
+ if(usageZoomBack)items.push(btn('usageBack',t('period_back'),'bare'));
+ const scopes={app:usageApp,node:usageExit,service:usageService,address:usageAddress};
+ for(const [key,value] of Object.entries(scopes)){
+   if(!value)continue;
+   const select=key==='app'?$('usageApp'):key==='node'?$('usageExit'):null;
+   const label=select?.selectedOptions[0]?.textContent||usageLabels[key]||value;
+   items.push('<button class="gp-pill active" data-do="usageDrop" data-arg="'+key+'">'+esc(t('usage_'+usageKinds[key])+' · '+label)+' ×</button>');
+ }
+ if(usageSearchBy&&usageSearchBy!==usageBy&&$('usageSearch').value.trim()){
+   items.push('<button class="gp-pill active" data-do="usageDrop" data-arg="search">'+esc(t('usage_'+usageKinds[usageSearchBy])+' · '+$('usageSearch').value.trim())+' ×</button>');
+ }
+ if(items.length||usageNode||$('usageOnly').checked||$('usageSearch').value)items.push(btn('usageReset',t('all_clear'),'bare'));
+ $('usageChips').hidden=!items.length;$('usageChips').innerHTML=items.join('');
+}
 const usageView=Math.random().toString(36).slice(2);
 function stopDetails(){send('trafficIdle',{view:usageView})}
+function refreshTraffic(){
+ if(page!=='connections'||document.hidden)return;
+ if(trafficTab==='history')requestUsage();
+ else if(trafficTab==='live'&&!pause){
+   usageNext=Date.now()+10000;
+   send('trafficLive',{view:usageView,live:true});
+ }
+}
+function refreshUsage(){
+ clearTimeout(usageDebounce);usagePage=0;requestUsage();
+}
 function resetUsage(){
- usageNode='';usagePage=0;requestUsage();
+ usageNode='';usagePickLabel='';refreshUsage();
 }
 function usageStamp(minute,input=false){
  const d=new Date(minute*60000);
@@ -98,12 +165,12 @@ function initUsage(){
  $('usageOnly').checked=prefGet('hw_usage_nodes','0')==='1';
  const by=prefGet('hw_usage_by','service');
  if(['service','app','address','node'].includes(by))usageBy=by;
- $('usageSearch').oninput=()=>{clearTimeout(usageDebounce);usageDebounce=setTimeout(resetUsage,200)};
- $('usageApp').onchange=()=>{usageApp=$('usageApp').value;resetUsage()};
+ $('usageSearch').oninput=()=>{usageSearchBy=usageBy;clearTimeout(usageDebounce);usageDebounce=setTimeout(refreshUsage,200)};
+ $('usageApp').onchange=()=>{usageApp=$('usageApp').value;refreshUsage()};
  document.addEventListener('visibilitychange',()=>{
-  if(page==='connections'&&!pause){if(document.hidden)stopDetails();else requestUsage()}
+  if(page==='connections'){if(document.hidden)stopDetails();else refreshTraffic()}
  });
- $('usageExit').onchange=()=>{usageExit=$('usageExit').value;resetUsage()};
+ $('usageExit').onchange=()=>{usageExit=$('usageExit').value;refreshUsage()};
  $('usageSave').onchange=()=>{
   const remember=$('usageSave').checked;
   $('usageSave').checked=!remember;
@@ -112,7 +179,7 @@ function initUsage(){
  $('usageRange').onchange=()=>usageEditor(true);
  $('usageSort').onchange=()=>{usagePage=0;if(usageData?.truncated)requestUsage();else drawUsage()};
  $('usageGraph').onchange=()=>{prefSet('hw_usage_graph',$('usageGraph').checked?'1':'0');drawUsage()};
- $('usageOnly').onchange=()=>{prefSet('hw_usage_nodes',$('usageOnly').checked?'1':'0');usageExit='';resetUsage()};
+ $('usageOnly').onchange=()=>{prefSet('hw_usage_nodes',$('usageOnly').checked?'1':'0');refreshUsage()};
  $('usageEditor').onkeydown=e=>{if(e.key==='Enter')applyUsage()};
  usageEditor(false);
 }
@@ -139,11 +206,11 @@ function applyUsage(){
   if(!Number.isInteger(hours)||hours<1||hours>720)return toast(t('usage_invalid'),true);
   usageWindow={hours};prefSet('hw_usage_hours',String(hours));
  }
- usageNode='';usagePage=0;requestUsage();
+ usageZoomBack=null;usagePage=0;requestUsage();
 }
 function requestUsage(options={}){
  usageNext=Date.now()+10000;
- send('usage',{...usageWindow,...options,by:usageBy,app:usageApp,view:usageView,live:page==='connections'&&!pause&&!document.hidden,sort:$('usageSort').value,pick:usageNode,exit:usageExit,search:$('usageSearch').value.trim(),nodesOnly:$('usageOnly').checked,request:++usageRequest});
+ send('usage',{...usageWindow,...options,by:usageBy,app:usageApp,address:usageAddress,service:usageService,searchBy:usageSearchBy||usageBy,view:usageView,live:page==='connections'&&trafficTab==='live'&&!pause&&!document.hidden,sort:$('usageSort').value,pick:usageNode,exit:usageExit,search:$('usageSearch').value.trim(),nodesOnly:$('usageOnly').checked,request:++usageRequest});
 }
 function usageName(row,by=usageBy){
  if(by==='app')return row.name||t('usage_no_app');
@@ -156,21 +223,21 @@ function usageName(row,by=usageBy){
 }
 function usagePlot(d){
  const el=$('usageChart');
- el.hidden=!$('usageGraph').checked||!d?.points?.length||!d.rows.length;
+ el.hidden=!$('usageGraph').checked||!d?.points?.length||!d.rows.length||!d.points.some(([up,down])=>up+down);
  if(el.hidden){el.replaceChildren();return}
  const max=Math.max(1,...d.points.map(([u,v])=>u+v)),w=720/d.points.length;
  const bars=d.points.map(([up,down],i)=>{
   const x=i*w,h1=up/max*92,h2=down/max*92,from=d.start+i*d.step;
   const tip=usageStamp(from)+' – '+usageStamp(Math.min(from+d.step,d.end))+' · ↓ '+fmt(down)+' ↑ '+fmt(up);
   const bw=w*.76;
-  return '<g><title>'+esc(tip)+'</title><rect x="'+x+'" width="'+w+'" height="100" fill="transparent"/>'+
+  return '<g data-do="usageZoom" data-arg="'+i+'" role="button" tabindex="0" aria-label="'+esc(tip)+'"><title>'+esc(tip)+'</title><rect x="'+x+'" width="'+w+'" height="100" fill="transparent"/>'+
    '<rect x="'+(x+w*.12)+'" y="'+(100-h2)+'" width="'+bw+'" height="'+h2+'" fill="var(--blue)"/>'+
    '<rect x="'+(x+w*.12)+'" y="'+(100-h1-h2)+'" width="'+bw+'" height="'+h1+'" fill="var(--accent)"/></g>';
  }).join('');
- el.innerHTML='<div class="usage-peak">'+t('usage_peak',{step:d.step,amount:fmt(max)})+'</div><svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 720 100" preserveAspectRatio="none"><path d="M0 8H720M0 54H720M0 99H720" stroke="var(--line)" stroke-dasharray="4 4"/>'+bars+'</svg><div class="usage-axis"><span>'+usageStamp(d.start)+'</span><span>'+usageStamp(d.end)+'</span></div>';
+ el.innerHTML='<div class="usage-peak"><button class="bare" data-do="usageZoom" data-arg="'+d.points.findIndex(([u,v])=>u+v===max)+'">'+t('see_peak')+'</button> '+t('usage_peak',{step:d.step,amount:fmt(max)})+'</div><svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 720 100" preserveAspectRatio="none"><path d="M0 8H720M0 54H720M0 99H720" stroke="var(--line)" stroke-dasharray="4 4"/>'+bars+'</svg><div class="usage-axis"><span>'+usageStamp(d.start)+'</span><span>'+usageStamp(d.end)+'</span></div>';
 }
 function usageFilters(d){
- const kind={app:'apps',node:'nodes',service:'services',address:'addresses'}[usageBy];
+ const kind=usageKinds[$('usageSearch').value&&usageSearchBy||usageBy];
  for(const b of $('usageBy').children)b.setAttribute('aria-pressed',String(b.dataset.arg===usageBy));
  $('usageSearch').placeholder=t('usage_search',{kind:t('usage_'+kind)});
  $('usageSearch').setAttribute('aria-label',$('usageSearch').placeholder);
@@ -195,12 +262,12 @@ function usageDetails(d,selected){
  const el=$('usageDetails'),rows=d?.details||[];
  el.hidden=!selected||!rows.length;
  if(el.hidden){el.replaceChildren();return}
- el.innerHTML='<div class="row wrap"><strong>'+esc(t('usage_breakdown'))+'</strong><small class="right">'+esc(t(d.more?'usage_top':'usage_shared'))+'</small></div><div class="usage-breakdown">'+rows.map(r=>{
+ el.innerHTML='<div class="row wrap"><strong>'+esc(t('usage_breakdown'))+'</strong><small class="right">'+esc(t(d.more?'usage_top':'usage_shared'))+'</small></div><div class="usage-breakdown">'+rows.map((r,index)=>{
   const host=r.host||t('usage_hidden'),node=usageName({id:r.exit,name:r.node},'node');
   const label=usageName({id:r.service,name:r.label},'service');
   const app=r.app||t('usage_no_app');
   const identity=label.toLowerCase()===app.toLowerCase()?label:label+' · '+app;
-  return '<div><span title="'+esc(host)+'">'+esc(host)+'<small>'+esc(identity)+'</small></span><span title="'+esc(node)+'">→ '+esc(node)+'</span><strong title="'+(r.up+r.down).toLocaleString()+' B">'+fmt(r.up+r.down)+'<small>↓ '+fmt(r.down)+' · ↑ '+fmt(r.up)+'</small></strong></div>';
+  return '<div><span title="'+esc(host)+'"><button data-do="pastRoute" data-arg="'+index+'" class="route-link">'+esc(host)+'</button><small>'+esc(identity)+'</small></span><span title="'+esc(node)+'">→ '+esc(node)+'</span><strong title="'+(r.up+r.down).toLocaleString()+' B">'+fmt(r.up+r.down)+'<small>↓ '+fmt(r.down)+' · ↑ '+fmt(r.up)+'</small></strong></div>';
  }).join('')+'</div>';
 }
 function drawUsage(){
@@ -208,28 +275,35 @@ function drawUsage(){
  const val=r=>metric==='total'?r.up+r.down:r[metric];
  const list=(d?.rows||[]).slice().sort((a,b)=>val(b)-val(a));
  const selected=list.find(r=>r.id===usageNode);
- usageFilters(d);usageDetails(d,selected);
- const totals=d?.totals?{up:d.totals[0],down:d.totals[1]}:list.reduce((a,r)=>({up:a.up+r.up,down:a.down+r.down}),{up:0,down:0});
- const shown=selected||totals;
+ usageFilters(d);drawUsageChips();usageDetails(d,selected);
+ if(usageNode){
+  list.length=0;
+  if(selected)list.push(selected);
+ }
+ const totals=!usageNode&&d?.totals?{up:d.totals[0],down:d.totals[1]}:list.reduce((a,r)=>({up:a.up+r.up,down:a.down+r.down}),{up:0,down:0});
+ const shown=totals;
  const coverage=$('usageCoverage'),bytes=shown.up+shown.down;
  coverage.hidden=!bytes||!d?.unidentified;
  coverage.title=t('usage_app_hint');
  coverage.textContent=coverage.hidden?'':t('usage_unknown_rate',{rate:(100*d.unidentified/bytes).toFixed(1),amount:fmt(d.unidentified)});
  $('usageRange').setAttribute('aria-label',t('usage_range'));
  $('usageSort').setAttribute('aria-label',t('usage_sort'));
- $('usageCaption').textContent=d?.error?t(d.error==='range'?'usage_invalid':'usage_error'):d?usageStamp(d.start)+' – '+usageStamp(d.end)+' · '+(d.truncated?t('usage_limit'):t('usage_count',{n:list.length})):t('usage_loading');
- $('usageClear').hidden=!selected;
- $('usageClear').textContent=selected?usageName(selected)+' ×':'';
+ $('usageCaption').textContent=d?.error?t(d.error==='range'?'usage_invalid':'usage_error'):d?usageStamp(d.start)+' – '+usageStamp(d.end)+' · '+(!usageNode&&d.truncated?t('usage_limit'):t('usage_count',{n:list.length})):t('usage_loading');
+ $('usageDrill').hidden=!selected||usageBy==='address';
+ $('usageOnlyPick').hidden=!selected;
+ $('usageClear').hidden=!usageNode;
+ $('usageClear').textContent=usageNode?(selected?usageName(selected):usagePickLabel)+' ×':'';
  $('usageClear').title=t('usage_reset');
  $('usageTotals').innerHTML=d?.error?'':['total','down','up'].map(k=>{
   const n=k==='total'?shown.up+shown.down:shown[k];
   return '<div class="usage-'+k+'" title="'+n.toLocaleString()+' B"><small>'+t('usage_'+k)+'</small><strong>'+fmt(n)+'</strong></div>';
  }).join('');
  usagePlot(d);
+
  const pages=Math.max(1,Math.ceil(list.length/usageSize));
  usagePage=Math.max(0,Math.min(usagePage,pages-1));
  const offset=usagePage*usageSize,rows=$('usageRows');
- const label=['usage_'+usageBy,'usage_down','usage_up','usage_total','usage_share'];
+ const label=['usage_'+usageBy,'usage_down','usage_up','usage_total','filtered_share'];
  rows.innerHTML=list.length?'<div class="usage-line usage-cols">'+label.map(k=>'<span>'+t(k)+'</span>').join('')+'</div>'+
   list.slice(offset,offset+usageSize).map((r,i)=>{
    const pct=val(totals)?100*val(r)/val(totals):0;
@@ -245,14 +319,12 @@ function drawUsage(){
 }
 function acceptUsage(m){
  if(m.request!==usageRequest)return;
- if(usageApp&&!m.error&&!m.apps?.some(r=>r.id===usageApp)){usageApp='';resetUsage();return}
- if(usageExit&&!m.error&&!m.exits?.some(r=>r.id===usageExit)){usageExit='';resetUsage();return}
- if(usageNode&&!m.error&&!m.rows.some(r=>r.id===usageNode)){usageNode='';requestUsage();return}
  usageData=m;drawUsage();
 }
 
 function init(){
  initUsage();
+ $('checkService').onchange=()=>{serviceResult=null;showServiceCheck()};
  drawNav();
  if(macDesktop){
    $('envSwitch').closest('article').hidden=true;
@@ -329,8 +401,36 @@ function init(){
  }
  window.addEventListener('resize',()=>{plot();if(page==='connections'&&!chMonCollapsed)drawChannelPlot();});
  dark.onchange=paintTheme;
- document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='f'&&!$('modal').open){e.preventDefault();if(page!=='connections')go('nodes');$(page==='nodes'?'query':'filter').focus()}});
+ $('scroll').addEventListener('scroll',queueNodeWindow,{passive:true});
+ new ResizeObserver(queueNodeWindow).observe($('nodeGrid'));
+ document.addEventListener('keydown',e=>{
+   if($('modal').open)return;
+   if(e.key==='Enter'&&e.target.matches('.node')){e.preventDefault();e.target.click()}
+   if(['Enter',' '].includes(e.key)&&e.target.matches('g[data-do=usageZoom]')){e.preventDefault();click('usageZoom',e.target.dataset.arg)}
+   if(!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='f')return;
+   e.preventDefault();
+   if(page!=='connections')go('nodes');
+   if(page==='connections'&&trafficTab==='channels')setTrafficTab('live');
+   $(page==='nodes'?'query':trafficTab==='live'?'filter':'usageSearch').focus();
+ });
  go('home');applyAppearance();paintTheme();setInterval(clock,1000);
+}
+let trafficTab='history';
+function setTrafficTab(next){
+ if(!['history','live','channels'].includes(next))return;
+ trafficTab=next;
+ for(const el of $('trafficTabs').children)el.setAttribute('aria-pressed',String(el.dataset.arg===next));
+ $('usageCard').hidden=next!=='history';
+ $('connLive').hidden=next!=='live';
+ $('chMonCard').hidden=next!=='channels';
+ if(page==='connections'){
+   $('scroll').scrollTop=0;
+   if(next==='live')drawConnections();
+   if(next==='channels')drawChannelMonitor();
+   if(next!=='live')stopDetails();
+   if(next==='history')drawUsage();
+   refreshTraffic();
+ }
 }
 function go(next){
  if(!nav.includes(next))return;
@@ -342,8 +442,8 @@ function go(next){
  if(page==='nodes'){drawChannels();drawNodes();}
  if(page==='rules'){fillActionSelect();drawBypass();drawRules();}
  if(page==='apps')drawApps();
- if(page==='connections'){drawChannelMonitor();drawConnections();drawUsage();requestUsage();}
- if(page==='clinic'){drawClinic();drawIncidents();send('incidents');}
+ if(page==='connections')setTrafficTab(trafficTab);
+ if(page==='clinic'){showServiceCheck();drawClinic();drawIncidents();send('incidents');}
  if(page==='home')plot();
 }
 function paintTheme(){
@@ -379,6 +479,7 @@ function applyAppearance(){
  const a={...defaultAppearance(),...(state.appearance||{})};
  setLanguage(a.lang);
  applyStaticI18n();
+ if(macDesktop||navigator.platform?.startsWith('Mac'))$('query').placeholder=$('query').placeholder.replace('Ctrl + F','⌘ F');
  drawNav();
  for(const id of ['headerLang','langMode'])$(id).value=getLang();
  for(const option of $('autoRegion').options)if(option.value)option.textContent=regionLabel(option.value);
@@ -443,7 +544,7 @@ function toast(message,error=false){
  $('toast').classList.toggle('bad',error);toastTimer=setTimeout(()=>$('toast').hidden=true,3800);
 }
 function drawLogs(){
- const lines=logs.map(l=>'<div class="item"><time>'+esc(l.time)+'</time><span class="tag '+(l.kind==='error'?'error':'')+'">'+(l.kind==='error'?t('log_err'):t('log_info'))+'</span><span>'+esc(l.message)+'</span></div>');
+ const lines=logs.map(l=>'<div class="item"><time>'+esc(l.time)+'</time><span class="tag '+(l.kind==='error'?'error':'')+'">'+(l.kind==='error'?t('log_err'):t('log_info'))+'</span><span>'+esc(l.translations?.[getLang()]??l.message)+'</span></div>');
  $('last').innerHTML=lines.slice(0,3).join('')||'<p>'+t('no_logs')+'</p>';
  $('logList').innerHTML=lines.join('')||'<p>'+t('no_logs')+'</p>';
 }
@@ -617,7 +718,7 @@ function drawPolicyBar(){
 }
 function stats(sample){
  data=sample;
- if(page==='connections'&&!pause&&!document.hidden&&Date.now()>=usageNext)requestUsage();
+ if(Date.now()>=usageNext)refreshTraffic();
  const native=sample.native, panel=$('nativeMetrics');
  panel.hidden=!native;
  if(native){
@@ -666,7 +767,8 @@ function stats(sample){
  plot();
  if(page==='nodes')updateChannelCardBadges();
  if(Array.isArray(sample.incidents)){incidentsList=sample.incidents;if(page==='clinic')drawIncidents();}
- if(page==='connections'&&!pause){drawChannelMonitor();drawConnections();}
+ if(page==='connections'&&trafficTab==='channels')drawChannelMonitor();
+ if(page==='connections'&&trafficTab==='live'&&!pause)drawConnections();
 }
 function drawPowerDial(on,busy=false){
  const ringStroke=on?'#34d399':'currentColor';
@@ -714,12 +816,12 @@ function handleTrayAction(m){
  if(state.busy)return;
  if(act==='selectNode'){
   const idx=Number(m.index);
-  if(Number.isInteger(idx)&&idx>=0&&idx<state.nodes.length)send('select',{i:idx});
+  if(Number.isInteger(idx)&&idx>=0&&idx<state.nodes.length)selectInScope({i:idx},'');
   return;
  }
  if(act==='pickFastest'){
   const best=state.nodes.map((n,i)=>({...n,i,d:state.delays[i]})).filter(n=>n.d>0).sort((a,b)=>nodeScore(a)-nodeScore(b))[0];
-  if(best)send('select',{i:best.i});
+  if(best)selectInScope({strategy:'smart'},'');
   else if(state.nodes.length)send('speed',{});
   return;
  }
@@ -825,6 +927,8 @@ function render(){
  const upstream=s.upstream==='系统直连'?t('system_direct'):s.upstream;
  $('route').textContent=(follow?(upstream?t('upstream')+' · '+upstream+(s.bypassCount?' · '+t('exceptions',{n:s.bypassCount}):''):modeDesc('follow')):modeTitle(s.mode)+' / '+(s.health||t('by_rules')))+(s.portShifted?' · '+t('shifted',{port:s.port}):'');
  $('route').title=$('route').textContent;
+ $('effectiveMode').innerHTML=[[t('ports_active'),s.running],[t('mode_system'),s.systemActive],[t('mode_tun'),s.running&&s.mode==='tun']].map(([name,on])=>'<span class="tag '+(on?'green':'')+'">'+esc(name)+' · '+t(on?'state_on':'dns_off')+'</span>').join('');
+ if(page==='clinic')showServiceCheck();
  $('local').innerHTML=icon('settings',15)+'127.0.0.1:'+(s.port||s.preferredPort||7890);
  $('local').title=t('ports_title');
  $('local').setAttribute('aria-label',t('ports_edit')+' · '+$('local').textContent);
@@ -1072,7 +1176,15 @@ function regionChoices(){
  el.replaceChildren(new Option(t('nodes_all_regions'),''),...choices.map(([code,label])=>new Option(label,code)));
  el.value=value;
 }
+function probeHost(){
+ try{return new URL(state.target).hostname}catch{return ''}
+}
 function probeView(i){
+ const result=probeResult(i),at=state.probeTimes?.[i];
+ if(at)result.title=[result.title,probeHost(),new Date(at*1000).toLocaleString(document.documentElement.lang)].filter(Boolean).join(' · ');
+ return result;
+}
+function probeResult(i){
  const d=state.delays[i],issue=state.probeIssues?.[i];
  if(d>0)return {tone:'ok',text:d+' ms',title:t('probe_ok')};
  if(d!==-1)return {tone:'idle',text:'',title:''};
@@ -1116,6 +1228,7 @@ function probeRate(h){
 }
 function updateDelay(m){
  state.delays[m.index]=m.delay;
+ (state.probeTimes??={})[m.index]=m.at;
  state.probeIssues??={};
  if(m.issue)state.probeIssues[m.index]=m.issue;
  else delete state.probeIssues[m.index];
@@ -1180,9 +1293,48 @@ function nodeScore(n){
  if(!(n.d>0))return 1e9;
  return h?Math.floor((3*n.d+(h.avg||n.d))/4)+(h.jitter||0)+h.loss*20:n.d;
 }
+let nodeWindow=null,nodeFrame=0;
+function queueNodeWindow(){
+ if(!nodeWindow||page!=='nodes'||nodeFrame)return;
+ nodeFrame=requestAnimationFrame(()=>{nodeFrame=0;if(page==='nodes'&&nodeWindow)paintNodeWindow()});
+}
+function paintNodeWindow(){
+ const view=nodeWindow,grid=$('nodeGrid'),scroll=$('scroll');
+ const large=view.list.length>96;
+ let start=0,end=view.list.length,top=0,bottom=0;
+ if(large){
+   const gap=compactNodes?10:13,step=(compactNodes?110:150)+gap;
+   const cols=Math.max(1,Math.floor((grid.clientWidth+gap)/((compactNodes?228:254)+gap)));
+   const offset=scroll.getBoundingClientRect().top-grid.getBoundingClientRect().top;
+   const rows=Math.ceil(view.list.length/cols);
+   const first=Math.max(0,Math.min(rows-1,Math.floor(offset/step)-2));
+   const last=Math.min(rows,Math.max(first+1,Math.ceil((offset+scroll.clientHeight)/step)+2));
+   start=first*cols;end=Math.min(last*cols,end);top=first*step;bottom=(rows-last)*step;
+ }
+ if(view.start===start&&view.end===end&&view.top===top&&view.bottom===bottom)return;
+ Object.assign(view,{start,end,top,bottom});
+ const focused=document.activeElement,card=focused?.closest('.node');
+ grid.classList.toggle('windowed',large);
+ grid.style.paddingTop=top+'px';grid.style.paddingBottom=bottom+'px';
+ grid.innerHTML=view.list.slice(start,end).map(view.card).join('')||empty('nodes',state.nodes.length?t('nodes_empty_match'):t('nodes_empty_none'),t('nodes_empty_note'),'<button data-page="subs" class="primary">'+t('nodes_go_subs')+'</button>');
+ if(card){
+   const next=grid.querySelector('[data-select-node="'+card.dataset.selectNode+'"]');
+   (focused===card?next:next?.querySelector('[data-do="'+focused.dataset.do+'"]'))?.focus({preventScroll:true});
+ }
+}
+function selectInScope(opts,group=activeGroup){
+ if(state.busy)return;
+ const ch=group&&(state.channels||[]).find(c=>c.id===group);
+ if(group&&!ch)return;
+ const scope={revision:state.routeRevision,scope:ch?'channel':'main',id:ch?ch.id:''};
+ const dispatch=()=>send('select',{...scope,...opts});
+ if(ch&&ch.enabled&&ch.exit?.startsWith('REGION:')&&Number.isInteger(opts.i)){
+   modal(t('pin_node'),'<p>'+esc(t('replace_policy',{name:chDisplayName(ch),policy:actionLabel(ch.exit),node:state.nodes[opts.i].name}))+'</p>',dispatch);
+ }else dispatch();
+}
 function drawNodes(){
  const list=filtered();
- const scoped=$('speedArea').value||$('query').value.trim();
+ const scoped=activeGroup||$('speedArea').value||$('query').value.trim();
  const probe=$('speedButton');
  const label=state.testing?t('nodes_probe_stop'):!list.length?t('nodes_probe_empty'):scoped?t('nodes_probe_scope',{n:list.length}):t('nodes_probe_all',{n:list.length});
  probe.setAttribute('aria-label',label);
@@ -1198,11 +1350,29 @@ function drawNodes(){
  drawRegionChips();
  updateProbeBar();
  const activeCh=activeGroup?(state.channels||[]).find(c=>c.id===activeGroup):null;
- $('nodeCount').textContent=state.testing?progressText():(activeCh?t('grp_pick_summary',{name:chDisplayName(activeCh),shown:list.length,total:state.nodes.length}):t('nodes_summary',{shown:list.length,total:state.nodes.length}));
+ $('nodeCount').textContent=state.testing?progressText():t('nodes_select',{shown:list.length,total:state.nodes.length});
+ const target=activeCh?chDisplayName(activeCh):t('main_node');
+ const chosen=activeCh?(activeCh.enabled?(activeCh.exit?.startsWith('REGION:')?state.regionChoices?.[activeCh.id]:/^N[0-9]+$/.test(activeCh.exit)?Number(activeCh.exit.slice(1)):null):null):(state.preferred??state.active);
+ const proxyOn=state.running&&state.mode!=='follow';
+ $('selectionTarget').textContent=target;
+ const route=activeCh?(activeCh.enabled?actionLabel(activeCh.exit):t('grp_follow')):'';
+ const labelNode=Number.isInteger(chosen)?state.nodes[chosen]?.name:'';
+ $('selectionRoute').textContent=[route,(!activeCh||activeCh.exit?.startsWith('REGION:'))&&labelNode,
+   !proxyOn&&t('save_only'),!activeCh&&proxyOn&&state.active!==chosen&&state.nodes[state.active]&&t('temporary',{name:state.nodes[state.active].name})].filter(Boolean).join(' · ');
+ $('undoSelection').hidden=!state.canUndo;
+ $('startSaved').hidden=proxyOn||!state.nodes.length;
+ $('startSaved').textContent=t(state.running?'switch_local':'start_saved');
+ $('fastButton').textContent=t('smart');
+ $('fastButton').title=t('choose_target',{name:target})+' · '+t('smart_note');
+ $('fastButton').setAttribute('aria-label',t('choose_target',{name:target}));
+ $('fastButton').disabled=state.busy||!list.length;
+ $('probeTarget').textContent=probeHost();
  const grid=$('nodeGrid');
  grid.classList.toggle('compact',compactNodes);
- grid.innerHTML=list.map(n=>{
-    const selected=activeCh?(!!activeCh.enabled&&activeCh.exit==='N'+n.i):(n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY');
+ nodeWindow={list,card:n=>{
+    const selected=chosen===n.i||(!activeCh&&proxyOn&&state.default==='PROXY'&&n.i===state.active);
+    const badge=!proxyOn?'preferred':activeCh?'grp_node_active':
+      state.default!=='PROXY'||n.i!==state.active?'preferred':n.i===chosen?'nodes_active':'fallback_badge';
     const h=(state.nodeHealth||{})[String(n.i)];
     const result=probeView(n.i);
     const stab=probeRate(h);
@@ -1211,12 +1381,13 @@ function drawNodes(){
     const tools='<span class="node-tools"><button type="button" class="mini-icon '+(n.pinned?'pinned':'')+'" data-do="pin" data-i="'+n.i+'" title="'+esc(pinTitle)+'" aria-label="'+esc(pinTitle)+'">'+icon('star',14)+'</button><button type="button" class="mini-icon" data-do="rename" data-i="'+n.i+'" title="'+esc(t('nodes_rename'))+'" aria-label="'+esc(t('nodes_rename'))+'">'+icon('edit',14)+'</button><button type="button" class="mini-icon danger" data-do="remove" data-i="'+n.i+'" title="'+esc(t('nodes_remove'))+'" aria-label="'+esc(t('nodes_remove'))+'">'+icon('trash',14)+'</button></span>';
     const showRustWarn=(state.engine==='rust'||state.rustOnly)&&n.rustIssue;
     const rustWarn=showRustWarn?('<small class="rust-warning">'+(n.rustIssue.startsWith('Rust')?'':'Rust · ')+esc(n.rustIssue)+'</small>'):'';
-    return '<article class="node '+(selected?'selected':'')+(n.pinned?' pinned':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
-      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+(activeCh?t('grp_node_active'):t('nodes_active'))+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d,result.tone)+'</span><span id="nodeDelay'+n.i+'" class="delay-pill '+result.tone+'" title="'+esc(result.title)+'">'+esc(result.text)+'</span>'+testButton+'</span></div>'
+    return '<article tabindex="0" class="node '+(selected?'selected':'')+(n.pinned?' pinned':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
+      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+t(badge)+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(state.delays[n.i],result.tone)+'</span><span id="nodeDelay'+n.i+'" class="delay-pill '+result.tone+'" title="'+esc(result.title)+'">'+esc(result.text)+'</span>'+testButton+'</span></div>'
       +'<div class="row node-title-row"><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3>'+tools+'</div>'
       +'<div class="node-meta"><span class="small">'+esc(n.server)+':'+n.port+'</span>'+rustWarn+'</div>'
       +'</article>';
- }).join('')||empty('nodes',state.nodes.length?t('nodes_empty_match'):t('nodes_empty_none'),t('nodes_empty_note'),'<button data-page="subs" class="primary">'+t('nodes_go_subs')+'</button>');
+ }};
+ paintNodeWindow();
 }
 function connRuleTarget(r,group){
  if(group){
@@ -1249,10 +1420,12 @@ function drawClinic(){
   el.innerHTML='<p class="gp-hint">'+esc(t('clinic_idle'))+'</p>';
   return;
  }
- const r=clinicReport,v={...r.verdict};
+ const r=clinicReport,labels=r.translations?.[getLang()],v={...r.verdict};
+ if(labels){v.title=labels.title;v.summary=labels.summary;}
  if(v.code==='ai_region_hk'){v.title=t('ai_title');v.summary=t('ai_summary');}
- const acts=(v.actions||[]).map((a,idx)=>'<button type="button" class="'+(idx===0?'primary':'')+'" data-do="clinicAct" data-arg="'+idx+'">'+esc(a.kind==='ai_smart'?t('ai_fix'):a.label)+'</button>').join('');
- const steps=(r.steps||[]).map(st=>{
+ const acts=(v.actions||[]).map((a,idx)=>'<button type="button" class="'+(idx===0?'primary':'')+'" data-do="clinicAct" data-arg="'+idx+'">'+esc(a.kind==='ai_smart'?t('ai_fix'):(labels?.actions[idx]??a.label))+'</button>').join('');
+ const steps=(r.steps||[]).map((step,idx)=>{
+  const st={...step,...labels?.steps[idx]};
   const cls=st.ok?'ok':(st.status==='warn'?'warn':'error');
   const alts=Array.isArray(st.items)?'<div class="clinic-alts">'+st.items.map(it=>'<span class="tag '+(it.ok?'green':'bad-tag')+'">'+esc(it.name)+(it.ok?' · '+it.ms+' ms':' · '+t('probe_fail'))+'</span>').join('')+'</div>':'';
   return '<div class="clinic-step '+cls+'"><div class="clinic-step-head"><i class="clinic-dot"></i><span>'+esc(st.title)+'</span>'+(st.ms?'<span class="right small">'+st.ms+' ms</span>':'')+'</div><p>'+esc(st.detail)+'</p>'+alts+'</div>';
@@ -1287,6 +1460,40 @@ function drawBypass(){
  const shown=all.map((v,i)=>[v,i]).filter(([v])=>!q||v.toLowerCase().includes(q));
  list.innerHTML=shown.map(([v,i])=>'<div class="bypass-row"><code>'+esc(v)+'</code><button type="button" class="bypass-del" data-do="bypassDel" data-i="'+i+'" title="'+esc(t('bypass_del'))+'" aria-label="'+esc(t('bypass_del'))+'">✕</button></div>').join('')||'<p class="bypass-empty">'+t('bypass_empty')+'</p>';
 }
+let visibleConnections=[],serviceResult=null,serviceChecking=false;
+function showRoute(row,past){
+ if(!row)return;
+ const node=past?usageName({id:row.exit,name:row.node},'node'):row.out;
+ const hits=(row.channels||[]).map(id=>state.channels.find(c=>c.id===id)).filter(Boolean);
+ const group=hits.find(c=>c.enabled);
+ const app=row.app&&row.app!=='未识别'?row.app:t('usage_no_app');
+ const service=usageName({id:row.service,name:row.label||chDisplayName(state.channels.find(c=>c.preset===row.service))||({codex:'Codex',googleai:'Google AI'})[row.service]},'service');
+ const item=(name,value)=>'<div><small>'+esc(t(name))+'</small><strong>'+esc(value||'—')+'</strong></div>';
+ const rule=[row.rule,row.ruleIndex?'#'+row.ruleIndex:'',row.policy?t('route_'+row.policy):''].filter(Boolean).join(' · ');
+ const changed=row.fallback==null?t('not_recorded'):row.fallback?t('state_on'):t('dns_off');
+ const body=item('usage_apps',app)+item('usage_services',service)+item('conn_col_dest',past?row.host||t('usage_hidden'):row.dest)+
+   item('conn_col_rule',past?t('not_recorded'):rule||t('not_recorded'))+item('initial_exit',row.requested||t('not_recorded'))+
+   item('actual_exit',node)+item('fallback_badge',changed);
+ const resolved=state.regionChoices?.[group?.id];
+ const preview=group?[chDisplayName(group),actionLabel(group.exit),
+   Number.isInteger(resolved)&&state.nodes[resolved]?.name].filter(Boolean).join(' · '):t('no_override');
+ const note=row.host?'<p>'+esc(t('preview_note'))+'</p>'+item('current_preview',preview)+
+   (hits.length>1?item('also_matches',hits.map(chDisplayName).join(' · ')):'')+
+   (group?'<button class="bare" data-do="reviewGroup" data-arg="'+esc(group.id)+'">'+t('review_group')+'</button>':''):'';
+ modal(t('why_route'),'<div class="route-path">'+body+note+'</div>');
+}
+function showServiceCheck(){
+ const el=$('serviceResult'),r=serviceResult;
+ $('checkServiceBtn').disabled=serviceChecking;
+ $('checkService').disabled=serviceChecking;
+ if(serviceChecking){el.textContent=t('clinic_running');return}
+ if(!r){el.textContent=t(state.running?'service_ready':'service_stopped');return}
+ const name=$('checkService').querySelector('option[value="'+r.service+'"]')?.textContent;
+ const code=r.status;
+ const result=code?(code===401?'auth':code===403?'forbidden':code===429?'limit':code>=500?'server':'reached'):
+  ['busy','stopped','changed'].includes(r.reason)?r.reason:r.reason==='timeout'?'timeout':r.stage==='tls'?'tls':'offline';
+ el.textContent=[name,code?'HTTP '+code:'',r.ms?r.ms+' ms':'',t('service_'+result)].filter(Boolean).join(' · ');
+}
 function drawConnections(){
  const snap=frozen||data;
  const group=$('group').checked,q=$('filter').value.toLowerCase();
@@ -1312,14 +1519,15 @@ function drawConnections(){
  }
  $('connHint').textContent=t('conn_hint',{n:list.length})+(pause?' '+t('sub_auto_off'):'')+(snap.restricted?' '+t('conn_restricted'):'');
  $('columns').innerHTML='<tr>'+(group?[t('conn_col_proc'),t('conn_col_count'),t('conn_col_up'),t('conn_col_down'),t('conn_col_act')]:[t('conn_col_proc'),t('conn_col_dest'),t('conn_col_proto'),t('conn_col_exit'),t('conn_col_rule'),t('conn_col_up'),t('conn_col_down'),t('conn_col_act')]).map(v=>'<th>'+v+'</th>').join('')+'</tr>';
- $('connectionsList').innerHTML=list.map(r=>{
+ visibleConnections=list;
+ $('connectionsList').innerHTML=list.map((r,index)=>{
    if(group){
      return '<tr><td class="cell-clip" title="'+esc(r.app)+'">'+esc(r.app)+'</td><td class="cell-num">'+esc(r.count)+'</td><td class="cell-num">'+esc(fmt(r.up))+'</td><td class="cell-num">'+esc(fmt(r.down))+'</td><td class="cell-fit">'+quickBtns(connRuleTarget(r,group))+'</td></tr>';
    }
    const netCls=String(r.net||'').toUpperCase()==='UDP'?'tag amber':'tag';
    const outUp=String(r.out||'').toUpperCase();
    const outCls=outUp==='DIRECT'?'tag green':outUp==='REJECT'||outUp==='BLOCK'?'tag bad-tag':'tag route-node';
-   return '<tr><td class="cell-clip" title="'+esc(r.app)+'">'+esc(r.app)+'</td><td class="cell-clip" title="'+esc(r.dest)+'">'+esc(r.dest)+'</td><td class="cell-fit"><span class="'+netCls+'">'+esc(r.net)+'</span></td><td class="cell-fit"><span class="'+outCls+'">'+esc(r.out)+'</span></td><td class="cell-clip" title="'+esc(r.rule)+'">'+esc(r.rule)+'</td><td class="cell-num">'+esc(fmt(r.up))+'</td><td class="cell-num">'+esc(fmt(r.down))+'</td><td class="cell-fit">'+quickBtns(connRuleTarget(r,group))+'</td></tr>';
+   return '<tr><td class="cell-clip" title="'+esc(r.app)+'">'+esc(r.app)+'</td><td class="cell-clip" title="'+esc(r.dest)+'"><button class="route-link" data-do="liveRoute" data-arg="'+index+'" title="'+esc(t('why_route'))+'">'+esc(r.dest)+'</button></td><td class="cell-fit"><span class="'+netCls+'">'+esc(r.net)+'</span></td><td class="cell-fit"><span class="'+outCls+'">'+esc(r.out)+'</span></td><td class="cell-clip" title="'+esc(r.rule)+'">'+esc(r.rule)+'</td><td class="cell-num">'+esc(fmt(r.up))+'</td><td class="cell-num">'+esc(fmt(r.down))+'</td><td class="cell-fit">'+quickBtns(connRuleTarget(r,group))+'</td></tr>';
  }).join('');
  $('noConnections').innerHTML=list.length?'':empty('connections',t('conn_empty_title'),t('conn_empty_note'));
 }
@@ -1433,11 +1641,27 @@ function click(op,i){
  case 'toggle':if(!state.busy)state.running?send('stop'):choose(state.mode);break;
  case 'mode':
    modal(t('hero_mode'),Object.entries(modes).map(([k,glyph])=>btn('choose',icon(glyph)+'<span>'+modeTitle(k)+'<small>'+modeDesc(k)+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
- case 'usageBy':
-   if(i!==usageBy){usageBy=i;prefSet('hw_usage_by',i);$('usageSearch').value='';if(i==='node')usageExit='';if(i==='app')usageApp='';resetUsage()}
-   break;
+ case 'serviceCheck':
+   if(!state.running){serviceResult=null;showServiceCheck();break}
+   serviceChecking=true;showServiceCheck();send('serviceCheck',{service:$('checkService').value});break;
+ case 'reviewGroup':$('modal').close();click('pickGroup',i);go('nodes');break;
+ case 'pastRoute':showRoute(usageData?.details?.[Number(i)],true);break;
+ case 'liveRoute':showRoute(visibleConnections[Number(i)],false);break;
+ case 'liveConnections':trafficTab='live';go('connections');break;
+ case 'trafficTab':setTrafficTab(i);break;
+ case 'usageZoom':zoomUsage(Number(i));break;
+ case 'usageBack':if(usageZoomBack){const prev=usageZoomBack;usageZoomBack=null;setUsagePeriod(prev.range,prev.window)}break;
+ case 'usageOnlyPick':scopePickedRow();resetUsage();break;
+ case 'usageDrill':changeDimension('address');break;
+ case 'usageDrop':clearUsageScope(i);break;
+ case 'usageReset':clearUsageScope();break;
+ case 'usageBy':changeDimension(i);break;
  case 'usageApply':applyUsage();break;
- case 'usageClear':case 'usagePick':usageNode=op==='usageClear'||usageNode===i?'':i;requestUsage();break;
+ case 'usageClear':case 'usagePick':{
+   usageNode=op==='usageClear'||usageNode===i?'':i;
+   const row=usageData?.rows.find(r=>r.id===usageNode);
+   usagePickLabel=row?usageName(row):'';refreshUsage();break;
+ }
  case 'usageNext':case 'usagePrev':usagePage+=op==='usageNext'?1:-1;drawUsage();break;
  case 'portDialog':openPortDialog();break;
  case 'portReset':$('editPort').value='7890';validatePortDialog();$('editPort').select();break;
@@ -1548,14 +1772,14 @@ function click(op,i){
  case 'filterByCh':{
    const cid=String(i||selectedMonCh||'');
    connFilterCh=(connFilterCh===cid)?'':cid;
-   drawChannelMonitor();drawConnections();break;
+   drawChannelMonitor();setTrafficTab('live');break;
  }
  case 'clearChFilter':connFilterCh='';drawChannelMonitor();drawConnections();break;
- case 'openChannelsCfg':channelsCollapsed=false;prefSet('hw_ch_collapsed','0');go('nodes');break;
+ case 'openChannelsCfg':activeGroup=selectedMonCh;prefSet('hw_active_grp',activeGroup);channelsCollapsed=false;prefSet('hw_ch_collapsed','0');go('nodes');break;
  case 'inspectChannel':
    selectedMonCh=String(i||'');prefSet('hw_ch_mon_sel',selectedMonCh);
    chMonCollapsed=false;prefSet('hw_ch_chart_collapsed','0');
-   go('connections');break;
+   trafficTab='channels';go('connections');break;
  case 'quickPolicy':{
    if(state.busy||state.mode==='follow')break;
    const next=String(i||'');
@@ -1567,7 +1791,7 @@ function click(op,i){
  case 'speed':{
    if(state.testing){send('speed',{cancel:true});break}
    const region=$('speedArea').value;
-   send('speed',region||$('query').value.trim()?{region,indices:filtered().map(n=>n.i)}:{});
+   send('speed',activeGroup||region||$('query').value.trim()?{region,indices:filtered().map(n=>n.i)}:{});
    break;
  }
  case 'restore':case 'importSystem':case 'geoUpdate':send(op);break;
@@ -1584,8 +1808,8 @@ function click(op,i){
  case 'rsAuto':send('ruleSource',{action:'auto',id:i});break;
  case 'rsRefresh':send('ruleSource',{action:'refresh',id:i});break;
  case 'rsRemove':modal(t('rs_remove'),'<p>'+t('rs_remove_note')+'</p>',()=>send('ruleSource',{action:'remove',id:i}));break;
- case 'rotate':send('rotate',{scope:'main'});break;
- case 'rotateChannel':send('rotate',{scope:'channel',id:i});break;
+ case 'rotate':send('rotate',{scope:'main',revision:state.routeRevision});break;
+ case 'rotateChannel':send('rotate',{scope:'channel',id:i,revision:state.routeRevision});break;
  case 'diagnose':
    modal(t('hero_diag'),'<p>'+t('diag_wait')+'</p>');
    send('diagnose');break;
@@ -1593,7 +1817,7 @@ function click(op,i){
    $('modal').close();
    if(i==='start')choose(state.mode);
    else if(i==='restore')send('restore');
-   else if(i==='rotate')send('rotate',{scope:'main'});
+   else if(i==='rotate')send('rotate',{scope:'main',revision:state.routeRevision});
    else if(i==='speed')click('speed');
    else if(i==='preset_cn')send('rulePreset',{preset:'cn_smart'});
    else if(i==='go_subs')go('subs');
@@ -1616,13 +1840,17 @@ function click(op,i){
  case 'clinicAct':{
    const act=((clinicReport&&clinicReport.verdict&&clinicReport.verdict.actions)||[])[Number(i)];
    if(!act)break;
+   if(clinicReport.revision!=null&&clinicReport.revision!==state.routeRevision){toast(t('service_changed'),true);break}
    if(act.kind==='ai_smart'){send('channel',{action:'aiSmart',id:act.id||'ai'});}
    else if(act.kind==='switch_node'){send('select',{i:Number(act.index)});toast(t('node_changed'));}
    else if(act.kind==='bind_node'){send('quickRule',{action:'N'+act.index,target:act.host});toast(act.host+' · '+t('node_changed'));}
    else if(act.kind==='rule_proxy'){send('quickRule',{action:'PROXY',target:act.host});toast(act.host+' · '+actTitle('PROXY'));}
    else if(act.kind==='rule_direct'){send('quickRule',{action:'DIRECT',target:act.host});toast(act.host+' · '+actTitle('DIRECT'));}
    else if(act.kind==='remove_bypass'){send('bypass',{action:'remove',value:act.value});toast(t('bypass_removed'));}
-   else if(act.kind==='rotate_ip'){send('rotate',{scope:'main'});}
+   else if(act.kind==='rotate_ip'){
+     const id=clinicReport.steps.find(st=>st.id==='routing')?.channel;
+     send('rotate',{scope:id?'channel':'main',id,revision:state.routeRevision});
+   }
    else if(act.kind==='preset_cn'){ruleDirty=false;send('rulePreset',{preset:'cn_smart'});}
    else if(act.kind==='start_system'){choose('system');}
    else if(act.kind==='resume'){send('resume');}
@@ -1685,11 +1913,18 @@ function click(op,i){
    const t=((state.appHost||{}).tools||[]).find(x=>x.id===i);if(!t)break;
    send('appHost',{action:'tool',id:t.id,enabled:!t.enabled});break;
  }
- case 'fast':{
-   const n=filtered().filter(n=>n.d>0).sort((a,b)=>nodeScore(a)-nodeScore(b))[0];
-   if(n)send('select',{i:n.i});else toast(t('need_test'),true);break;
+ case 'fast':case 'lowest':{
+   const indices=filtered().filter(n=>n.d>0).map(n=>n.i);
+   if(!indices.length)return toast(t('need_test'),true);
+   selectInScope({indices,strategy:op==='fast'?'smart':'latency'});break;
  }
- case 'select':case 'refresh':case 'pin':send(op,{i});break;
+ case 'select':selectInScope({i},'');break;
+ case 'undoSelection':send('undoSelection',{revision:state.routeRevision});break;
+ case 'startSaved':
+   if(state.running&&state.mode==='follow')modal(t('switch_local'),'<p>'+esc(t('switch_local_note'))+'</p>',()=>choose('local'));
+   else if(!state.running)choose('local');
+   break;
+ case 'refresh':case 'pin':send(op,{i});break;
  case 'checkUpdate':
   if($('updateStatus'))$('updateStatus').textContent=t('set_update_checking');
   send('checkUpdate');break;
@@ -1705,7 +1940,7 @@ function click(op,i){
  case 'file':$('file').click();break;
  case 'source':send('source',{i,auto:!state.sources[i].auto});break;
  case 'forget':modal(t('sub_remove'),'<p>'+t('sub_remove_hint')+'</p>',()=>send('source',{i,remove:true}));break;
- case 'pause':pause=!pause;if(pause)stopDetails();else requestUsage();frozen=pause?data:null;$('pause').textContent=pause?t('conn_resume'):t('conn_pause');drawConnections();break;
+ case 'pause':pause=!pause;if(pause)stopDetails();else refreshTraffic();frozen=pause?data:null;$('pause').textContent=pause?t('conn_resume'):t('conn_pause');drawConnections();break;
  case 'clear':logs=[];drawLogs();break;
  case 'addRule':
    if(!$('pattern').value.trim())return toast(t('domain_required'),true);
@@ -1773,7 +2008,7 @@ function click(op,i){
  }
 }
 document.addEventListener('click',e=>{
- const b=e.target.closest('button');
+ const b=e.target.closest('button,g[data-do=usageZoom]');
  if(b){
   if(b.disabled)return;
   if(b.dataset.page)go(b.dataset.page);
@@ -1786,11 +2021,7 @@ document.addEventListener('click',e=>{
  const card=e.target.closest('.node[data-select-node]');
  if(card&&!state.busy){
   const idx=Number(card.dataset.selectNode);
-  if(activeGroup&&(state.channels||[]).some(c=>c.id===activeGroup)){
-    send('channel',{action:'update',id:activeGroup,exit:'N'+idx,enabled:true});
-  }else{
-    click('select',idx);
-  }
+  selectInScope({i:idx});
  }
 });
 function checkView(){
@@ -1851,6 +2082,7 @@ function checkView(){
  state.appearance={...defaultAppearance(),lang:'en'};applyAppearance();paintTheme();
  if(getLang()!=='en'||$('headerLang').value!=='en'||$('langMode').value!=='en')throw Error('i18n en');
  state.appearance=defaultAppearance();applyAppearance();paintTheme();
+ trafficTab='channels';
  const prevChs=state.channels,prevChCol=chMonCollapsed,prevChSel=selectedMonCh,prevChFilt=connFilterCh;
  chMonCollapsed=false;selectedMonCh='gemini';connFilterCh='';
  state={...state,channels:[
@@ -1881,6 +2113,7 @@ function checkView(){
  drawClinic();drawIncidents();
  if($('clinicResult').querySelectorAll('.clinic-step').length!==2||!$('incidentList').querySelector('.inc-row')||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('clinic layout');
  clinicReport=null;incidentsList=[];drawClinic();drawIncidents();
+ trafficTab='history';
  const savedAi={state,activeGroup,channelsCollapsed};
  channelsCollapsed=false;
  for(const lang of Object.keys(LANGUAGES))for(const theme of ['light','dark']){
@@ -1912,6 +2145,12 @@ function checkView(){
    if(rate(0).textContent!=='70%')throw Error('probe rate update');
    if(!$('heroDelay').classList.contains('ok')||state.probeIssues[0]||$('nodeDelay0').title!==t('probe_ok'))throw Error('probe recovery');
    go('connections');
+   for(const tab of ['live','channels','history']){
+     setTrafficTab(tab);
+     if(overflow($('scroll'))||overflow($('trafficTabs'))||
+        [$('connLive'),$('chMonCard'),$('usageCard')].filter(el=>!el.hidden).length!==1)
+       throw Error('traffic tabs '+tab+lang+theme);
+   }
    const oldUsage=usageData,oldPick=usageNode,oldBy=usageBy,graph=$('usageGraph').checked;
    usageData={rows:[{id:'test',name:'Long node '.repeat(12),up:12000,down:6800000}],points:[[0,0],[12000,6800000]],step:30,start:0,end:60};
    usageNode='test';
@@ -1921,7 +2160,10 @@ function checkView(){
     $('usageGraph').checked=true;drawUsage();
     if($('usageDetails').hidden||overflow($('usageDetails'))||overflow($('usageCard')))throw Error('destination details '+lang+theme+usageBy);
    }
-   if(!$('usageChart').querySelector('svg')||overflow($('usageCard'))||overflow($('usageRows')))throw Error('traffic chart '+lang+theme);
+   showRoute(usageData.details[0],true);
+   if(!$('modalBody').textContent.includes(t('not_recorded'))||overflow($('modalBody')))throw Error('history route '+lang+theme);
+   $('modal').close();
+   if(!$('usageChart').querySelector('g[data-do=usageZoom]')||overflow($('usageCard'))||overflow($('usageRows')))throw Error('traffic chart '+lang+theme);
    $('usageGraph').checked=false;drawUsage();
    if(!$('usageChart').hidden||!$('usageRows').querySelector('button'))throw Error('traffic list');
    $('usageGraph').checked=graph;usageNode=oldPick;usageBy=oldBy;usageData=oldUsage;drawUsage();
@@ -1977,17 +2219,19 @@ host?.addEventListener('message',({data:m})=>{
  if(m.trayAction)handleTrayAction(m);
  switch(m.event){
  case 'state':
-   if(page==='connections'&&state.running&&!m.running&&!pause)requestUsage();
+   if(page==='connections'&&state.running&&!m.running)refreshTraffic();
+   if(state.started!==m.started||state.routeRevision!==m.routeRevision)serviceResult=null;
    state=m;render();
    if(testing&&!window.checkScheduled){window.checkScheduled=true;setTimeout(checkView,650)}
    break;
+ case 'serviceCheck':serviceChecking=false;serviceResult=m;showServiceCheck();break;
  case 'usage':acceptUsage(m);break;
  case 'stats':stats(m);break;
  case 'wallpaper':wallpaperUri=m.data||'';applyAppearance();break;
  case 'delay':updateDelay(m);break;
  case 'notice':
    logs.unshift(m);logs.length=Math.min(logs.length,300);drawLogs();
-   if(!testing&&(m.kind==='error'||logs.length>1))toast(m.message,m.kind==='error');break;
+   if(!testing&&(m.kind==='error'||logs.length>1))toast(m.translations?.[getLang()]??m.message,m.kind==='error');break;
  case 'imported':
    for(const k of ['text','url','file'])$(k).value='';
    $('filename').textContent='';$('remember').checked=false;go('nodes');break;
@@ -2000,7 +2244,7 @@ host?.addEventListener('message',({data:m})=>{
  }
  case 'preview':$('matched').textContent=m.text;break;
  case 'diagnose':showDiagnose(m);break;
- case 'clinic':clinicLoading=false;clinicReport=m;drawClinic();break;
+ case 'clinic':clinicLoading=false;clinicReport=m.failed?null:m;drawClinic();break;
  case 'incidents':incidentsList=m.rows||[];if(page==='clinic')drawIncidents();break;
  case 'appScan':scannedApps=m.items||[];$('appScanBox').hidden=false;drawAppScan();break;
  case 'clientScan':drawClientScan(m.items||[]);break;

@@ -459,7 +459,7 @@ async fn handle_tun_tcp(
         }
     }
 
-    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, src, Some(dst)).await;
+    let ((exit, rule, rule_index), proc_name) = c.route_connection_async(&d, false, src, Some(dst)).await;
     let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
@@ -485,10 +485,7 @@ async fn handle_tun_tcp(
 
     let id = stats.seq.fetch_add(1, Relaxed);
     let t = Arc::new(Traffic::default());
-    let chain = match used_exit {
-        Exit::Node(i) => format!("N{i}"),
-        _ => "DIRECT".into(),
-    };
+    let chain = used_exit.chain();
     let meta = ConnMeta {
         host: d.host.clone(),
         dst_port: d.port,
@@ -496,6 +493,8 @@ async fn handle_tun_tcp(
         src_port: src.port(),
         network: "tcp",
         rule,
+        rule_index,
+        requested: exit,
         chain,
         process: proc_name,
     };
@@ -536,19 +535,16 @@ async fn handle_tun_udp(
     if c.dns.restore(&mut d).is_err() {
         return Ok(());
     }
-    let ((exit, rule), proc_name) = c.route_connection_async(&d, true, src, None).await;
+    let ((exit, rule, rule_index), proc_name) = c.route_connection_async(&d, true, src, None).await;
     let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let (socket, exit, mut plan) = stats.dial_datagram(&c, &d, exit, rule).await?;
+    let (socket, used_exit, mut plan) = stats.dial_datagram(&c, &d, exit, rule).await?;
     let id = stats.seq.fetch_add(1, Relaxed);
     let traffic = Arc::new(Traffic::default());
-    let chain = match exit {
-        Exit::Node(i) => format!("N{i}"),
-        _ => "DIRECT".into(),
-    };
+    let chain = used_exit.chain();
     let meta = ConnMeta {
         host: d.host.clone(),
         dst_port: d.port,
@@ -556,6 +552,8 @@ async fn handle_tun_udp(
         src_port: src.port(),
         network: "udp",
         rule,
+        rule_index,
+        requested: exit,
         chain,
         process: proc_name,
     };

@@ -110,6 +110,9 @@ pub(crate) struct ConnMeta {
     pub src_port: u16,
     pub network: &'static str,
     pub rule: &'static str,
+    // Capture the decision before dialing. The active chain can later change.
+    pub requested: Exit,
+    pub rule_index: usize,
     pub chain: String,
     pub process: process::Owner,
 }
@@ -447,6 +450,9 @@ impl Stats {
                         "process": m.process.name().map_or("", String::as_str),
                     },
                     "rule": m.rule,
+                    "ruleIndex": if m.rule == "SYSTEM-DNS" { None } else { m.rule_index.checked_add(1) },
+                    "policy": m.requested.policy(),
+                    "requested": m.requested.chain(),
                     "chains": [m.chain],
                     "upload": up,
                     "download": down,
@@ -857,7 +863,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         return datagram::associate(client, peer, d.port, c, stats).await;
     }
     c.dns.restore(&mut d)?;
-    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, peer, Some(client.get_ref().local_addr()?)).await;
+    let ((exit, rule, rule_index), proc_name) = c.route_connection_async(&d, false, peer, Some(client.get_ref().local_addr()?)).await;
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         if matches!(mode, Mode::Socks) {
@@ -903,10 +909,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         };
     let id = stats.seq.fetch_add(1, Relaxed);
     let t = Arc::new(Traffic::default());
-    let chain = match used_exit {
-        Exit::Node(i) => format!("N{i}"),
-        _ => "DIRECT".into(),
-    };
+    let chain = used_exit.chain();
     let meta = ConnMeta {
         host: d.host.clone(),
         dst_port: d.port,
@@ -914,6 +917,8 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         src_port: peer.port(),
         network: "tcp",
         rule,
+        rule_index,
+        requested: exit,
         chain,
         process: proc_name,
     };
@@ -976,6 +981,24 @@ mod stats_tests {
     use super::*;
 
     #[test]
+    fn live_route_keeps_original_policy_and_exit_after_retry() {
+        let stats = Stats::default();
+        let meta = ConnMeta {
+            host: "sample.example".into(), dst_port: 443, src_ip: "127.0.0.1".into(),
+            src_port: 42, network: "tcp", rule: "DOMAIN-SUFFIX", rule_index: 3,
+            requested: Exit::Ai(0), chain: "N0".into(), process: Default::default(),
+        };
+        assert!(stats.insert(1, meta, Arc::new(Traffic::default())));
+        stats.update_chain(1, "N1".into());
+        let snapshot = stats.snapshot(true);
+        let row = &snapshot["connections"][0];
+        assert_eq!(row["ruleIndex"], 4);
+        assert_eq!(row["policy"], "ai");
+        assert_eq!(row["requested"], "N0");
+        assert_eq!(row["chains"][0], "N1");
+    }
+
+    #[test]
     fn stats_closed_drain_captures_short_connections() {
         let stats = Stats::default();
         let tr = Arc::new(Traffic::default());
@@ -985,7 +1008,7 @@ mod stats_tests {
             src_ip: "127.0.0.1".into(),
             src_port: 50000,
             network: "tcp",
-            rule: "DOMAIN-SUFFIX",
+            rule: "DOMAIN-SUFFIX", rule_index: 0, requested: Exit::Node(0),
             chain: "N0".into(),
             process: Default::default(),
         };
@@ -1015,7 +1038,7 @@ mod stats_tests {
             let meta = ConnMeta {
                 host: "test.example".into(), dst_port: 443,
                 src_ip: "127.0.0.1".into(), src_port: 42, network: "tcp",
-                rule: "MATCH", chain: "N0".into(), process: process::Owner::known("test"),
+                rule: "MATCH", rule_index: 0, requested: Exit::Node(0), chain: "N0".into(), process: process::Owner::known("test"),
             };
             assert!(stats.insert(id, meta, t.clone()));
             t.up.fetch_add(10, Relaxed);
@@ -1042,7 +1065,7 @@ mod stats_tests {
         let meta = ConnMeta {
             host: "daily-cloudcode-pa.googleapis.com".into(), dst_port: 443,
             src_ip: "127.0.0.1".into(), src_port: 1, network: "tcp",
-            rule: "MATCH", chain: "N0".into(), process: process::Owner::known("antigravity"),
+            rule: "MATCH", rule_index: 0, requested: Exit::Node(0), chain: "N0".into(), process: process::Owner::known("antigravity"),
         };
         assert!(stats.insert(1, meta, tr.clone()));
         tr.up.fetch_add(40, Relaxed);
@@ -1067,7 +1090,7 @@ mod stats_tests {
             let meta = ConnMeta {
                 host: "traffic.example".into(), dst_port: 443,
                 src_ip: "127.0.0.1".into(), src_port: 1, network: "tcp",
-                rule: "MATCH", chain: "N0".into(), process: Default::default(),
+                rule: "MATCH", rule_index: 0, requested: Exit::Node(0), chain: "N0".into(), process: Default::default(),
             };
             assert!(stats.insert(id, meta, tr.clone()));
             tr.up.fetch_add(7, Relaxed);

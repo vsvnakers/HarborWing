@@ -7,8 +7,8 @@ import time
 from urllib.parse import urlsplit
 
 import filters
+import messages
 import inherit
-import nodes as node_mod
 
 
 def parse_target(raw):
@@ -144,6 +144,39 @@ async def probe_direct(host, port, use_tls=True, timeout=3.0):
                 pass
 
 
+SERVICE_HOSTS = {"chatgpt": "chatgpt.com", "gemini": "gemini.google.com", "claude": "claude.ai"}
+
+
+async def check_service(port, service):
+    """Explicit HTTPS check through the current listener. No credentials or redirects."""
+    host = SERVICE_HOSTS[service]
+    writer = None
+    start = time.monotonic()
+    stage = "proxy"
+    try:
+        async with aio.timeout(8):
+            reader, writer = await aio.open_connection("127.0.0.1", port, limit=16384)
+            writer.write(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii"))
+            await writer.drain()
+            response = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].split()
+            if len(response)<2 or response[1]!=b"200":
+                return dict(stage=stage, reason="refused")
+            stage = "tls"
+            await writer.start_tls(ssl.create_default_context(), server_hostname=host)
+            stage = "http"
+            writer.write(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            await writer.drain()
+            response = (await reader.readline()).split()
+            if len(response)<2 or not response[0].startswith(b"HTTP/") or not response[1].isdigit():
+                return dict(stage=stage, reason="protocol")
+            return dict(stage=stage, status=int(response[1]), ms=max(1,round((time.monotonic()-start)*1000)))
+    except (OSError, TimeoutError, ValueError, aio.IncompleteReadError, aio.LimitOverrunError) as exc:
+        return dict(stage=stage, reason=_classify_exc(exc)[0])
+    finally:
+        if writer:
+            writer.close()
+
+
 async def probe_via_local_proxy(proxy_port, host, port, use_tls=True, timeout=4.5):
     t0 = time.monotonic()
     writer = None
@@ -219,19 +252,19 @@ def _matches_bypass(host, bypass_list):
     return ""
 
 
-def _pick_backup_candidates(nodes, active_idx, delays, limit=3, include_active=False):
+def _pick_backup_candidates(nodes, active_idx, delays, limit=3, include_active=False, region=""):
     """Pick up to `limit` diverse usable backup nodes (preferring different regions first)."""
     if not nodes or (not include_active and len(nodes) <= 1):
         return []
     active_reg = (filters.node_region(nodes[active_idx].get("name", "")) or ("",))[0] if 0 <= active_idx < len(nodes) else ""
     first = []
-    if include_active and 0 <= active_idx < len(nodes) and not node_mod.is_info_node(nodes[active_idx]) and nodes[active_idx].get("type") != "disabled":
+    if include_active and 0 <= active_idx < len(nodes) and filters.eligible(nodes[active_idx], region):
         first.append(active_idx)
     diff_reg = []
     same_reg = []
     seen_regions = set()
     ranked = sorted(
-        (i for i, n in enumerate(nodes) if i != active_idx and not node_mod.is_info_node(n) and n.get("type") != "disabled"),
+        (i for i, n in enumerate(nodes) if i != active_idx and filters.eligible(n, region)),
         key=lambda i: (0 if (delays.get(i, -1) or -1) > 0 else 1, delays.get(i, 99999) if (delays.get(i, -1) or -1) > 0 else 99999, i),
     )
     for i in ranked:
@@ -281,6 +314,20 @@ def _classify_route(svc, target):
                 detail=detail_text)
 
 
+def _route_index(svc, routing):
+    action = routing["action"]
+    if filters.is_node_action(action):
+        return int(action[1:])
+    if filters.is_region_action(action):
+        cid = routing.get("channel")
+        compiled = getattr(svc, "compiled_regions", {})
+        if cid in compiled:
+            return compiled[cid]
+        preferred = next((c.get("regionNode") for c in svc.data.get("channels", ()) if c.get("id") == cid), None)
+        return filters.resolve_region(action[7:], svc.data.get("nodes", ()), svc.delays, svc.node_stats, preferred)
+    return svc.guard.active if svc.guard else svc.data.get("selected", 0)
+
+
 def _ai_verdict(svc, target, routing):
     host, action = target["host"], routing["action"]
     if action in ("DIRECT", "BLOCK") or (svc.mode == "follow" and svc.core) or routing.get("bypassHit"):
@@ -288,11 +335,7 @@ def _ai_verdict(svc, target, routing):
     if not any(host == d or host.endswith("." + d) for d in filters.CHANNEL_DOMAINS["ai"]):
         return None
     nodes = svc.data.get("nodes", [])
-    idx = svc.guard.active if svc.guard else svc.data.get("selected", 0)
-    if filters.is_node_action(action):
-        idx = int(action[1:])
-    elif filters.is_region_action(action):
-        idx = filters.resolve_region(action[7:], nodes, svc.delays, svc.node_stats)
+    idx = _route_index(svc, routing)
     if idx is None or not 0 <= idx < len(nodes) or (filters.node_region(nodes[idx]["name"]) or ("",))[0] != "HK":
         return None
     return dict(level="warn", code="ai_region_hk",
@@ -304,7 +347,9 @@ def _ai_verdict(svc, target, routing):
 
 def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy_step, alts):
     host = target["host"]
-    active_idx = svc.guard.active if svc.guard else svc.data.get("selected", 0)
+    active_idx = _route_index(svc, routing)
+    if active_idx is None:
+        active_idx = -1
     nodes = svc.data.get("nodes", [])
     active_name = nodes[active_idx]["name"] if 0 <= active_idx < len(nodes) else ""
     active_reg = (filters.node_region(active_name) or ("", ""))[0] if active_name else ""
@@ -438,6 +483,75 @@ def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy
 
 
 async def diagnose_url(svc, raw_target):
+    report = await _diagnose_url(svc, raw_target)
+    routing = next((s for s in report["steps"] if s["id"] == "routing"), {})
+    if routing.get("channel"):
+        # A lower-priority per-host rule cannot override a group. Never offer a
+        # main-node switch as a repair for a group route.
+        actions = report["verdict"]["actions"]
+        actions[:] = [a for a in actions if a["kind"] not in
+                      ("switch_node", "bind_node", "rule_proxy", "rule_direct")]
+        for action in actions:
+            if action["kind"] == "rotate_ip":
+                action["label"] = "更换此组 IP"
+                action["id"] = routing["channel"]
+    # Keep probe facts once. Switching languages must never repeat a network test.
+    translations = {lang: _report_labels(report, svc, lang) for lang in messages.LANGUAGES}
+    lang = getattr(svc, "appearance", {}).get("lang", "zh")
+    labels = translations.get(lang, translations["zh"])
+    verdict = report["verdict"]
+    verdict.update(title=labels["title"], summary=labels["summary"])
+    for action, label in zip(verdict["actions"], labels["actions"]):
+        action["label"] = label
+    for step, fields in zip(report["steps"], labels["steps"]):
+        step.update(fields)
+    report["translations"] = translations
+    return report
+
+
+def _report_labels(report, svc, lang):
+    verdict = report["verdict"]
+    code = verdict["code"]
+    actions = []
+    for action in verdict["actions"]:
+        label = action["label"]
+        if lang != "zh":
+            key = "group_rotate" if action["kind"] == "rotate_ip" and action.get("id") else action["kind"]
+            label = messages.text(lang, key)
+            if "index" in action:
+                label += " · " + svc.data["nodes"][action["index"]]["name"]
+            elif value := action.get("value") or action.get("host"):
+                label += " · " + value
+        actions.append(label)
+    steps = []
+    for step in report["steps"]:
+        kind = step["id"]
+        title, detail = step.get("title", ""), step.get("detail", "")
+        if lang != "zh":
+            title = messages.text(lang, kind)
+            if kind == "routing":
+                detail = " · ".join(filter(None, (step.get("action"), step.get("channel"), step.get("bypassHit"))))
+                if step.get("action") not in ("DIRECT", "BLOCK"):
+                    idx = _route_index(svc, step)
+                    nodes = svc.data.get("nodes", [])
+                    if idx is not None and 0 <= idx < len(nodes):
+                        detail += " → " + nodes[idx]["name"]
+            elif kind == "dns":
+                detail = messages.text(lang, "poison" if step.get("poisoned") else
+                                       "reachable" if step.get("ok") else "resolution")
+                if step.get("ips"):
+                    detail += " · " + ", ".join(step["ips"])
+            else:
+                reason = "reachable" if step.get("ok") else step.get("status", "error")
+                reason = {"warn": "blocked", "dns": "resolution"}.get(reason, reason)
+                detail = messages.text(lang, reason if reason in messages.CATALOG else "error")
+        steps.append(dict(title=title, detail=detail))
+    return dict(title=verdict["title"] if lang == "zh" else messages.text(lang, code),
+                summary=verdict["summary"] if lang == "zh" else messages.text(lang, code + "_help"),
+                actions=actions, steps=steps)
+
+
+async def _diagnose_url(svc, raw_target):
     target = parse_target(raw_target)
     host, port = target["host"], target["port"]
     use_tls = target["scheme"] == "https"
@@ -456,7 +570,9 @@ async def diagnose_url(svc, raw_target):
     proxy_step = None
     alts = []
     nodes = svc.data.get("nodes", [])
-    active_idx = svc.guard.active if svc.guard else svc.data.get("selected", 0)
+    active_idx = _route_index(svc, routing)
+    if active_idx is None:
+        active_idx = -1
 
     if svc.core and svc.port and local_net["ok"]:
         if routing["action"] != "BLOCK":
@@ -471,7 +587,9 @@ async def diagnose_url(svc, raw_target):
         )
         include_active = routing["action"] == "DIRECT"
         if need_alts and (len(nodes) >= 1 if include_active else len(nodes) >= 2) and svc.mode != "follow":
-            cand_indices = _pick_backup_candidates(nodes, active_idx, svc.delays, limit=3, include_active=include_active)
+            region = routing["action"][7:] if filters.is_region_action(routing["action"]) else ""
+            pool = svc.policy_nodes(svc.data) if hasattr(svc, "policy_nodes") else nodes
+            cand_indices = _pick_backup_candidates(pool, active_idx, svc.delays, include_active=include_active, region=region)
 
             async def test_cand(idx):
                 name = nodes[idx]["name"]
@@ -528,7 +646,7 @@ _REASON_LABELS = {
 }
 
 
-def format_incidents(raw_rows, names):
+def format_incidents(raw_rows, names, lang="zh"):
     out = []
     for row in raw_rows or ():
         if not isinstance(row, dict):
@@ -544,7 +662,8 @@ def format_incidents(raw_rows, names):
             exit=names.get(ex, ex),
             stage=str(row.get("stage", "")),
             reason=reason,
-            reasonText=_REASON_LABELS.get(reason, reason),
+            reasonText=(_REASON_LABELS.get(reason, reason) if lang == "zh" or reason not in _REASON_LABELS
+                        else messages.text(lang, "network" if reason == "unreachable" else reason)),
             recovered=bool(row.get("recovered")),
             recoveredBy=names.get(rec_by, rec_by) if rec_by else "",
             elapsedMs=int(row.get("elapsedMs", 0)),

@@ -307,6 +307,28 @@ pub enum Exit {
     Group,
 }
 
+impl Exit {
+    pub(crate) fn chain(self) -> String {
+        match self {
+            Self::Node(i) | Self::Pinned(i) | Self::Regional(i) | Self::Ai(i) => format!("N{i}"),
+            Self::Direct => "DIRECT".into(),
+            Self::Reject => "REJECT".into(),
+            Self::Group => "GROUP".into(),
+        }
+    }
+
+    pub(crate) fn policy(self) -> &'static str {
+        match self {
+            Self::Ai(_) => "ai",
+            Self::Regional(_) => "region",
+            Self::Pinned(_) => "pinned",
+            Self::Node(_) | Self::Group => "proxy",
+            Self::Direct => "direct",
+            Self::Reject => "block",
+        }
+    }
+}
+
 enum SpecialMatch {
     All,
     Local,
@@ -678,31 +700,31 @@ impl Config {
         udp: bool,
         src: std::net::SocketAddr,
         peer: Option<std::net::SocketAddr>,
-    ) -> ((Exit, &'static str), crate::process::Owner) {
+    ) -> ((Exit, &'static str, usize), crate::process::Owner) {
         let has_proc = self.rules.read().unwrap().has_proc_rules;
         let owner = self.owners.lookup(src, peer, has_proc).await;
         let name = if has_proc { owner.name() } else { None };
-        let (exit, kind, need_dns) = {
+        let (exit, kind, index, need_dns) = {
             let rules = self.rules.read().unwrap();
             let (p, e, k) = rules.lookup_with_ips(d, udp, name.map(String::as_str), None, &self.active);
             let need = rules
                 .first_resolve_geoip
                 .is_some_and(|gp| p > gp && d.host.parse::<IpAddr>().is_err());
-            (e, k, need)
+            (e, k, p, need)
         };
         if !need_dns {
-            return ((exit, kind), owner);
+            return ((exit, kind, index), owner);
         }
         let ips = self.resolve_geo_ips(&d.host).await;
         if ips.is_empty() {
-            return ((exit, kind), owner);
+            return ((exit, kind, index), owner);
         }
-        let (_, exit2, kind2) =
+        let (index2, exit2, kind2) =
             self.rules
                 .read()
                 .unwrap()
                 .lookup_with_ips(d, udp, name.map(String::as_str), Some(&ips), &self.active);
-        ((exit2, kind2), owner)
+        ((exit2, kind2, index2), owner)
     }
 
     #[cfg(test)]

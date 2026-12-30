@@ -148,7 +148,7 @@ pub async fn associate(
                 if c.dns.restore(&mut d).is_err() {
                     continue;
                 }
-                let ((exit, rule), proc_name) = c.route_connection_async(&d, true, addr, None).await;
+                let ((exit, rule, rule_index), proc_name) = c.route_connection_async(&d, true, addr, None).await;
                 if exit == Exit::Reject {
                     stats.rejected.fetch_add(1, Relaxed);
                     continue;
@@ -177,10 +177,7 @@ pub async fn associate(
                     let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
                     let id = stats.seq.fetch_add(1, Relaxed);
                     let traffic = Arc::new(Traffic::default());
-                    let chain = match exit {
-                        Exit::Node(i) => format!("N{i}"),
-                        _ => "DIRECT".into(),
-                    };
+                    let chain = exit.chain();
                     let meta = ConnMeta {
                         host: d.host.clone(),
                         dst_port: d.port,
@@ -188,6 +185,8 @@ pub async fn associate(
                         src_port: addr.port(),
                         network: "udp",
                         rule,
+                        rule_index,
+                        requested: exit,
                         chain,
                         process: proc_name,
                     };
