@@ -102,6 +102,7 @@ struct Traffic {
     down: AtomicU64,
 }
 
+#[derive(Clone)]
 pub(crate) struct ConnMeta {
     pub host: String,
     pub dst_port: u16,
@@ -140,6 +141,32 @@ fn classify_io_err(error: &io::Error) -> &'static str {
     }
 }
 
+// Only completed segments are stored in the ledger. A re-dial starts a new
+// segment without resetting the connection's public cumulative counters.
+struct Flow {
+    meta: Arc<ConnMeta>,
+    traffic: Arc<Traffic>,
+    base: (u64, u64),
+}
+
+type ExitTotals = HashMap<String, [u64; 2]>;
+
+impl Flow {
+    fn account(&self, totals: &mut ExitTotals) -> (u64, u64) {
+        let up = self.traffic.up.load(Relaxed);
+        let down = self.traffic.down.load(Relaxed);
+        let sum = match totals.get_mut(&self.meta.chain) {
+            Some(sum) => sum,
+            None => totals.entry(self.meta.chain.clone()).or_default(),
+        };
+        sum[0] += up - self.base.0;
+        sum[1] += down - self.base.1;
+        (up, down)
+    }
+}
+
+const LARGE_RELAYS: usize = if LOW_MEMORY { 0 } else { 128 };
+
 struct Stats {
     total: Traffic,
     seq: AtomicU64,
@@ -150,7 +177,9 @@ struct Stats {
     dial_errors: Mutex<HashMap<&'static str, u64>>,
     udp_drops: AtomicU64,
     started: Instant,
-    active: Mutex<HashMap<u64, (ConnMeta, Arc<Traffic>)>>,
+    active: Mutex<HashMap<u64, Flow>>,
+    settled: Mutex<ExitTotals>,
+    large_relays: tokio::sync::Semaphore,
     closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
     incidents: Mutex<VecDeque<Incident>>,
 }
@@ -168,6 +197,8 @@ impl Default for Stats {
             udp_drops: AtomicU64::new(0),
             started: Instant::now(),
             active: Mutex::new(HashMap::new()),
+            settled: Mutex::default(),
+            large_relays: tokio::sync::Semaphore::new(LARGE_RELAYS),
             closed: Mutex::new(Vec::new()),
             incidents: Mutex::new(VecDeque::with_capacity(MAX_INCIDENTS)),
         }
@@ -283,7 +314,7 @@ impl Stats {
         if active.len() >= MAX_ACTIVE_CONNS {
             return false;
         }
-        active.insert(id, (meta, traffic));
+        active.insert(id, Flow { meta: Arc::new(meta), traffic, base: (0, 0) });
         let len = active.len() as u64;
         drop(active);
         self.total_conns.fetch_add(1, Relaxed);
@@ -292,22 +323,36 @@ impl Stats {
     }
 
     fn update_chain(&self, id: u64, chain: String) {
-        if let Some((meta, _)) = self.active.lock().unwrap().get_mut(&id) {
-            meta.chain = chain;
+        if let Some(flow) = self.active.lock().unwrap().get_mut(&id) {
+            if flow.meta.chain != chain {
+                flow.base = flow.account(&mut self.settled.lock().unwrap());
+                Arc::make_mut(&mut flow.meta).chain = chain;
+            }
         }
     }
 
     fn remove(&self, id: u64) {
-        if let Some((meta, traffic)) = self.active.lock().unwrap().remove(&id) {
-            let up = traffic.up.load(Relaxed);
-            let down = traffic.down.load(Relaxed);
+        let mut active = self.active.lock().unwrap();
+        if let Some(flow) = active.remove(&id) {
+            let (up, down) = flow.account(&mut self.settled.lock().unwrap());
+            drop(active);
             if up > 0 || down > 0 {
                 let mut closed = self.closed.lock().unwrap();
                 if closed.len() < 512 {
+                    let meta = Arc::unwrap_or_clone(flow.meta);
                     closed.push((id, meta.host, meta.chain, up, down));
                 }
             }
         }
+    }
+
+    fn usage(&self) -> ExitTotals {
+        let active = self.active.lock().unwrap();
+        let mut totals = self.settled.lock().unwrap().clone();
+        for flow in active.values() {
+            flow.account(&mut totals);
+        }
+        totals
     }
 
     fn snapshot(&self) -> Value {
@@ -323,12 +368,15 @@ impl Stats {
                 })
             })
             .collect();
-        let rows: Vec<_> = self
-            .active
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, (m, t))| {
+        // Drop the registry lock before serializing thousands of rows.
+        let active = self.active.lock().unwrap();
+        let mut totals = self.settled.lock().unwrap().clone();
+        let sample: Vec<_> = active.iter().map(|(&id, flow)| {
+            let (up, down) = flow.account(&mut totals);
+            (id, flow.meta.clone(), up, down)
+        }).collect();
+        drop(active);
+        let rows: Vec<_> = sample.into_iter().map(|(id, m, up, down)| {
                 json!({
                     "id": id.to_string(),
                     "metadata": {
@@ -341,8 +389,8 @@ impl Stats {
                     },
                     "rule": m.rule,
                     "chains": [m.chain],
-                    "upload": t.up.load(Relaxed),
-                    "download": t.down.load(Relaxed),
+                    "upload": up,
+                    "download": down,
                 })
             })
             .collect();
@@ -350,14 +398,15 @@ impl Stats {
             "uploadTotal": self.total.up.load(Relaxed),
             "downloadTotal": self.total.down.load(Relaxed),
             "connections": rows,
+            "exitTotals": totals,
             "closed": closed_rows,
         })
     }
 
     fn metrics(&self, c: &Config) -> Value {
         let active = self.active.lock().unwrap();
-        let tcp_active = active.values().filter(|(m, _)| m.network == "tcp").count();
-        let udp_active = active.values().filter(|(m, _)| m.network == "udp").count();
+        let tcp_active = active.values().filter(|flow| flow.meta.network == "tcp").count();
+        let udp_active = active.values().filter(|flow| flow.meta.network == "udp").count();
         drop(active);
         json!({
             "uptimeSec": self.started.elapsed().as_secs(),
@@ -376,6 +425,11 @@ impl Stats {
             "fallbackAttempts": c.failover.attempts.load(Relaxed),
             "fallbackRecovered": c.failover.recovered.load(Relaxed),
             "udpDrops": self.udp_drops.load(Relaxed),
+            "largeRelays": LARGE_RELAYS - self.large_relays.available_permits(),
+            "addressRecovered": dialer::RECOVERED.load(Relaxed),
+            "addressRefresh": dialer::REFRESHED.load(Relaxed),
+            "addressV4": dialer::V4_WINS.load(Relaxed),
+            "addressV6": dialer::V6_WINS.load(Relaxed),
             "uploadTotal": self.total.up.load(Relaxed),
             "downloadTotal": self.total.down.load(Relaxed),
             "dns": c.dns.metrics(),
@@ -460,6 +514,15 @@ impl AsyncWrite for Meter {
     }
 }
 
+async fn relay_stream<C: AsyncRead + AsyncWrite + Unpin>(client: &mut C, remote: &mut Meter) -> io::Result<()> {
+    // Never queue an established connection behind a bulk transfer.
+    let stats = remote.stats.clone();
+    let permit = stats.large_relays.try_acquire().ok();
+    let size = if permit.is_some() { COPY_BUF_SIZE } else { 8192 };
+    tokio::io::copy_bidirectional_with_sizes(client, remote, size, size).await?;
+    Ok(())
+}
+
 fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
     if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
         return None;
@@ -525,21 +588,20 @@ where
             if !initial.is_empty() {
                 remote.write_all(&initial).await?;
             }
-            tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
-                .await?;
-            return Ok(());
+            drop(initial);
+            return relay_stream(client, remote).await;
         }
     };
 
-    let mut rbuf = [0u8; 16 * 1024];
+    let mut rbuf = vec![0u8; 16 * 1024];
     let mut first_flight = if !initial.is_empty() {
         initial
     } else {
-        let mut cbuf = [0u8; 16 * 1024];
+        let mut cbuf = vec![0u8; 16 * 1024];
         tokio::select! {
             res = client.read(&mut cbuf) => match res {
                 Ok(0) => return Ok(()),
-                Ok(n) => cbuf[..n].to_vec(),
+                Ok(n) => { cbuf.truncate(n); cbuf },
                 Err(e) => return Err(e),
             },
             res = remote.read(&mut rbuf) => match res {
@@ -547,14 +609,9 @@ where
                 Ok(n) => {
                     plan.delivered(c, d);
                     client.write_all(&rbuf[..n]).await?;
-                    tokio::io::copy_bidirectional_with_sizes(
-                        client,
-                        remote,
-                        COPY_BUF_SIZE,
-                        COPY_BUF_SIZE,
-                    )
-                    .await?;
-                    return Ok(());
+                    drop(cbuf);
+                    drop(rbuf);
+                    return relay_stream(client, remote).await;
                 }
                 Err(e) => {
                     plan.target_failed(c, d);
@@ -569,7 +626,7 @@ where
         if first_flight.len() < expected {
             let mut rem = expected - first_flight.len();
             let fill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-            let mut extra = [0u8; 4096];
+            let mut extra = vec![0u8; 4096];
             while rem > 0 {
                 let left = fill_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if left.is_zero() {
@@ -590,9 +647,9 @@ where
     if !is_replayable_first_flight(&first_flight) {
         remote.monitor(&mut plan, c, d);
         remote.write_all(&first_flight).await?;
-        tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
-            .await?;
-        return Ok(());
+        drop(first_flight);
+        drop(rbuf);
+        return relay_stream(client, remote).await;
     }
 
     let first_exit_label = match active_idx {
@@ -616,8 +673,8 @@ where
         plan.remaining = remaining.saturating_sub(attempt_started.elapsed());
         match first_resp {
             Ok(Ok(n)) if n > 0 => {
-                if let Some(idx) = active_idx {
-                    c.failover.observe(idx, attempt_started.elapsed(), true);
+                if let Some(attempt) = &plan.current {
+                    c.failover.observe(attempt, attempt_started.elapsed(), true);
                     plan.delivered(c, d);
                 }
                 if let Some(reason) = first_fail_reason {
@@ -636,14 +693,9 @@ where
                     );
                 }
                 client.write_all(&rbuf[..n]).await?;
-                tokio::io::copy_bidirectional_with_sizes(
-                    client,
-                    remote,
-                    COPY_BUF_SIZE,
-                    COPY_BUF_SIZE,
-                )
-                .await?;
-                return Ok(());
+                drop(first_flight);
+                drop(rbuf);
+                return relay_stream(client, remote).await;
             }
             outcome => {
                 let reason = match &outcome {
@@ -892,6 +944,42 @@ mod stats_tests {
 
         let snap2 = stats.snapshot();
         assert_eq!(snap2["closed"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn exit_accounting_survives_reroutes_and_closed_queue_overflow() {
+        let stats = Stats::default();
+        for id in 0..800 {
+            let tr = Arc::new(Traffic::default());
+            let meta = ConnMeta {
+                host: "traffic.example".into(), dst_port: 443,
+                src_ip: "127.0.0.1".into(), src_port: 1, network: "tcp",
+                rule: "MATCH", chain: "N0".into(), process: None,
+            };
+            assert!(stats.insert(id, meta, tr.clone()));
+            tr.up.fetch_add(7, Relaxed);
+            stats.update_chain(id, "N1".into());
+            tr.up.fetch_add(2, Relaxed);
+            tr.down.fetch_add(11, Relaxed);
+            assert_eq!(stats.usage()["N0"], [7 * (id + 1), 0]);
+            assert_eq!(stats.usage()["N1"], [2 * (id + 1), 11 * (id + 1)]);
+            stats.remove(id);
+        }
+        let first = stats.snapshot();
+        assert_eq!(first["closed"].as_array().unwrap().len(), 512);
+        assert_eq!(first["exitTotals"]["N1"], json!([1600, 8800]));
+        assert_eq!(first["exitTotals"], stats.snapshot()["exitTotals"]);
+    }
+
+    #[test]
+    fn relay_budget_is_bounded_and_permits_return_on_drop() {
+        let stats = Stats::default();
+        let held: Vec<_> = (0..LARGE_RELAYS).map(|_| stats.large_relays.try_acquire().unwrap()).collect();
+        assert!(stats.large_relays.try_acquire().is_err());
+        drop(held);
+        assert_eq!(stats.large_relays.available_permits(), LARGE_RELAYS);
+        let maximum = 2 * (LARGE_RELAYS * COPY_BUF_SIZE + (MAX_ACTIVE_CONNS-LARGE_RELAYS)*8192);
+        assert!(maximum <= 46 * 1024 * 1024);
     }
 
     #[test]

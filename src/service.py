@@ -24,6 +24,7 @@ import migrate
 import nodes
 import processes
 import takeover
+import traffic_history
 import updater
 
 ROOT=b.ROOT
@@ -157,6 +158,8 @@ class Service:
         self.delays={}
         self.probe_issues={}
         self.channel_tracker=processes.ChannelTracker()
+        self.history=traffic_history.History(b.HOME,b.RUST_ONLY)
+        self.usage_session=None
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
         self.next_geo_sync=0
@@ -391,7 +394,18 @@ class Service:
             except Exception:
                 self.leases=[]
                 self.log("未能保留 Fake-IP 映射，请刷新应用 DNS 缓存")
-        core,self.core=self.core,None
+        core,session=self.core,self.usage_session
+        if core and session:
+            try:
+                if isinstance(core,cores.RustCore):
+                    totals=await aio.wait_for(core.request("usage"),1)
+                    raw={"exitTotals":totals or {}}
+                else:
+                    raw=await aio.wait_for(aio.to_thread(core.call,"connections"),1)
+                await aio.to_thread(session.sample,raw,True)
+            except Exception:
+                await aio.to_thread(session.sample,{},True)
+        self.core=self.usage_session=None
         self.guard=None
         self.channel_tracker.reset()
         self.started=self.port=self.bypass_count=0
@@ -480,6 +494,7 @@ class Service:
         core.fake_dns=fake_dns
         await core.start(cfg)
         self.core=core
+        self.usage_session=traffic_history.Session(self.history,d["nodes"],mode=="follow")
         self.started=time.time()
         self.port=cfg["mixed-port"]
         self.port_target=preferred
@@ -1378,8 +1393,14 @@ class Service:
         if op=="rename":
             name=msg["name"].strip()[:90]
             if not name: raise ValueError("名称不能为空")
-            d["nodes"][msg["i"]]["name"]=name
+            index=msg["i"]
+            old=self.data["nodes"][index]
+            d["nodes"][index]["name"]=name
             await self.commit(d,reload=False)
+            try:
+                await aio.to_thread(self.history.rename,self.usage_session,index,old,d["nodes"][index])
+            except Exception:
+                self.log("节点已更名，历史流量暂未合并","error")
             if self.mode!="follow": self.names["N"+str(msg["i"])]=name
             return
         if op=="remove":
@@ -1658,7 +1679,20 @@ class Service:
         await self.commit(d)
         self.log("已保存"+("，跟随系统时沿用上游规则" if self.mode=="follow" else ""))
 
+    async def usage_report(self,msg):
+        reply=dict(event="usage",request=msg.get("request"))
+        try:
+            reply.update(await aio.to_thread(self.history.report,msg,self.data["nodes"]))
+        except ValueError:
+            reply["error"]="range"
+        except Exception:
+            reply["error"]="storage"
+        return reply
+
     async def execute(self,msg):
+        if msg.get("cmd")=="usage":
+            self.send(await self.usage_report(msg))
+            return
         async with self.lock:
             self.busy=True
             self.state()
@@ -1766,13 +1800,15 @@ class Service:
             if core and self.core is core and not self.busy:
                 try:
                     sample=await aio.to_thread(processes.describe,core,self.port,self.names,
-                        channels=self.data.get("channels",()),tracker=self.channel_tracker)
+                        channels=self.data.get("channels",()),tracker=self.channel_tracker,usage=self.usage_session)
                     if isinstance(core,cores.RustCore) and self.core is core:
                         metrics=await core.metrics()
                         # Share counters only. Device identifiers and leases stay inside the service.
                         sample["native"]={k:metrics[k] for k in ("activeTcp","activeUdp","udpDrops","failedDials","rejected")}
                         sample["native"]["dialErrors"]=metrics.get("dialErrors",{})
                         sample["native"]["recovered"]=metrics.get("fallbackRecovered",0)
+                        sample["native"].update({k:metrics.get(k,0) for k in
+                            ("addressRecovered","addressRefresh","addressV4","addressV6","largeRelays")})
                         sample["native"].update({k:metrics["dns"][k] for k in ("hits","misses","activeLeases","upstreamErrors")})
                         try:
                             inc=await core.incidents()

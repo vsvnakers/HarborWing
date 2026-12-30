@@ -83,6 +83,19 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         await w.wait_closed()
         self.assertIn(b"/after",hits[-1])
 
+    async def test_jitter_and_rotating_probe_window(self):
+        stats=health.NodeStats()
+        for delay in (160,20,160,20):
+            stats.record(0,delay)
+            stats.record(1,90)
+        self.assertGreater(stats.score(0,90),stats.score(1,90))
+        class Core:
+            async def delay(self,index,target): return 5 if index==31 else 100
+        guard=health.Guard(Core(),0,32,"https://probe.example",eligible=set(range(32))-{30})
+        self.assertNotEqual((await guard._scan_best(0))[2],31)
+        self.assertEqual((await guard._scan_best(0))[2],31)
+        self.assertIsNone(guard.stats.summary(30))
+
     async def test_node_stats_and_autofast(self):
         stats=health.NodeStats(window=4)
         for d in (60,None,60,None): stats.record(1,d)

@@ -78,7 +78,120 @@ const display=(n,rate=false)=>{
 const fmt=(n,r=false)=>display(n,r).join(' ');
 const duration=t=>[Math.floor(t/3600),Math.floor(t/60)%60,Math.floor(t%60)].map(v=>String(v).padStart(2,'0')).join(':');
 function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.now()/1000-state.started)):t('hero_unconn')}
+// The service owns counters and time buckets. Each view owns its query and presentation.
+let usageData=null,usagePage=0,usageNode='',usageRequest=0,usageNext=0,usageWindow={hours:24};
+const usageSize=6;
+function usageStamp(minute,input=false){
+ const d=new Date(minute*60000);
+ const iso=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
+ return input?iso:iso.slice(5).replace('T',' ');
+}
+function initUsage(){
+ const saved=Number(prefGet('hw_usage_hours',24));
+ if(Number.isInteger(saved)&&saved>=1&&saved<=720){
+  usageWindow={hours:saved};
+  $('usageRange').value=[1,6,24,168].includes(saved)?String(saved):'hours';
+  $('usageHours').value=saved;
+ }
+ $('usageGraph').checked=prefGet('hw_usage_graph','1')==='1';
+ $('usageOnly').checked=prefGet('hw_usage_nodes','0')==='1';
+ $('usageRange').onchange=()=>usageEditor(true);
+ $('usageSort').onchange=()=>{usagePage=0;drawUsage()};
+ $('usageGraph').onchange=()=>{prefSet('hw_usage_graph',$('usageGraph').checked?'1':'0');drawUsage()};
+ $('usageOnly').onchange=()=>{prefSet('hw_usage_nodes',$('usageOnly').checked?'1':'0');usageNode='';usagePage=0;requestUsage()};
+ $('usageEditor').onkeydown=e=>{if(e.key==='Enter')applyUsage()};
+ usageEditor(false);
+}
+function usageEditor(apply){
+ const range=$('usageRange').value,custom=range==='custom';
+ $('usageEditor').hidden=!custom&&range!=='hours';
+ $('usageHourField').hidden=range!=='hours';
+ $('usageStartField').hidden=$('usageEndField').hidden=!custom;
+ if(custom&&!$('usageStart').value){
+  const end=Math.floor(Date.now()/60000)+1;
+  $('usageStart').value=usageStamp(end-60*(usageWindow.hours||24),true);
+  $('usageEnd').value=usageStamp(end,true);
+ }
+ if(apply&&$('usageEditor').hidden)applyUsage();
+}
+function applyUsage(){
+ const range=$('usageRange').value;
+ const hours=Number(range==='hours'?$('usageHours').value:range);
+ if(range==='custom'){
+  const start=new Date($('usageStart').value).getTime()/60000,end=new Date($('usageEnd').value).getTime()/60000;
+  if(!Number.isInteger(start)||!Number.isInteger(end)||start>=end)return toast(t('usage_invalid'),true);
+  usageWindow={start,end};
+ }else{
+  if(!Number.isInteger(hours)||hours<1||hours>720)return toast(t('usage_invalid'),true);
+  usageWindow={hours};prefSet('hw_usage_hours',String(hours));
+ }
+ usageNode='';usagePage=0;requestUsage();
+}
+function requestUsage(){
+ usageNext=Date.now()+10000;
+ send('usage',{...usageWindow,node:usageNode,nodesOnly:$('usageOnly').checked,request:++usageRequest});
+}
+function usageName(row){
+ return row.name||(['system','direct','unassigned'].includes(row.id)?t('usage_'+row.id):t('usage_old')+' · '+row.id.slice(0,6));
+}
+function usagePlot(d){
+ const el=$('usageChart');
+ el.hidden=!$('usageGraph').checked||!d?.points?.length||!d.rows.length;
+ if(el.hidden){el.replaceChildren();return}
+ const max=Math.max(1,...d.points.map(([u,v])=>u+v)),w=720/d.points.length;
+ const bars=d.points.map(([up,down],i)=>{
+  const x=i*w,h1=up/max*92,h2=down/max*92,from=d.start+i*d.step;
+  const tip=usageStamp(from)+' – '+usageStamp(Math.min(from+d.step,d.end))+' · ↓ '+fmt(down)+' ↑ '+fmt(up);
+  const bw=w*.76;
+  return '<g><title>'+esc(tip)+'</title><rect x="'+x+'" width="'+w+'" height="100" fill="transparent"/>'+
+   '<rect x="'+(x+w*.12)+'" y="'+(100-h2)+'" width="'+bw+'" height="'+h2+'" fill="var(--blue)"/>'+
+   '<rect x="'+(x+w*.12)+'" y="'+(100-h1-h2)+'" width="'+bw+'" height="'+h1+'" fill="var(--accent)"/></g>';
+ }).join('');
+ el.innerHTML='<div class="usage-peak">'+t('usage_peak',{step:d.step,amount:fmt(max)})+'</div><svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 720 100" preserveAspectRatio="none"><path d="M0 8H720M0 54H720M0 99H720" stroke="var(--line)" stroke-dasharray="4 4"/>'+bars+'</svg><div class="usage-axis"><span>'+usageStamp(d.start)+'</span><span>'+usageStamp(d.end)+'</span></div>';
+}
+function drawUsage(){
+ const d=usageData,metric=$('usageSort').value,graph=$('usageGraph').checked;
+ const val=r=>metric==='total'?r.up+r.down:r[metric];
+ const list=(d?.rows||[]).slice().sort((a,b)=>val(b)-val(a));
+ const selected=list.find(r=>r.id===usageNode);
+ const totals=list.reduce((a,r)=>({up:a.up+r.up,down:a.down+r.down}),{up:0,down:0});
+ const shown=selected||totals;
+ $('usageRange').setAttribute('aria-label',t('usage_range'));
+ $('usageSort').setAttribute('aria-label',t('usage_sort'));
+ $('usageCaption').textContent=d?.error?t(d.error==='range'?'usage_invalid':'usage_error'):d?usageStamp(d.start)+' – '+usageStamp(d.end)+' · '+t('usage_count',{n:list.length}):t('usage_loading');
+ $('usageClear').hidden=!selected;
+ $('usageClear').textContent=selected?usageName(selected)+' ×':'';
+ $('usageClear').title=t('usage_reset');
+ $('usageTotals').innerHTML=d?.error?'':['total','down','up'].map(k=>{
+  const n=k==='total'?shown.up+shown.down:shown[k];
+  return '<div class="usage-'+k+'" title="'+n.toLocaleString()+' B"><small>'+t('usage_'+k)+'</small><strong>'+fmt(n)+'</strong></div>';
+ }).join('');
+ usagePlot(d);
+ const pages=Math.max(1,Math.ceil(list.length/usageSize));
+ usagePage=Math.max(0,Math.min(usagePage,pages-1));
+ const offset=usagePage*usageSize,rows=$('usageRows');
+ const label=['usage_node','usage_down','usage_up','usage_total','usage_share'];
+ rows.innerHTML=list.length?'<div class="usage-line usage-cols">'+label.map(k=>'<span>'+t(k)+'</span>').join('')+'</div>'+
+  list.slice(offset,offset+usageSize).map((r,i)=>{
+   const pct=val(totals)?100*val(r)/val(totals):0;
+   const name=usageName(r);
+   const numbers=[r.down,r.up,r.down+r.up].map(n=>'<span title="'+n.toLocaleString()+' B">'+fmt(n)+'</span>').join('');
+   return '<button class="usage-line'+(selected===r?' picked':'')+'" data-do="usagePick" data-arg="'+esc(r.id)+'" aria-pressed="'+(selected===r)+'"><span class="usage-name" title="'+esc(name)+'"><i>'+(offset+i+1)+'</i><b>'+esc(name)+'</b></span>'+numbers+
+    '<span class="usage-share">'+(graph?'<i style="--pct:'+pct+'%"></i>':'')+pct.toFixed(1)+'%</span></button>';
+  }).join(''):d&&!d.error?'<div class="usage-empty">'+t('usage_empty')+'</div>':'';
+ const pager=$('usagePages');pager.hidden=pages===1;
+ pager.children[0].disabled=usagePage===0;pager.children[2].disabled=usagePage===pages-1;
+ pager.children[0].setAttribute('aria-label',t('usage_prev'));pager.children[2].setAttribute('aria-label',t('usage_next'));
+ pager.children[1].textContent=(usagePage+1)+' / '+pages;
+}
+function acceptUsage(m){
+ if(m.request!==usageRequest)return;
+ if(usageNode&&!m.error&&!m.rows.some(r=>r.id===usageNode)){usageNode='';requestUsage();return}
+ usageData=m;drawUsage();
+}
+
 function init(){
+ initUsage();
  drawNav();
  if(macDesktop){
    $('envSwitch').closest('article').hidden=true;
@@ -159,7 +272,7 @@ function go(next){
  if(page==='nodes'){drawChannels();drawNodes();}
  if(page==='rules'){fillActionSelect();drawBypass();drawRules();}
  if(page==='apps')drawApps();
- if(page==='connections'){drawChannelMonitor();drawConnections();}
+ if(page==='connections'){drawChannelMonitor();drawConnections();drawUsage();requestUsage();}
  if(page==='clinic'){drawClinic();drawIncidents();send('incidents');}
  if(page==='home')plot();
 }
@@ -433,6 +546,7 @@ function drawPolicyBar(){
 }
 function stats(sample){
  data=sample;
+ if(page==='connections'&&!pause&&Date.now()>=usageNext)requestUsage();
  const native=sample.native, panel=$('nativeMetrics');
  panel.hidden=!native;
  if(native){
@@ -442,6 +556,9 @@ function stats(sample){
      ['DNS 缓存命中',native.hits],['DNS 上游错误',native.upstreamErrors]];
    const reasons={timeout:'连接超时',refused:'连接被拒绝',unreachable:'网络不可达',reset:'连接中断',
      resolution:'地址解析失败',denied:'权限不足',protocol:'协议或参数错误',other:'其他拨号错误'};
+   if(native.addressRecovered)fields.push([t('usage_recovered'),native.addressRecovered]);
+   if(native.addressRefresh)fields.push([t('usage_dns'),native.addressRefresh]);
+   if(native.addressV4||native.addressV6)fields.push(['IPv4',native.addressV4],['IPv6',native.addressV6]);
    if(native.recovered)fields.push(['备用节点恢复',native.recovered]);
    for(const [key,label] of Object.entries(reasons)){
      if(native.dialErrors?.[key])fields.push([label,native.dialErrors[key]]);
@@ -674,7 +791,7 @@ function render(){
  if(rsl)rsl.innerHTML=(s.ruleSources||[]).map(r=>'<div class="item wrap"><span class="'+(r.enabled?'tag green':'tag')+'">'+esc(actionLabel(r.action)||r.action)+'</span><span><strong>'+esc(r.name)+'</strong><br><small>'+esc(r.domain)+' · '+r.count+' 条'+(r.updated?' · '+new Date(r.updated*1000).toLocaleString():'')+'</small></span><button class="right" data-do="rsToggle" data-arg="'+esc(r.id)+'">'+(r.enabled?'已启用':'已停用')+'</button><button data-do="rsAuto" data-arg="'+esc(r.id)+'">'+(r.auto?'24h自动更新':'手动')+'</button><button data-do="rsRefresh" data-arg="'+esc(r.id)+'">更新</button><button class="bare" data-do="rsRemove" data-arg="'+esc(r.id)+'">删除</button></div>').join('')||'<p class="small">暂无远程规则集订阅。点击右上角「＋ 添加远程规则集」即可添加自动更新规则源。</p>';
  portHint();regionChoices();drawPolicyBar();updateHeroDelay();drawRailCard();
  applyAppearance();paintTheme();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
- if(page==='connections'){drawChannelMonitor();drawConnections();}
+ if(page==='connections'){drawChannelMonitor();drawConnections();drawUsage();}
 }
 const channelGlyphs={
  gemini:'spark',openai:'chat',claude:'brain',copilot:'spark',ai:'layers',
@@ -972,7 +1089,8 @@ function filtered(){
 }
 function nodeScore(n){
  const h=(state.nodeHealth||{})[String(n.i)];
- return (n.d>0?n.d:1e9)+(h?h.loss*20:0);
+ if(!(n.d>0))return 1e9;
+ return h?Math.floor((3*n.d+(h.avg||n.d))/4)+(h.jitter||0)+h.loss*20:n.d;
 }
 function drawNodes(){
  const list=filtered();
@@ -1225,6 +1343,9 @@ function click(op,i){
  case 'toggle':if(!state.busy)state.running?send('stop'):choose(state.mode);break;
  case 'mode':
    modal(t('hero_mode'),Object.entries(modes).map(([k,[,,glyph]])=>btn('choose',icon(glyph)+'<span>'+modeTitle(k)+'<small>'+modeDesc(k)+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
+ case 'usageApply':applyUsage();break;
+ case 'usageClear':case 'usagePick':usageNode=op==='usageClear'||usageNode===i?'':i;requestUsage();break;
+ case 'usageNext':case 'usagePrev':usagePage+=op==='usageNext'?1:-1;drawUsage();break;
  case 'portDialog':openPortDialog();break;
  case 'portReset':$('editPort').value='7890';validatePortDialog();$('editPort').select();break;
  case 'portSave':
@@ -1681,6 +1802,14 @@ function checkView(){
    updateDelay({index:0,delay:1280,health:{ok:7,total:10,loss:30},speedDone:1});
    if(rate(0).textContent!=='70%')throw Error('probe rate update');
    if(!$('heroDelay').classList.contains('ok')||state.probeIssues[0]||$('nodeDelay0').title!==t('probe_ok'))throw Error('probe recovery');
+   go('connections');
+   const oldUsage=usageData,graph=$('usageGraph').checked;
+   usageData={rows:[{id:'test',name:'Long node '.repeat(12),up:12000,down:6800000}],points:[[0,0],[12000,6800000]],step:30,start:0,end:60};
+   $('usageGraph').checked=true;drawUsage();
+   if(!$('usageChart').querySelector('svg')||overflow($('usageCard'))||overflow($('usageRows')))throw Error('traffic chart '+lang+theme);
+   $('usageGraph').checked=false;drawUsage();
+   if(!$('usageChart').hidden||!$('usageRows').querySelector('button'))throw Error('traffic list');
+   $('usageGraph').checked=graph;usageData=oldUsage;drawUsage();
    state.platform={...state.platform,windows:true};state.manualTakeover=false;
    go('home');render();openPortDialog();
    if(!$('manualTakeover')||$('manualTakeover').checked)throw Error('manual takeover default');
@@ -1733,9 +1862,11 @@ host?.addEventListener('message',({data:m})=>{
  if(m.trayAction)handleTrayAction(m);
  switch(m.event){
  case 'state':
+   if(page==='connections'&&state.running&&!m.running&&!pause)requestUsage();
    state=m;render();
    if(testing&&!window.checkScheduled){window.checkScheduled=true;setTimeout(checkView,650)}
    break;
+ case 'usage':acceptUsage(m);break;
  case 'stats':stats(m);break;
  case 'wallpaper':wallpaperUri=m.data||'';applyAppearance();break;
  case 'delay':updateDelay(m);break;

@@ -31,15 +31,18 @@ class NodeStats:
         delays=[d for flag,d in buf if flag and d is not None]
         loss=round((total-ok)*100/total)
         avg=round(sum(delays)/len(delays)) if delays else None
-        return dict(ok=ok,total=total,loss=loss,avg=avg)
+        jitter=round(sum(abs(ms-avg) for ms in delays)/len(delays)) if delays else 0
+        return dict(ok=ok,total=total,loss=loss,avg=avg,jitter=jitter)
 
     def snapshot(self):
         return {str(i):s for i in sorted(self.samples) if (s:=self.summary(i))}
 
     def score(self, index, delay):
         s=self.summary(index)
-        loss=s["loss"] if s else 0
-        return int(delay)+int(loss*20)
+        if not s: return int(delay)
+        # Recent success gets the most weight, but a single lucky sample cannot
+        # conceal sustained loss or variation in the rolling window.
+        return (3*int(delay)+(s["avg"] or int(delay)))//4+s["jitter"]+20*s["loss"]
 
     def clear(self):
         self.samples.clear()
@@ -85,6 +88,7 @@ class Guard:
         self.next_fast=time.monotonic()+300
         self.busy=False
         self.cooldown=0
+        self.scan_cursor=0
 
     def _candidates(self,exclude):
         if self.eligible is not None:
@@ -92,7 +96,11 @@ class Guard:
         return [i for i in range(self.count) if i!=exclude]
 
     async def _scan_best(self,exclude):
-        others=self._candidates(exclude)[:25]
+        others=self._candidates(exclude)
+        if len(others)>25:
+            start=self.scan_cursor%len(others)
+            self.scan_cursor=(start+25)%len(others)
+            others=(others[start:]+others[:start])[:25]
         best=None
         for start in range(0,len(others),5):
             group=others[start:start+5]

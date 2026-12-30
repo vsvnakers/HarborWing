@@ -44,6 +44,21 @@ pub struct Attempt {
     _probe: Option<Arc<()>>,
 }
 
+// Milliseconds of latency, variation and a decaying failure penalty.
+// Preserve policy ordering: compare quality only among equally eligible peers.
+struct Quality {
+    mean: u64,
+    jitter: u64,
+    penalty: u64,
+    until: Instant,
+}
+
+impl Quality {
+    fn cost(&self) -> u64 {
+        self.mean + self.jitter + self.penalty
+    }
+}
+
 /// Per-host bad-node short-term cooldown memory so requests that failed on one proxy IP
 /// immediately route around it for 5 minutes without stalling other hosts.
 #[derive(Default)]
@@ -54,7 +69,7 @@ pub struct FailoverMemory {
     pub coalesced: AtomicU64,
     cooling: RwLock<HashMap<(String, usize), Instant>>,
     // Bounded by the configured node count, independent of destination count.
-    quality: RwLock<HashMap<usize, (u64, Instant)>>,
+    quality: RwLock<HashMap<usize, Quality>>,
     pub attempts: AtomicU64,
     pub recovered: AtomicU64,
 }
@@ -70,13 +85,22 @@ impl FailoverMemory {
         self.quality.write().unwrap().clear();
     }
 
-    pub fn observe(&self, index: usize, elapsed: Duration, success: bool) {
-        let cost = if success { elapsed.as_millis().min(6000) as u64 } else { 6000 };
+    pub fn observe(&self, attempt: &Attempt, elapsed: Duration, success: bool) {
+        let ms = elapsed.as_millis().clamp(1, 6000) as u64;
         let now = Instant::now();
         let mut scores = self.quality.write().unwrap();
-        let previous = scores.get(&index).filter(|(_, until)| *until > now);
-        let ewma = previous.map_or(cost, |(old, _)| (3 * old + cost) / 4);
-        scores.insert(index, (ewma, now + Duration::from_secs(300)));
+        if attempt.network != self.network.load(Ordering::Relaxed) { return; }
+        let old = scores.get(&attempt.index).filter(|q| q.until > now);
+        let (mean, jitter, penalty) = if success {
+            old.map_or((ms, 0, 0), |q| (
+                (3 * q.mean + ms) / 4,
+                (3 * q.jitter + q.mean.abs_diff(ms)) / 4,
+                3 * q.penalty / 4,
+            ))
+        } else {
+            old.map_or((1000, 0, 1500), |q| (q.mean, q.jitter, (q.penalty + 1500).min(6000)))
+        };
+        scores.insert(attempt.index, Quality { mean, jitter, penalty, until: now + Duration::from_secs(300) });
     }
 
     #[cfg(test)]
@@ -232,8 +256,8 @@ impl FailoverMemory {
             });
             let cost = quality
                 .get(&idx)
-                .filter(|(_, until)| *until > now)
-                .map_or(1000, |(cost, _)| *cost);
+                .filter(|q| q.until > now)
+                .map_or(1000, Quality::cost);
             let rank = (open, stale, idx != primary, !preferred, cost, idx);
             let pos = best.partition_point(|entry| entry < &rank);
             if pos < 4 {
@@ -1251,6 +1275,21 @@ mod tests {
     }
 
     #[test]
+    fn quality_penalizes_jitter_and_discards_old_network_samples() {
+        let f = FailoverMemory::default();
+        let a = f.begin(1, true).unwrap();
+        let b = f.begin(2, true).unwrap();
+        for ms in [10, 180, 10, 180, 10] {
+            f.observe(&a, Duration::from_millis(ms), true);
+            f.observe(&b, Duration::from_millis(90), true);
+        }
+        assert_eq!(f.candidates("x", 0, &[0,1,2], &[], false), [0,2,1]);
+        f.clear();
+        f.observe(&b, Duration::from_millis(20), true);
+        assert!(f.quality.read().unwrap().is_empty());
+    }
+
+    #[test]
     fn ai_policy_has_no_global_fallback() {
         let mut data = json!({
             "fallback":true, "node-regions":["HK","JP","MO","US","SG"],
@@ -1316,13 +1355,13 @@ mod tests {
             vec![1]
         );
         assert!(Arc::ptr_eq(&c.node_peers[0], &c.node_peers[2]));
-        c.failover.observe(3, Duration::from_millis(12), true);
+        c.failover.observe(&c.failover.begin(3, true).unwrap(), Duration::from_millis(12), true);
         assert_eq!(
             c.failover
                 .candidates("x", 0, &c.eligible, c.peers_of(0), false),
             vec![0, 2, 3, 1]
         );
-        c.failover.observe(3, Duration::from_millis(10), false);
+        c.failover.observe(&c.failover.begin(3, true).unwrap(), Duration::from_millis(10), false);
         assert_eq!(
             c.failover
                 .candidates("x", 0, &c.eligible, c.peers_of(0), false),

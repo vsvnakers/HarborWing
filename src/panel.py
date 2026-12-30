@@ -90,7 +90,9 @@ class Panel:
         if op == "quit":
             return {"quit":True}
         private=[]
-        if op == "ruleSet":
+        if op == "usage":
+            private.append(await self.service.usage_report(msg))
+        elif op == "ruleSet":
             # A draft belongs to the requesting tab only, never the poll backlog.
             try:
                 lines=await aio.to_thread(filters.import_ruleset,msg.get("text"),msg.get("action"))

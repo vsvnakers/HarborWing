@@ -129,8 +129,9 @@ class ChannelTracker:
         return result, conn_channels
 
 
-def describe(core,port,names,channels=None,tracker=None):
+def describe(core,port,names,channels=None,tracker=None,usage=None):
     raw=core.call("connections")
+    if usage is not None: usage.sample(raw)
     conns=raw.get("connections") or []
     ch_stats=None
     conn_channels={}

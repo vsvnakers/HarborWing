@@ -19,7 +19,6 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    task::JoinSet,
 };
 use tokio_rustls::{
     rustls::{
@@ -244,34 +243,10 @@ pub(crate) async fn connect_addr(addr: SocketAddr, if_index: u32) -> io::Result<
 }
 
 pub async fn tcp_if(d: &Endpoint, local: u16, if_index: u32) -> io::Result<Pipe> {
-    if let Some(addr) = crate::dialer::literal(&d.host, d.port, local) {
-        return Ok(Box::new(connect_addr(addr?, if_index).await?));
-    }
-    let candidates = crate::dialer::candidates(&d.host, d.port, local, if_index).await?;
-    if candidates.len() == 1 {
-        return Ok(Box::new(connect_addr(candidates[0], if_index).await?));
-    }
-    let mut pending = candidates.into_iter();
-    let mut attempts = JoinSet::new();
-    let mut last = bad();
-    // Start another candidate immediately on failure. A stalled connection
-    // gets a short head start; dropping the set cancels all losing attempts.
-    loop {
-        if let Some(addr) = pending.next() {
-            attempts.spawn(connect_addr(addr, if_index));
-        }
-        if attempts.is_empty() {
-            return Err(last);
-        }
-        tokio::select! {
-            result = attempts.join_next() => match result {
-                Some(Ok(Ok(stream))) => return Ok(Box::new(stream)),
-                Some(Ok(Err(error))) => last = error,
-                _ => {}
-            },
-            _ = tokio::time::sleep(Duration::from_millis(150)), if pending.len() > 0 => {}
-        }
-    }
+    let stream = crate::dialer::race(&d.host, d.port, local, if_index, false, |addr| {
+        connect_addr(addr, if_index)
+    }).await?;
+    Ok(Box::new(stream))
 }
 
 pub async fn open_node_idx(c: &Config, node_idx: Option<usize>, n: &Value) -> io::Result<Pipe> {
@@ -556,7 +531,7 @@ impl DialPlan {
             self.remaining = self.remaining.saturating_sub(elapsed);
             match result {
                 Ok(pipe) => {
-                    c.failover.observe(idx, elapsed, true);
+                    c.failover.observe(&attempt, elapsed, true);
                     if first_dial && self.tried.len() > 1 {
                         c.failover.recovered.fetch_add(1, Relaxed);
                     }
@@ -573,7 +548,7 @@ impl DialPlan {
                     ) {
                         let node_fault = !err.get_ref().is_some_and(|e| e.is::<TargetRejected>());
                         if node_fault {
-                            c.failover.observe(idx, elapsed, false);
+                            c.failover.observe(&attempt, elapsed, false);
                         }
                         c.failure(&d.host, &attempt, node_fault);
                     }

@@ -9,6 +9,7 @@ publish = false
 low-memory = []
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-util = "0.7"
 regex-syntax = "0.8"
 regex-automata = "0.4"

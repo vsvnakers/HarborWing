@@ -73,6 +73,37 @@
 </article><article><h3 data-i18n="subs_saved_title">已保存的订阅</h3><p data-i18n="subs_saved_desc">自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
 <section hidden id="connections">
 <div id="connStats" class="conn-stats"></div>
+<article class="usage-card" id="usageCard">
+ <div class="row wrap usage-head">
+  <h3 data-i18n="usage_title">节点流量排行</h3>
+  <div class="row wrap usage-actions">
+   <select id="usageRange" data-i18n-title="usage_range" aria-label="时间范围">
+    <option value="1" data-i18n="usage_h1">近 1 小时</option><option value="6" data-i18n="usage_h6">近 6 小时</option>
+    <option value="24" selected data-i18n="usage_h24">近 24 小时</option><option value="168" data-i18n="usage_h168">近 7 天</option>
+    <option value="hours" data-i18n="usage_hours">指定小时数</option><option value="custom" data-i18n="usage_custom">自定义时段</option>
+   </select>
+   <select id="usageSort" data-i18n-title="usage_sort" aria-label="排序">
+    <option value="total" data-i18n="usage_total">总流量</option><option value="down" data-i18n="usage_down">下载</option><option value="up" data-i18n="usage_up">上传</option>
+   </select>
+   <label class="check"><input type="checkbox" id="usageOnly"><span data-i18n="usage_only">仅节点</span></label>
+   <label class="check"><input type="checkbox" id="usageGraph" checked><span data-i18n="usage_graph">图表</span></label>
+  </div>
+ </div>
+ <div class="row wrap usage-editor" id="usageEditor" hidden>
+  <label id="usageHourField"><span data-i18n="usage_last">最近小时数</span> <input type="number" min="1" max="720" value="12" id="usageHours"></label>
+  <label id="usageStartField"><span data-i18n="usage_start">开始</span> <input type="datetime-local" id="usageStart"></label>
+  <label id="usageEndField"><span data-i18n="usage_end">结束</span> <input type="datetime-local" id="usageEnd"></label>
+  <button data-do="usageApply" class="primary" data-i18n="usage_apply">查询</button>
+ </div>
+ <div class="row wrap usage-caption"><span class="small" id="usageCaption"></span><button id="usageClear" class="bare" data-do="usageClear" hidden></button></div>
+ <div id="usageTotals" class="usage-totals"></div>
+ <div id="usageChart" hidden></div>
+ <div id="usageRows"></div>
+ <div class="row wrap usage-foot">
+  <span class="small" data-i18n="usage_note">按分钟统计，保留 30 天。点击节点查看趋势。</span>
+  <div id="usagePages" class="row right" hidden><button class="bare" data-do="usagePrev">‹</button><span class="small"></span><button class="bare" data-do="usageNext">›</button></div>
+ </div>
+</article>
 <article class="ch-mon-card" id="chMonCard">
 <div class="row wrap ch-mon-head"><h3 data-i18n="ch_mon_title">专用频道实时流量</h3><span id="chMonBadge" class="tag"></span><span id="chMonBrief" class="small ch-mon-brief"></span><button class="bare right" data-do="openChannelsCfg" data-i18n="ch_mon_cfg">配置频道 ↗</button><button id="chMonToggle" class="bare ch-collapse" data-do="toggleChMonitor" aria-expanded="true"></button></div>
 <div id="chMonBody" class="ch-mon-body">

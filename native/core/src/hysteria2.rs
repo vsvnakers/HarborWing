@@ -1102,6 +1102,13 @@ fn create_std_udp_socket(v4: bool, if_index: u32, is_loopback: bool) -> io::Resu
 async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
     let host = n["server"].as_str().ok_or_else(bad)?;
     let port = n["port"].as_u64().ok_or_else(bad)? as u16;
+    let if_index = c.outbound_if.load(Ordering::Relaxed);
+    crate::dialer::race(host, port, c.port, if_index, true, |server_addr| {
+        connect_address(n, host, if_index, server_addr)
+    }).await
+}
+
+async fn connect_address(n: &Value, host: &str, if_index: u32, server_addr: SocketAddr) -> io::Result<Hy2Session> {
     let password = n["password"].as_str().filter(|s| !s.is_empty()).ok_or_else(bad)?;
     let sni = n["sni"]
         .as_str()
@@ -1154,8 +1161,6 @@ async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
     transport.max_concurrent_bidi_streams(VarInt::from_u32(256));
     client_cfg.transport_config(Arc::new(transport));
 
-    let if_index = c.outbound_if.load(Ordering::Relaxed);
-    let server_addr = crate::dialer::first(host, port, c.port, if_index).await?;
     let std_sock = create_std_udp_socket(
         server_addr.is_ipv4(),
         if_index,
@@ -1221,7 +1226,10 @@ async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
-    tokio::spawn(async move {
+    // Authentication may still lose an address race or be cancelled by the dial
+    // budget. Tie the driver to that attempt until a session takes ownership.
+    let mut drivers = tokio::task::JoinSet::new();
+    drivers.spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
@@ -1280,6 +1288,7 @@ async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
         .map(|s| s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    drivers.detach_all();
     let session = Hy2Session {
         born: std::time::Instant::now(),
         conn,
