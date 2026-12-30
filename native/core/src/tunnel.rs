@@ -36,7 +36,9 @@ const FIRST_FRAME: usize = 4096;
 const VMESS_TCP_CHUNK: usize = 15000;
 const VMESS_WRITE_BATCH: usize = 65536;
 const SS_PIPE_READ_BUF: usize = 80 * 1024;
-const SS_PIPE_WRITE_BUF: usize = 80 * 1024;
+// Small AEAD records still benefit from batching. A full AEAD-2022 record
+// is already one large write, so don't copy it into a second staging buffer.
+const SS_DIRECT_THRESHOLD: usize = 32 * 1024;
 const SS_WRITE_BATCH: usize = 65532;
 
 fn ss(n: &Value, d: &Endpoint) -> io::Result<(ServerConfig, Address)> {
@@ -953,8 +955,11 @@ impl AsyncRead for SsPipe {
             }
             return Poll::Ready(Ok(()));
         }
+        if buf.remaining() >= SS_DIRECT_THRESHOLD {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
         if this.read_buf.is_empty() {
-            this.read_buf.resize(SS_PIPE_READ_BUF, 0);
+            this.read_buf.resize(if crate::LOW_MEMORY { 8192 } else { SS_PIPE_READ_BUF }, 0);
         }
         let mut rb = ReadBuf::new(&mut this.read_buf);
         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
@@ -980,11 +985,20 @@ impl AsyncRead for SsPipe {
 impl AsyncWrite for SsPipe {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
+        cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.write_buf.capacity() == 0 {
-            self.write_buf.reserve(SS_PIPE_WRITE_BUF);
+        if buf.len() >= SS_DIRECT_THRESHOLD && !self.has_pending_write() {
+            // The record belongs to the cipher writer only for this poll.
+            // Accept it atomically and retain just the unsent suffix on backpressure.
+            let sent = match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => 0,
+            };
+            self.write_buf.extend_from_slice(&buf[sent..]);
+            return Poll::Ready(Ok(buf.len()));
         }
         self.write_buf.extend_from_slice(buf);
         Poll::Ready(Ok(buf.len()))
@@ -1613,6 +1627,30 @@ impl Datagram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ss_large_record_retains_only_unwritten_bytes() {
+        for initially_full in [false, true] {
+            let (mut io, mut peer) = tokio::io::duplex(113);
+            if initially_full {
+                io.write_all(&[7; 113]).await.unwrap();
+            }
+            let mut pipe = SsPipe::new(Box::new(io));
+            let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+            pipe.write_all(&data).await.unwrap();
+            let sent = if initially_full { 0 } else { 113 };
+            assert_eq!(pipe.write_buf, data[sent..]);
+            if initially_full {
+                peer.read_exact(&mut [0; 113]).await.unwrap();
+            }
+            let mut echo = Vec::new();
+            let (written, read) = tokio::join!(pipe.shutdown(), peer.read_to_end(&mut echo));
+            written.unwrap();
+            assert_eq!(read.unwrap(), data.len());
+            assert_eq!(echo, data);
+            assert!(!pipe.has_pending_write());
+        }
+    }
 
     #[tokio::test]
     async fn vmess_partial_io_preserves_boundaries_and_payload() {

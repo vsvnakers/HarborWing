@@ -585,7 +585,10 @@ async fn relay_stream<C: AsyncRead + AsyncWrite + Unpin>(client: &mut C, remote:
     let stats = remote.stats.clone();
     let permit = stats.large_relays.try_acquire().ok();
     let size = if permit.is_some() { COPY_BUF_SIZE } else { 8192 };
-    tokio::io::copy_bidirectional_with_sizes(client, remote, size, size).await?;
+    // The upstream record limit constrains encoding, not the decoded
+    // direction. Leave room for a full 64 KiB downstream record.
+    let down = if permit.is_some() { 65536 } else { size };
+    tokio::io::copy_bidirectional_with_sizes(client, remote, size, down).await?;
     Ok(())
 }
 
@@ -1120,7 +1123,7 @@ mod stats_tests {
         assert!(stats.large_relays.try_acquire().is_err());
         drop(held);
         assert_eq!(stats.large_relays.available_permits(), LARGE_RELAYS);
-        let maximum = 2 * (LARGE_RELAYS * COPY_BUF_SIZE + (MAX_ACTIVE_CONNS-LARGE_RELAYS)*8192);
+        let maximum = LARGE_RELAYS * (COPY_BUF_SIZE + 65536) + 2 * (MAX_ACTIVE_CONNS-LARGE_RELAYS)*8192;
         assert!(maximum <= 46 * 1024 * 1024);
     }
 
