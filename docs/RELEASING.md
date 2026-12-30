@@ -5,8 +5,10 @@
 
 ## 发布
 
+本流程的版本号和 GitHub Release 仅用于 Windows x64。iOS 的版本号与构建号由 `native/ios/project.yml` 单独管理。同步 iOS 源码不触发 iOS 分发，Windows 发版也不修改 iOS 版本。
+
 普通 push、PR、手动运行仅构建和检查。仅仓库自身两个长期分支的 push 事件可发布。
-更新 Launcher.cs 中的版本，确认最后一条提交消息只有以下格式的一行，替换为更高的版本。
+更新 native/windows/Launcher.cs 和 src/updater.py 中的版本，确认最后一条提交消息只有以下格式的一行，替换为更高的版本。
 
 - develop 使用 `Release HarborWing v0.6.0-beta.1`
 - main 使用 `Release HarborWing v0.6.0`

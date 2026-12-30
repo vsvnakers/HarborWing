@@ -6,7 +6,7 @@
 
 **轻盈、直观、开箱即用的本地代理工作台。**
 
-[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载 v0.6.3 正式版](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[核心功能](#核心功能)　·　[快速开始](#快速开始)
+[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载 v0.6.5 正式版](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[核心功能](#核心功能)　·　[快速开始](#快速开始)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/night.png">
@@ -19,16 +19,16 @@
 
 ---
 
-## 下载 · v0.6.3
+## 下载 · Windows x64 v0.6.5
 
-> [最新正式版（v0.6.3）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[全部发布记录](https://github.com/vsvnakers/HarborWing/releases)
+> [最新正式版（v0.6.5）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[全部发布记录](https://github.com/vsvnakers/HarborWing/releases)
 >
 > HarborWing 是本地代理客户端，节点与订阅由你自行提供。Windows x64 版本均为单文件独立包，下载后双击即可运行，无需另装运行环境。
 
 | 版本 | 下载（Windows x64） | 说明 |
 | --- | --- | --- |
-| **桌面版** | [HarborWing-Desktop.exe](https://github.com/vsvnakers/HarborWing/releases/download/v0.6.3/HarborWing-Desktop.exe) | 独立桌面窗口，关闭时自动最小化到现代系统托盘 |
-| **网页版** | [HarborWing-Web.exe](https://github.com/vsvnakers/HarborWing/releases/download/v0.6.3/HarborWing-Web.exe) | 在默认浏览器打开本机控制台，关闭标签页后后台常驻 |
+| **桌面版** | [HarborWing-Desktop.exe](https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Desktop.exe) | 独立桌面窗口，关闭时自动最小化到现代系统托盘 |
+| **网页版** | [HarborWing-Web.exe](https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Web.exe) | 在默认浏览器打开本机控制台，关闭标签页后后台常驻 |
 
 - 普通代理与跟随模式**无需管理员权限**；TUN 模式需要管理员权限。
 - 程序尚未进行代码签名，下载后请对照 Release 中的 `SHA256SUMS.txt` 校验文件完整性。

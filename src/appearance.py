@@ -62,7 +62,11 @@ def apply(desk,persist=False):
         root.option_add("*TCombobox*Listbox."+key,value)
     for combo in (desk.theme_box,desk.proto_box,*desk.combos):
         path=combo.tk.call("ttk::combobox::PopdownWindow",str(combo))
-        combo.tk.call(str(path)+".f.l","configure","-background",paper,"-foreground",ink,"-selectbackground","#16657a","-selectforeground","white")
+        # Aqua uses a native menu instead of Tk's listbox.
+        listbox=str(path)+".f.l"
+        if not combo.tk.call("winfo","exists",listbox):
+            continue
+        combo.tk.call(listbox,"configure","-background",paper,"-foreground",ink,"-selectbackground","#16657a","-selectforeground","white")
 
 def logo(root,head):
     file=Path(__file__).resolve().parents[1]/"docs"/"harbor.png"
