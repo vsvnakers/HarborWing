@@ -95,6 +95,8 @@ def _remove_node_index(d, i, empty_default="BLOCK"):
     d["lines"] = "\n".join(reindexed)
 
 
+UI_LANGUAGES = ("zh", "zh-Hant", "en", "ja", "ko")
+
 def _default_appearance():
     return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",hasBg=False,bgMime="",lang="zh")
 
@@ -186,7 +188,7 @@ class Service:
                     if saved.get("style") in UI_STYLES: self.appearance["style"]=saved["style"]
                     if saved.get("bgPreset") in BG_PRESETS: self.appearance["bgPreset"]=saved["bgPreset"]
                     if saved.get("radius") in RADIUS_MODES: self.appearance["radius"]=saved["radius"]
-                    if saved.get("lang") in ("zh","en"): self.appearance["lang"]=saved["lang"]
+                    if saved.get("lang") in UI_LANGUAGES: self.appearance["lang"]=saved["lang"]
                     for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                         if k in saved:
                             self.appearance[k]=max(lo,min(hi,int(saved[k])))
@@ -785,7 +787,7 @@ class Service:
             return
         if op=="appearance":
             if msg.get("reset"):
-                self.appearance=_default_appearance()
+                self.appearance=dict(_default_appearance(),lang=self.appearance["lang"])
                 self.wallpaper_uri=""
                 WALLPAPER_FILE.unlink(missing_ok=True)
                 self._save_appearance()
@@ -838,7 +840,7 @@ class Service:
                 if msg["radius"] not in RADIUS_MODES: raise ValueError("未知圆角风格")
                 self.appearance["radius"]=msg["radius"]
             if "lang" in msg:
-                if msg["lang"] not in ("zh","en"): raise ValueError("不支持的界面语言")
+                if msg["lang"] not in UI_LANGUAGES: raise ValueError("不支持的界面语言")
                 self.appearance["lang"]=msg["lang"]
             for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                 if k in msg:
@@ -1250,7 +1252,7 @@ class Service:
             if isinstance(app_cfg,dict):
                 if app_cfg.get("style") in UI_STYLES: self.appearance["style"]=app_cfg["style"]
                 if app_cfg.get("radius") in ("sharp","standard","round"): self.appearance["radius"]=app_cfg["radius"]
-                if app_cfg.get("lang") in ("zh","en"): self.appearance["lang"]=app_cfg["lang"]
+                if app_cfg.get("lang") in UI_LANGUAGES: self.appearance["lang"]=app_cfg["lang"]
                 if app_cfg.get("bgPreset") in BG_PRESETS and app_cfg.get("bgPreset")!="custom":
                     self.appearance["bgPreset"]=app_cfg["bgPreset"]
                 self._save_appearance()

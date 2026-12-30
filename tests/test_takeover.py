@@ -289,6 +289,35 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("IP-CIDR,172.16.0.0/16,DIRECT,no-resolve", cfg["rules"])
         self.assertIn("DOMAIN-REGEX,^[^.]+$,DIRECT", cfg["rules"])
 
+    async def test_language_round_trip_and_backup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            events=[]
+            with patch.object(b, "HOME", root), patch.object(b, "load", lambda: {}), \
+                 patch.object(b, "save", lambda data: None), patch.object(b, "autostart_get", lambda: False), \
+                 patch.object(service, "PREF", root / "appearance.txt"), \
+                 patch.object(service, "WALLPAPER_FILE", root / "wallpaper.bin"), \
+                 patch.object(service, "APPEARANCE_FILE", root / "appearance.json"):
+                svc=service.Service(events.append)
+                self.addAsyncCleanup(svc.shutdown)
+                self.assertEqual(svc.appearance["lang"], "zh")
+                for lang in ("zh", "zh-Hant", "ja", "ko", "en"):
+                    with self.subTest(lang=lang):
+                        await svc.action(dict(cmd="appearance", lang=lang))
+                        reopened=service.Service(events.append)
+                        self.addAsyncCleanup(reopened.shutdown)
+                        self.assertEqual(reopened.appearance["lang"], lang)
+                        await svc.action(dict(cmd="exportBackup", includeNodes=False))
+                        backup=next(m["content"] for m in reversed(events) if m.get("event")=="backupData")
+                        await svc.action(dict(cmd="appearance", lang="en" if lang=="zh" else "zh"))
+                        await svc.action(dict(cmd="importBackup", content=backup))
+                        self.assertEqual(svc.appearance["lang"], lang)
+                        await svc.action(dict(cmd="appearance", reset=True))
+                        self.assertEqual(svc.appearance["lang"], lang)
+                with self.assertRaises(ValueError):
+                    await svc.action(dict(cmd="appearance", lang="invalid"))
+                self.assertEqual(svc.appearance["lang"], "en")
+
     async def test_service_bypass_crud_and_language_persistence(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         events = []

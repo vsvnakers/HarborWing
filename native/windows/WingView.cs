@@ -29,7 +29,11 @@ class TraySnap {
     public string def = "DIRECT";
     public int port = 7890;
     public string node = "";
-    public string lang = "zh";
+    public Dictionary<string, object> labels = new Dictionary<string, object>();
+    public string TextFor(string key, string fallback) {
+        object label;
+        return labels.TryGetValue(key, out label) && label is string ? (string)label : fallback;
+    }
     public int nodesCount;
     public string sysOwner = "";
     public List<TrayNodeItem> topNodes = new List<TrayNodeItem>();
@@ -108,8 +112,6 @@ class TrayNodesForm : Form {
     }
 
     int Px(float v) { return (int)Math.Round(v * sc); }
-    bool En() { return snap != null && string.Equals(snap.lang, "en", StringComparison.OrdinalIgnoreCase); }
-    string T(string zh, string en) { return En() ? en : zh; }
 
     void ApplyChrome() {
         if (!IsHandleCreated) return;
@@ -250,7 +252,7 @@ class TrayNodesForm : Form {
                         });
                     }
                     using (var tb = new SolidBrush(emerald)) {
-                        g.DrawString(T("一键测速选最快", "Pick Fastest Node"), fBold, tb, new RectangleF(rh.rect.X + Px(31), rh.rect.Y, rh.rect.Width - Px(40), rh.rect.Height), sfLeft);
+                        g.DrawString(snap.TextFor("tray_fast", "一键测速选最快"), fBold, tb, new RectangleF(rh.rect.X + Px(31), rh.rect.Y, rh.rect.Width - Px(40), rh.rect.Height), sfLeft);
                     }
                     using (var dp = new Pen(divider, 1f)) g.DrawLine(dp, Px(10), rh.rect.Bottom + Px(4f), Width - Px(10), rh.rect.Bottom + Px(4f));
                     continue;
@@ -270,7 +272,7 @@ class TrayNodesForm : Form {
                 } else {
                     using (var dp = new Pen(sub, 1.2f * sc)) g.DrawEllipse(dp, cx - Px(3f), cy - Px(3f), Px(6f), Px(6f));
                 }
-                string dText = n.delay > 0 ? (n.delay + "ms") : (n.delay == 0 ? T("未测通", "Err") : "-");
+                string dText = n.delay > 0 ? (n.delay + "ms") : (n.delay == 0 ? snap.TextFor("tray_err", "未测通") : "-");
                 Color dCol = n.delay > 0 ? emerald : (n.delay == 0 ? danger : sub);
                 RectangleF nameRect = new RectangleF(rh.rect.X + Px(26), rh.rect.Y, rh.rect.Width - Px(78), rh.rect.Height);
                 using (var tb = new SolidBrush(n.active ? emerald : txt)) {
@@ -353,9 +355,6 @@ class TrayMenuForm : Form {
 
     int Px(float v) { return (int)Math.Round(v * sc); }
 
-    bool En() { return snap != null && string.Equals(snap.lang, "en", StringComparison.OrdinalIgnoreCase); }
-
-    string T(string zh, string en) { return En() ? en : zh; }
 
     void ApplyChrome() {
         if (!IsHandleCreated) return;
@@ -737,7 +736,7 @@ class TrayMenuForm : Form {
             using (var rim = new SolidBrush(cardBg)) g.FillEllipse(rim, orb.Right - Px(8.5f), orb.Bottom - Px(8.5f), Px(9.5f), Px(9.5f));
             using (var db = new SolidBrush(stateCol)) g.FillEllipse(db, orb.Right - Px(7f), orb.Bottom - Px(7f), Px(6.5f), Px(6.5f));
 
-            string badgeTxt = snap.busy ? T("处理中", "Busy") : (isTun ? "TUN" : (snap.running ? (T("运行中", "On") + " :" + snap.port) : T("已停止", "Off")));
+            string badgeTxt = snap.busy ? snap.TextFor("status_busy", "处理中") : (isTun ? "TUN" : (snap.running ? (snap.TextFor("status_on", "运行中") + " :" + snap.port) : snap.TextFor("status_off", "已停止")));
             SizeF bSz = g.MeasureString(badgeTxt, fSmallBold);
             float bw = Math.Min(Px(106), bSz.Width + Px(12));
             RectangleF badgeRect = new RectangleF(hdr.Right - bw - Px(9), hdr.Y + Px(8), bw, Px(18));
@@ -749,10 +748,10 @@ class TrayMenuForm : Form {
             using (var tb = new SolidBrush(txt)) {
                 g.DrawString("HarborWing", fTitle, tb, new RectangleF(tx, hdr.Y + Px(7), twTitle, Px(20)), sfLeft);
             }
-            string modeLbl = snap.mode == "system" ? T("系统代理", "System") : (snap.mode == "tun" ? "TUN" : (snap.mode == "local" ? T("本地代理", "Local") : T("跟随系统", "Follow")));
+            string modeLbl = snap.mode == "system" ? snap.TextFor("mode_system", "系统代理") : (snap.mode == "tun" ? "TUN" : (snap.mode == "local" ? snap.TextFor("mode_local", "本地代理") : snap.TextFor("mode_follow", "跟随系统")));
             string subLine = snap.running
                 ? (!string.IsNullOrEmpty(snap.node) ? (snap.node + " · " + modeLbl) : (modeLbl + " · 127.0.0.1:" + snap.port))
-                : T("点击打开工作台或下方快捷启动", "Click to open dashboard");
+                : snap.TextFor("tray_open", "点击打开工作台或下方快捷启动");
             using (var sb = new SolidBrush(sub)) {
                 g.DrawString(subLine, fSmall, sb, new RectangleF(tx, hdr.Y + Px(27), hdr.Right - tx - Px(10), Px(18)), sfLeft);
             }
@@ -763,7 +762,7 @@ class TrayMenuForm : Form {
             Rectangle segTrack = new Rectangle(hits[0].rect.X, hits[1].rect.Y - Px(3), hits[0].rect.Width, Px(32));
             using (var tb = new SolidBrush(trackBg)) TrayGfx.FillRound(g, tb, segTrack, 8f * sc);
             string[] polVals = new string[] { "PROXY", "DIRECT", "BLOCK" };
-            string[] polNames = new string[] { T("代理", "Proxy"), T("直连", "Direct"), T("拦截", "Block") };
+            string[] polNames = new string[] { snap.TextFor("act_PROXY", "代理"), snap.TextFor("act_DIRECT", "直连"), snap.TextFor("act_BLOCK", "拦截") };
             bool polMuted = snap.mode == "follow";
             for (int i = 0; i < 3; i++) {
                 HitItem hi = hits[1 + i];
@@ -809,15 +808,15 @@ class TrayMenuForm : Form {
                 DrawRowIcon(g, hi.id, icRect, icCol);
 
                 string label = "";
-                if (hi.id == "system") label = T("系统代理", "System Proxy");
-                else if (hi.id == "tun") label = T("TUN 模式", "TUN Mode");
-                else if (hi.id == "power") label = snap.running ? T("停止代理", "Stop Proxy") : T("启动代理", "Start Proxy");
-                else if (hi.id == "switchNode") label = T("切换节点", "Switch Node");
-                else if (hi.id == "open2") label = T("打开工作台", "Open Dashboard");
-                else if (hi.id == "nodes") label = T("代理节点", "Proxy Nodes");
-                else if (hi.id == "connections") label = T("流量与进程", "Traffic & Processes");
-                else if (hi.id == "copy") label = T("复制代理地址", "Copy Proxy");
-                else if (hi.id == "quit") label = T("退出 HarborWing", "Quit HarborWing");
+                if (hi.id == "system") label = snap.TextFor("mode_system", "系统代理");
+                else if (hi.id == "tun") label = snap.TextFor("mode_tun", "TUN 模式");
+                else if (hi.id == "power") label = snap.running ? snap.TextFor("tray_stop", "停止代理") : snap.TextFor("tray_start", "启动代理");
+                else if (hi.id == "switchNode") label = snap.TextFor("tray_switch", "切换节点");
+                else if (hi.id == "open2") label = snap.TextFor("tray_open", "打开工作台");
+                else if (hi.id == "nodes") label = snap.TextFor("nav_nodes", "代理节点");
+                else if (hi.id == "connections") label = snap.TextFor("nav_connections", "流量与进程");
+                else if (hi.id == "copy") label = snap.TextFor("tray_copy", "复制代理地址");
+                else if (hi.id == "quit") label = snap.TextFor("tray_quit", "退出 HarborWing");
 
                 float rightPad = (hi.id == "system" || hi.id == "tun") ? Px(48) : (hi.id == "copy" ? Px(72) : (hi.id == "switchNode" ? Px(92) : Px(38)));
                 RectangleF lblRect = new RectangleF(icRect.Right + Px(10), hi.rect.Y, hi.rect.Width - (icRect.Right - hi.rect.X) - Px(12) - rightPad, hi.rect.Height);
@@ -833,7 +832,7 @@ class TrayMenuForm : Form {
                     DrawTogglePill(g, pill, isTun, sky);
                     if (!snap.admin && !isTun) {
                         using (var sb = new SolidBrush(sub)) {
-                            g.DrawString(T("管理员", "Admin"), fSmall, sb, new RectangleF(hi.rect.X, hi.rect.Y, pill.X - hi.rect.X - Px(6), hi.rect.Height), sfRight);
+                            g.DrawString(snap.TextFor("tray_admin", "管理员"), fSmall, sb, new RectangleF(hi.rect.X, hi.rect.Y, pill.X - hi.rect.X - Px(6), hi.rect.Height), sfRight);
                         }
                     }
                 } else if (hi.id == "switchNode") {
@@ -995,23 +994,17 @@ class WingView : Form {
     }
 
     string BuildTooltip() {
-        bool en = string.Equals(snap.lang, "en", StringComparison.OrdinalIgnoreCase);
         string tip;
         if (!snap.running) {
-            tip = en ? "HarborWing · Stopped\nLeft-click to open, right-click for menu"
-                     : "HarborWing · 已停止\n左键打开工作台，右键快捷菜单";
+            tip = "HarborWing · " + snap.TextFor("status_off", "已停止") + "\n" +
+                  snap.TextFor("tray_tip", "左键打开工作台，右键快捷菜单");
         } else {
-            string modeTxt = snap.mode == "tun" ? "TUN"
-                : (snap.mode == "system" ? (en ? "System Proxy" : "系统代理")
-                : (snap.mode == "local" ? (en ? "Local Proxy" : "本地代理") : (en ? "Follow System" : "跟随系统")));
-            string polTxt = snap.def == "PROXY" ? (en ? "Proxy" : "默认代理")
-                : (snap.def == "BLOCK" ? (en ? "Block" : "默认拦截") : (en ? "Direct" : "默认直连"));
-            string head = en ? ("HarborWing · Running (" + modeTxt + ")") : ("HarborWing · 运行中（" + modeTxt + "）");
-            string mid = !string.IsNullOrEmpty(snap.node)
-                ? ((en ? "\nNode: " : "\n节点：") + snap.node)
-                : ((en ? "\nPolicy: " : "\n策略：") + polTxt);
-            string tail = "\n127.0.0.1:" + snap.port;
-            tip = head + mid + tail;
+            string mode = snap.mode == "tun" ? "TUN" : snap.TextFor("mode_" + snap.mode, snap.mode);
+            string detail = !string.IsNullOrEmpty(snap.node)
+                ? snap.TextFor("node", "节点") + " · " + snap.node
+                : snap.TextFor("tray_policy", "策略") + " · " + snap.TextFor("act_" + snap.def, snap.def);
+            tip = "HarborWing · " + snap.TextFor("status_on", "运行中") + " (" + mode + ")\n" +
+                  detail + "\n127.0.0.1:" + snap.port;
         }
         if (tip.Length > 120) tip = tip.Substring(0, 119) + "…";
         return tip;
@@ -1062,7 +1055,9 @@ class WingView : Form {
             next.def = ReadStr(d, "def", "DIRECT");
             next.port = ReadInt(d, "port", 7890);
             next.node = ReadStr(d, "node", "");
-            next.lang = ReadStr(d, "lang", "zh");
+            object labels;
+            if (d.TryGetValue("labels", out labels) && labels is Dictionary<string, object>)
+                next.labels = (Dictionary<string, object>)labels;
             next.nodesCount = ReadInt(d, "nodesCount", 0);
             next.sysOwner = ReadStr(d, "sysOwner", "");
             object rawNodes;

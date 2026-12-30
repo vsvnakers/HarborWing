@@ -25,17 +25,17 @@ window.browserPanel=(()=>{
  async function request(command){
    if(stopped)return;
    clearTimeout(timer);
-   if(!token)return end("请双击 HarborWing-Web.exe，或从桌面设置打开浏览器控制台。");
+   if(!token)return end(t("web_start"));
    const controller=new AbortController();
    const timeout=setTimeout(()=>controller.abort(),65000);
    try{
      const response=await fetch("/api",{method:"POST",signal:controller.signal,credentials:"omit",redirect:"error",
        headers:{"Authorization":"Bearer "+token,"Content-Type":"application/json"},
        body:JSON.stringify({...command,since})});
-     if(response.status===403)return end("会话已过期，请重新打开网页控制台。");
+     if(response.status===403)return end(t("web_expired"));
      if(!response.ok)throw Error();
      const packet=await response.json();
-     if(packet.quit)return end("已请求退出后台服务。重新启动后可继续管理。");
+     if(packet.quit)return end(t("web_exited"));
      if(offline){offline=false;document.getElementById("offline").hidden=true}
      for(const msg of packet.events)emit(msg);
      since=packet.serial;
