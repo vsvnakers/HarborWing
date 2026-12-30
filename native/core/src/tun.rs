@@ -505,6 +505,7 @@ async fn handle_tun_tcp(
         initial,
         &c,
         &d,
+        rule,
         exit,
         used_exit,
     )

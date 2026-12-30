@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 import apphost
 import bridge as b
+import clinic
 import cores
 import diagnose
 import filters
@@ -904,6 +905,20 @@ class Service:
             report=await diagnose.run(self)
             self.send(report)
             return
+        if op=="clinic":
+            report=await clinic.diagnose_url(self,msg.get("target",""))
+            self.send(dict(event="clinic",**report))
+            return
+        if op=="incidents":
+            rows=[]
+            if isinstance(self.core,cores.RustCore):
+                try:
+                    raw=await self.core.incidents()
+                    rows=clinic.format_incidents((raw or {}).get("incidents",()),self.names)
+                except Exception:
+                    rows=[]
+            self.send(dict(event="incidents",rows=rows))
+            return
         if op=="appHost":
             act=str(msg.get("action",""))
             live_port=self.port or int(self.data.get("port",7890))
@@ -1744,6 +1759,11 @@ class Service:
                         sample["native"]["dialErrors"]=metrics.get("dialErrors",{})
                         sample["native"]["recovered"]=metrics.get("fallbackRecovered",0)
                         sample["native"].update({k:metrics["dns"][k] for k in ("hits","misses","activeLeases","upstreamErrors")})
+                        try:
+                            inc=await core.incidents()
+                            sample["incidents"]=clinic.format_incidents((inc or {}).get("incidents",()),self.names)
+                        except Exception:
+                            sample["incidents"]=[]
                     if self.core is core: self.send(dict(event="stats",at=time.time(),**sample))
                     self.retries=0
                 except Exception:

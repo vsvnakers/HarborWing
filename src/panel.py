@@ -18,7 +18,7 @@ FILES["/"] = ROOT/"desktop/home.html"
 FILES["/harbor.png"] = ROOT/"docs/harbor.png"
 TYPES = {".html":"text/html; charset=utf-8", ".css":"text/css",
          ".js":"text/javascript; charset=utf-8", ".png":"image/png"}
-COMMANDS = set("scanClients importClient importSystem geoUpdate ruleSource appHost diagnose rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove rules settings".split())
+COMMANDS = set("scanClients importClient importSystem geoUpdate ruleSource appHost diagnose clinic incidents rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove rules settings bypass resume takeover backup checkUpdate".split())
 
 
 class Panel:
@@ -53,7 +53,7 @@ class Panel:
             # A fresh tab receives the updated snapshot. Existing tabs only
             # need changes since their last poll, bounded by the node count.
             self.delay_updates[event["index"]] = (self.serial, event)
-        elif kind in ("preview", "notice", "imported", "diagnose", "appScan"):
+        elif kind in ("preview", "notice", "imported", "diagnose", "clinic", "incidents", "appScan"):
             self.notices.append((self.serial, event))
 
     async def listen(self, port=None):

@@ -579,6 +579,88 @@ class TestP012Features(unittest.TestCase):
             self.assertTrue(gem["enabled"])
             self.assertEqual(gem["exit"], "N0")
 
+    def test_clinic_verdicts_and_incident_formatting(self):
+        import clinic
+
+        parsed = clinic.parse_target("example.org/path")
+        self.assertEqual((parsed["scheme"], parsed["host"], parsed["port"]), ("https", "example.org", 443))
+        with self.assertRaises(ValueError):
+            clinic.parse_target("http://127.0.0.1:8080")
+
+        events = []
+        with mock.patch("service.b.load", return_value={}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False):
+            svc = service.Service(events.append)
+            svc.data["nodes"] = [
+                {"name": "香港 01", "type": "http", "server": "198.51.100.1", "port": 8080},
+                {"name": "日本 02", "type": "http", "server": "198.51.100.2", "port": 8080},
+            ]
+            svc.data["selected"] = 0
+            svc.core = mock.MagicMock()
+            svc.core.delay = mock.AsyncMock(return_value=142)
+            svc.port = 17890
+            svc.mode = "system"
+
+            ok_net = {"id": "local_net", "ok": True, "status": "ok", "ms": 18, "title": "", "detail": ""}
+            bad_net = {"id": "local_net", "ok": False, "status": "error", "ms": 0, "title": "", "detail": ""}
+            ok_dns = {"id": "dns", "ok": True, "status": "ok", "ms": 10, "ips": ["93.184.216.34"], "poisoned": False, "title": "", "detail": ""}
+            ok_dir = {"id": "direct", "ok": True, "status": "ok", "ms": 35, "title": "", "detail": "ok"}
+            bad_dir = {"id": "direct", "ok": False, "status": "reset", "ms": 40, "title": "", "detail": "连接被重置"}
+            ok_px = {"id": "proxy", "ok": True, "status": "ok", "ms": 120, "title": "", "detail": "ok"}
+            bad_px = {"id": "proxy", "ok": False, "status": "reset", "ms": 95, "title": "", "detail": "连接被重置"}
+            rt_proxy = {"id": "routing", "ok": True, "status": "ok", "action": "PROXY", "bypassHit": "", "title": "", "detail": ""}
+            rt_direct = {"id": "routing", "ok": True, "status": "ok", "action": "DIRECT", "bypassHit": "", "title": "", "detail": ""}
+            rt_block = {"id": "routing", "ok": False, "status": "warn", "action": "BLOCK", "bypassHit": "", "title": "", "detail": ""}
+            rt_bypass = {"id": "routing", "ok": True, "status": "warn", "action": "DIRECT", "bypassHit": "*example.org", "title": "", "detail": ""}
+            alt_jp = [{"index": 1, "name": "日本 02", "region": "JP", "ok": True, "ms": 140}]
+
+            # 1. Local Wi-Fi offline
+            v = clinic._build_verdict(svc, parsed, bad_net, rt_proxy, ok_dns, bad_dir, None, [])
+            self.assertEqual(v["code"], "wifi_offline")
+            # 2. Rule blocked
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_block, ok_dns, bad_dir, None, [])
+            self.assertEqual(v["code"], "rule_blocked")
+            # 3. Bypass override blocking access
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_bypass, ok_dns, bad_dir, None, alt_jp)
+            self.assertEqual(v["code"], "bypass_override")
+            # 4. Direct reset rescued by proxy
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_direct, ok_dns, bad_dir, bad_px, alt_jp)
+            self.assertEqual(v["code"], "direct_reset_use_proxy")
+            # 5. Active node region restricted / reset while backup JP node works
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_proxy, ok_dns, bad_dir, bad_px, alt_jp)
+            self.assertEqual(v["code"], "region_restricted")
+            self.assertTrue(any(a["kind"] == "switch_node" for a in v["actions"]))
+            # 6. Direct works while proxy fails (CN site / anti-cheat)
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_proxy, ok_dns, ok_dir, bad_px, [])
+            self.assertEqual(v["code"], "proxy_failed_direct_ok")
+            # 7. All paths fail -> site down
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_proxy, ok_dns, bad_dir, bad_px,
+                                      [{"index": 1, "name": "日本 02", "region": "JP", "ok": False, "ms": -1}])
+            self.assertEqual(v["code"], "site_down")
+            # 8. Healthy
+            v = clinic._build_verdict(svc, parsed, ok_net, rt_proxy, ok_dns, bad_dir, ok_px, [])
+            self.assertEqual(v["code"], "healthy")
+
+            # 9. Full diagnose_url flow via mocked probes (DIRECT route includes active node in candidates)
+            svc.data["default"] = "DIRECT"
+            with mock.patch.object(clinic, "probe_local_network", new=mock.AsyncMock(return_value=ok_net)), \
+                 mock.patch.object(clinic, "probe_dns", new=mock.AsyncMock(return_value=ok_dns)), \
+                 mock.patch.object(clinic, "probe_direct", new=mock.AsyncMock(return_value=bad_dir)), \
+                 mock.patch.object(clinic, "probe_via_local_proxy", new=mock.AsyncMock(return_value=bad_px)):
+                report = asyncio.run(clinic.diagnose_url(svc, "https://blocked.example"))
+            self.assertEqual(report["verdict"]["code"], "direct_reset_use_proxy")
+            self.assertTrue(any(s["id"] == "alternatives" and s["ok"] for s in report["steps"]))
+
+            # 10. Incident formatter translates N0/N1 to human names
+            formatted = clinic.format_incidents(
+                [{"ts": 100, "host": "x.example", "port": 443, "rule": "MATCH", "exit": "DIRECT",
+                  "stage": "tls_handshake", "reason": "direct_reset", "recovered": True, "recoveredBy": "N1", "elapsedMs": 85}],
+                {"N0": "香港 01", "N1": "日本 02"},
+            )
+            self.assertEqual(formatted[0]["recoveredBy"], "日本 02")
+            self.assertIn("直连握手被重置", formatted[0]["reasonText"])
+
 
 if __name__ == "__main__":
     unittest.main()

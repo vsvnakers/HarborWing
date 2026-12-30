@@ -1,0 +1,505 @@
+"""Connection Clinic: 6-stage URL reachability doctor & smart root-cause advisor."""
+import asyncio as aio
+from ipaddress import ip_address
+import socket
+import ssl
+import time
+from urllib.parse import urlsplit
+
+import filters
+import inherit
+import nodes as node_mod
+
+
+def parse_target(raw):
+    text = str(raw or "").strip()
+    if not text or any(c.isspace() for c in text):
+        raise ValueError("请输入要排查的网址或域名，例如 https://example.com")
+    if "://" not in text:
+        text = "https://" + text
+    u = urlsplit(text)
+    scheme = (u.scheme or "https").lower()
+    if scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("仅支持 HTTP / HTTPS 网址或域名")
+    host = u.hostname.strip().rstrip(".").lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("请输入需要排查的外部网址或域名")
+    port = u.port or (443 if scheme == "https" else 80)
+    if not 1 <= port <= 65535:
+        raise ValueError("端口号无效")
+    path = u.path or "/"
+    probe_url = f"https://{host}" + (f":{port}" if port != 443 else "") + (path if scheme == "https" else "/")
+    return dict(url=text, probeUrl=probe_url, scheme=scheme, host=host, port=port)
+
+
+def _classify_exc(exc):
+    if isinstance(exc, (aio.TimeoutError, TimeoutError, socket.timeout)):
+        return "timeout", "连接超时"
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)):
+        return "reset", "连接被重置（TCP RST）"
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused", "目标端口拒绝连接"
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "tls_cert", "TLS 证书校验失败"
+    if isinstance(exc, ssl.SSLError):
+        return "tls", "TLS 握手异常"
+    if isinstance(exc, socket.gaierror):
+        return "dns", "域名解析失败"
+    if isinstance(exc, OSError):
+        return "network", "网络不可达"
+    return "error", type(exc).__name__
+
+
+async def _tcp_ping(ip, port, timeout=1.5):
+    t0 = time.monotonic()
+    try:
+        _, writer = await aio.wait_for(aio.open_connection(ip, port), timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return max(1, int((time.monotonic() - t0) * 1000))
+    except Exception:
+        return None
+
+
+async def probe_local_network():
+    """Check whether local Wi-Fi / WAN connectivity is alive at all."""
+    targets = (("223.5.5.5", 53), ("114.114.114.114", 53), ("119.29.29.29", 53))
+    results = await aio.gather(*(_tcp_ping(ip, port, 1.5) for ip, port in targets))
+    ok = [ms for ms in results if ms is not None]
+    if ok:
+        best = min(ok)
+        return dict(id="local_net", ok=True, status="ok", ms=best,
+                    title="本地 Wi-Fi / 宽带连通性",
+                    detail=f"公网连通正常（基础延迟 {best} ms）")
+    return dict(id="local_net", ok=False, status="error", ms=0,
+                title="本地 Wi-Fi / 宽带连通性",
+                detail="无法连通本地公网网关（223.5.5.5 / 114.114.114.114 均超时），请先检查 Wi-Fi、网线或路由器。")
+
+
+async def probe_dns(host, port):
+    t0 = time.monotonic()
+    loop = aio.get_running_loop()
+    try:
+        infos = await aio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), 2.5)
+        ms = max(1, int((time.monotonic() - t0) * 1000))
+        ips = []
+        for item in infos:
+            addr = item[4][0]
+            if addr not in ips:
+                ips.append(addr)
+            if len(ips) >= 6:
+                break
+        if not ips:
+            return dict(id="dns", ok=False, status="error", ms=ms, ips=[], poisoned=False,
+                        title="本地 DNS 解析", detail="DNS 未返回任何 IP 地址")
+        bogus = []
+        for raw_ip in ips:
+            try:
+                ip = ip_address(raw_ip)
+                if ip.is_loopback or ip.is_unspecified or ip.is_private:
+                    bogus.append(raw_ip)
+            except ValueError:
+                pass
+        if bogus and len(bogus) == len(ips):
+            return dict(id="dns", ok=False, status="warn", ms=ms, ips=ips, poisoned=True,
+                        title="本地 DNS 解析",
+                        detail=f"解析返回内网/回环地址 {', '.join(ips[:3])}（疑似本地 hosts、Fake-IP 或 DNS 劫持/污染）")
+        return dict(id="dns", ok=True, status="ok", ms=ms, ips=ips, poisoned=False,
+                    title="本地 DNS 解析",
+                    detail=f"解析成功（{ms} ms）· {', '.join(ips[:3])}")
+    except Exception as exc:
+        code, msg = _classify_exc(exc)
+        return dict(id="dns", ok=False, status="error", ms=0, ips=[], poisoned=False,
+                    title="本地 DNS 解析", detail=f"{msg}（{code}）")
+
+
+async def probe_direct(host, port, use_tls=True, timeout=3.0):
+    t0 = time.monotonic()
+    writer = None
+    try:
+        ssl_ctx = ssl.create_default_context() if use_tls else None
+        _, writer = await aio.wait_for(
+            aio.open_connection(host, port, ssl=ssl_ctx, server_hostname=host if use_tls else None),
+            timeout,
+        )
+        ms = max(1, int((time.monotonic() - t0) * 1000))
+        return dict(id="direct", ok=True, status="ok", ms=ms,
+                    title="本机直连握手",
+                    detail=f"直连 {'TLS ' if use_tls else ''}握手成功（{ms} ms）")
+    except Exception as exc:
+        code, msg = _classify_exc(exc)
+        ms = max(1, int((time.monotonic() - t0) * 1000))
+        return dict(id="direct", ok=False, status=code, ms=ms,
+                    title="本机直连握手",
+                    detail=f"直连失败：{msg}（{ms} ms）")
+    finally:
+        if writer:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+async def probe_via_local_proxy(proxy_port, host, port, use_tls=True, timeout=4.5):
+    t0 = time.monotonic()
+    writer = None
+    try:
+        reader, writer = await aio.wait_for(aio.open_connection("127.0.0.1", proxy_port), 1.5)
+        req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii")
+        writer.write(req)
+        await aio.wait_for(writer.drain(), 1.5)
+        head = await aio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+        first = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
+        if " 200 " not in first:
+            status_code = first.split(" ")[1] if len(first.split(" ")) > 1 else "err"
+            return dict(id="proxy", ok=False, status="rejected" if status_code == "403" else "error",
+                        ms=max(1, int((time.monotonic() - t0) * 1000)),
+                        title="当前代理通道实测",
+                        detail=f"代理拒绝或上游失败（{first}）")
+        if use_tls:
+            ssl_ctx = ssl.create_default_context()
+            loop = aio.get_running_loop()
+            transport = writer.transport
+            protocol = transport.get_protocol()
+            await aio.wait_for(
+                loop.start_tls(transport, protocol, ssl_ctx, server_hostname=host),
+                timeout,
+            )
+        ms = max(1, int((time.monotonic() - t0) * 1000))
+        return dict(id="proxy", ok=True, status="ok", ms=ms,
+                    title="当前代理通道实测",
+                    detail=f"通过当前节点 {'TLS ' if use_tls else ''}握手成功（{ms} ms）")
+    except Exception as exc:
+        code, msg = _classify_exc(exc)
+        ms = max(1, int((time.monotonic() - t0) * 1000))
+        return dict(id="proxy", ok=False, status=code, ms=ms,
+                    title="当前代理通道实测",
+                    detail=f"代理通道失败：{msg}（{ms} ms）")
+    finally:
+        if writer:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+def _matches_bypass(host, bypass_list):
+    h = host.lower().strip(".")
+    for raw in bypass_list or ():
+        item = str(raw or "").strip().lower()
+        if not item or item == "<local>":
+            continue
+        pat = item.removeprefix("*.").removeprefix("*").lstrip(".")
+        if not pat:
+            continue
+        if h == pat or h.endswith("." + pat):
+            return raw
+    return ""
+
+
+def _pick_backup_candidates(nodes, active_idx, delays, limit=3, include_active=False):
+    """Pick up to `limit` diverse usable backup nodes (preferring different regions first)."""
+    if not nodes or (not include_active and len(nodes) <= 1):
+        return []
+    active_reg = (filters.node_region(nodes[active_idx].get("name", "")) or ("",))[0] if 0 <= active_idx < len(nodes) else ""
+    first = []
+    if include_active and 0 <= active_idx < len(nodes) and not node_mod.is_info_node(nodes[active_idx]) and nodes[active_idx].get("type") != "disabled":
+        first.append(active_idx)
+    diff_reg = []
+    same_reg = []
+    seen_regions = set()
+    ranked = sorted(
+        (i for i, n in enumerate(nodes) if i != active_idx and not node_mod.is_info_node(n) and n.get("type") != "disabled"),
+        key=lambda i: (0 if (delays.get(i, -1) or -1) > 0 else 1, delays.get(i, 99999) if (delays.get(i, -1) or -1) > 0 else 99999, i),
+    )
+    for i in ranked:
+        reg = (filters.node_region(nodes[i].get("name", "")) or ("",))[0]
+        if reg and reg != active_reg and reg not in seen_regions:
+            seen_regions.add(reg)
+            diff_reg.append(i)
+        else:
+            same_reg.append(i)
+    return (first + diff_reg + same_reg)[:limit]
+
+
+def _classify_route(svc, target):
+    d = svc.data
+    host = target["host"]
+    channels = d.get("channels", ())
+    bypass_hit = _matches_bypass(host, d.get("bypass", ())) if svc.mode == "system" else ""
+    detail_text = filters.preview_detail(
+        d.get("lines", ""), target["url"], d.get("default", "DIRECT"),
+        channels=channels, nodes=d.get("nodes", ()),
+        delays=svc.delays, stats=svc.node_stats,
+    )
+    act = ""
+    for ch in channels or ():
+        if not isinstance(ch, dict) or not ch.get("enabled"):
+            continue
+        doms = list(filters.CHANNEL_DOMAINS.get(ch.get("preset") or "", ())) + filters.parse_domain_list(ch.get("domains") or "")
+        if any(host == dom or host.endswith("." + dom) for dom in doms):
+            act = str(ch.get("exit") or "PROXY").upper()
+            break
+    if not act:
+        _, act, _ = filters.preview(d.get("lines", ""), target["url"], d.get("default", "DIRECT"))
+        act = str(act or "DIRECT").upper()
+    if bypass_hit:
+        return dict(id="routing", ok=True, status="warn", action="DIRECT", bypassHit=bypass_hit,
+                    title="分流规则与排除项",
+                    detail=f"命中系统代理排除项「{bypass_hit}」，浏览器将直接绕过代理直连（规则预览：{detail_text}）")
+    if act == "BLOCK":
+        return dict(id="routing", ok=False, status="warn", action="BLOCK", bypassHit="",
+                    title="分流规则与排除项",
+                    detail=f"当前规则将该网址设为「拦截」（{detail_text}）")
+    return dict(id="routing", ok=True, status="ok", action=act, bypassHit="",
+                title="分流规则与排除项",
+                detail=detail_text)
+
+
+def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy_step, alts):
+    host = target["host"]
+    active_idx = svc.guard.active if svc.guard else svc.data.get("selected", 0)
+    nodes = svc.data.get("nodes", [])
+    active_name = nodes[active_idx]["name"] if 0 <= active_idx < len(nodes) else ""
+    active_reg = (filters.node_region(active_name) or ("", ""))[0] if active_name else ""
+    working_alts = [a for a in alts if a["ok"]]
+    best_alt = min(working_alts, key=lambda a: a["ms"]) if working_alts else None
+
+    if not local_net["ok"]:
+        return dict(
+            level="error", code="wifi_offline",
+            title="本地 Wi-Fi / 宽带网络异常",
+            summary="本机目前无法连通基础公网，请先检查 Wi-Fi、网线、路由器或系统代理/虚拟网卡冲突。",
+            actions=[dict(kind="resume", label="刷新网络与重置连接池")],
+        )
+
+    if routing["action"] == "BLOCK":
+        return dict(
+            level="warn", code="rule_blocked",
+            title="该网址被当前分流规则拦截",
+            summary=f"分流规则把 {host} 匹配到了「拦截」，因此浏览器无法打开。",
+            actions=[
+                dict(kind="rule_proxy", host=host, label=f"将 {host} 改为走代理"),
+                dict(kind="rule_direct", host=host, label=f"将 {host} 改为直连"),
+            ],
+        )
+
+    if routing.get("bypassHit") and not direct_step["ok"]:
+        acts = [dict(kind="remove_bypass", value=routing["bypassHit"], label=f"移出排除项「{routing['bypassHit']}」")]
+        if best_alt:
+            acts.append(dict(kind="bind_node", host=host, index=best_alt["index"], label=f"绑定可用节点 {best_alt['name']}"))
+        return dict(
+            level="warn", code="bypass_override",
+            title="被「排除域名」绕过了代理且直连受阻",
+            summary=f"{host} 命中了系统代理排除项「{routing['bypassHit']}」，浏览器强制直连并遭遇「{direct_step['detail']}」。",
+            actions=acts,
+        )
+
+    if not svc.core:
+        if direct_step["ok"]:
+            return dict(
+                level="ok", code="direct_ok_stopped",
+                title="直连正常（代理未启动）",
+                summary=f"当前代理未运行，本机直连 {host} 正常（{direct_step['ms']} ms）。",
+                actions=[],
+            )
+        return dict(
+            level="warn", code="stopped_direct_failed",
+            title="代理尚未启动，直连该网址失败",
+            summary=f"本机直连 {host} 失败（{direct_step['detail']}），建议先启动 HarborWing 代理再访问。",
+            actions=[dict(kind="start_system", label="开启系统代理")],
+        )
+
+    # Core is running
+    is_direct_route = routing["action"] == "DIRECT"
+    if is_direct_route and not direct_step["ok"]:
+        if best_alt:
+            return dict(
+                level="warn", code="direct_reset_use_proxy",
+                title="走直连被重置/阻断，通过代理可正常访问",
+                summary=f"当前规则让 {host} 走了直连并失败（{direct_step['detail']}），但备用节点「{best_alt['name']}」实测可正常打开（{best_alt['ms']} ms）。",
+                actions=[
+                    dict(kind="rule_proxy", host=host, label=f"将 {host} 强制走代理"),
+                    dict(kind="bind_node", host=host, index=best_alt["index"], label=f"直接绑定节点 {best_alt['name']}"),
+                    dict(kind="preset_cn", label="切回「国内直连 + 海外代理」"),
+                ],
+            )
+        if proxy_step and proxy_step["ok"]:
+            return dict(
+                level="warn", code="direct_reset_use_proxy",
+                title="当前走了直连被重置，改走代理即可恢复",
+                summary=f"当前规则将 {host} 判为直连导致失败，改走代理即可正常连接。",
+                actions=[
+                    dict(kind="rule_proxy", host=host, label=f"将 {host} 强制走代理"),
+                    dict(kind="preset_cn", label="切回「国内直连 + 海外代理」"),
+                ],
+            )
+
+    if not is_direct_route and proxy_step and not proxy_step["ok"]:
+        if best_alt:
+            alt_reg = best_alt.get("region", "")
+            same_region_issue = bool(active_reg and alt_reg and alt_reg != active_reg)
+            title = (
+                f"当前节点（{active_name}）异常或地区受限，换节点即可解决"
+                if same_region_issue
+                else f"当前节点 IP 被重置/限流，切换其他节点即可恢复"
+            )
+            return dict(
+                level="warn", code="region_restricted" if same_region_issue else "node_ip_blocked",
+                title=title,
+                summary=f"当前节点「{active_name}」访问 {host} 失败（{proxy_step['detail']}），但实测「{best_alt['name']}」可正常访问（{best_alt['ms']} ms）。建议换节点或仅为该网站单独绑定可用节点。",
+                actions=[
+                    dict(kind="switch_node", index=best_alt["index"], label=f"立刻切换到 {best_alt['name']}（{best_alt['ms']} ms）"),
+                    dict(kind="bind_node", host=host, index=best_alt["index"], label=f"仅 {host} 走 {best_alt['name']}"),
+                    dict(kind="rotate_ip", label="主节点一键换 IP"),
+                ],
+            )
+        if direct_step["ok"]:
+            return dict(
+                level="warn", code="proxy_failed_direct_ok",
+                title="直连正常但代理失败，建议该网址改为直连",
+                summary=f"本机直连 {host} 正常（{direct_step['ms']} ms），但当前代理节点无法连通（常见于国内站点/游戏或反作弊拦截海外 IP）。",
+                actions=[
+                    dict(kind="rule_direct", host=host, label=f"将 {host} 设为直连"),
+                    dict(kind="rotate_ip", label="换个代理 IP"),
+                ],
+            )
+        return dict(
+            level="error", code="site_down",
+            title="直连与多个代理节点均无法访问该站点",
+            summary=f"本地 Wi-Fi 正常，但本机直连、当前节点及备用节点均无法访问 {host}，大概率是目标网站自身维护、封禁或域名已失效，并非本地网络或软件故障。",
+            actions=[dict(kind="rotate_ip", label="尝试切换其他节点")],
+        )
+
+    if direct_step["ok"] or (proxy_step and proxy_step["ok"]):
+        ok_ms = proxy_step["ms"] if (proxy_step and proxy_step["ok"]) else direct_step["ms"]
+        return dict(
+            level="ok", code="healthy",
+            title="连接通路正常",
+            summary=f"当前实测 {host} 握手成功（{ok_ms} ms）。若浏览器刚才偶发 ERR_CONNECTION_RESET，通常是瞬时抖动或旧连接被重置，点击刷新或换 IP 即可。",
+            actions=[dict(kind="rotate_ip", label="顺手换个更稳的 IP")] if len(nodes) >= 2 else [],
+        )
+
+    return dict(
+        level="error", code="site_down",
+        title="目标站点当前不可达",
+        summary=f"本地 Wi-Fi 正常，但无法与 {host} 建立连接，可能是网站服务器异常或网络临时波动。",
+        actions=[dict(kind="rotate_ip", label="换个 IP 重试")] if len(nodes) >= 2 else [],
+    )
+
+
+async def diagnose_url(svc, raw_target):
+    target = parse_target(raw_target)
+    host, port = target["host"], target["port"]
+    use_tls = target["scheme"] == "https"
+    routing = _classify_route(svc, target)
+
+    # Run independent local/DNS/direct probes concurrently
+    local_net, dns_step, direct_step = await aio.gather(
+        probe_local_network(),
+        probe_dns(host, port),
+        probe_direct(host, port, use_tls=use_tls, timeout=3.0),
+    )
+
+    proxy_step = None
+    alts = []
+    nodes = svc.data.get("nodes", [])
+    active_idx = svc.guard.active if svc.guard else svc.data.get("selected", 0)
+
+    if svc.core and svc.port and local_net["ok"]:
+        if routing["action"] != "BLOCK":
+            proxy_step = await probe_via_local_proxy(svc.port, host, port, use_tls=use_tls, timeout=4.5)
+        else:
+            proxy_step = dict(id="proxy", ok=False, status="warn", ms=0,
+                              title="当前代理通道实测", detail="因命中拦截规则，已跳过通道实测")
+
+        need_alts = (
+            (routing["action"] == "DIRECT" and not direct_step["ok"])
+            or (proxy_step is not None and not proxy_step["ok"])
+        )
+        include_active = routing["action"] == "DIRECT"
+        if need_alts and (len(nodes) >= 1 if include_active else len(nodes) >= 2) and svc.mode != "follow":
+            cand_indices = _pick_backup_candidates(nodes, active_idx, svc.delays, limit=3, include_active=include_active)
+
+            async def test_cand(idx):
+                name = nodes[idx]["name"]
+                reg = (filters.node_region(name) or ("", ""))[0]
+                try:
+                    ms = await aio.wait_for(svc.core.delay(idx, target["probeUrl"]), 5.0)
+                except Exception:
+                    ms = -1
+                return dict(index=idx, name=name, region=reg, ok=bool(ms and ms > 0), ms=int(ms) if ms and ms > 0 else -1)
+
+            alts = list(await aio.gather(*(test_cand(i) for i in cand_indices)))
+
+    alt_step = None
+    if alts:
+        ok_alts = [a for a in alts if a["ok"]]
+        if ok_alts:
+            best = min(ok_alts, key=lambda a: a["ms"])
+            alt_step = dict(id="alternatives", ok=True, status="ok", ms=best["ms"],
+                            title="备用节点对照实测",
+                            detail=f"测试 {len(alts)} 个备用节点，{len(ok_alts)} 个可用（最快：{best['name']} · {best['ms']} ms）",
+                            items=alts)
+        else:
+            alt_step = dict(id="alternatives", ok=False, status="error", ms=0,
+                            title="备用节点对照实测",
+                            detail=f"测试 {len(alts)} 个不同备用节点均无法访问该目标",
+                            items=alts)
+
+    steps = [local_net, routing, dns_step, direct_step]
+    if proxy_step is not None:
+        steps.append(proxy_step)
+    if alt_step is not None:
+        steps.append(alt_step)
+
+    verdict = _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy_step, alts)
+    return dict(
+        target=target,
+        steps=steps,
+        verdict=verdict,
+        at=int(time.time()),
+    )
+
+
+_REASON_LABELS = {
+    "reset": "连接被重置（ERR_CONNECTION_RESET）",
+    "direct_reset": "直连握手被重置（疑似 GFW / 策略阻断）",
+    "timeout": "连接或握手超时",
+    "direct_timeout": "直连超时",
+    "refused": "目标端口拒绝连接",
+    "unreachable": "网络不可达",
+    "resolution": "域名解析失败",
+    "protocol": "协议握手异常",
+    "denied": "节点已禁用或权限拒绝",
+    "other": "连接异常中断",
+}
+
+
+def format_incidents(raw_rows, names):
+    out = []
+    for row in raw_rows or ():
+        if not isinstance(row, dict):
+            continue
+        ex = str(row.get("exit", ""))
+        rec_by = row.get("recoveredBy")
+        reason = str(row.get("reason", "other"))
+        out.append(dict(
+            ts=int(row.get("ts", 0)),
+            host=str(row.get("host", "")),
+            port=int(row.get("port", 443)),
+            rule=str(row.get("rule", "")),
+            exit=names.get(ex, ex),
+            stage=str(row.get("stage", "")),
+            reason=reason,
+            reasonText=_REASON_LABELS.get(reason, reason),
+            recovered=bool(row.get("recovered")),
+            recoveredBy=names.get(rec_by, rec_by) if rec_by else "",
+            elapsedMs=int(row.get("elapsedMs", 0)),
+        ))
+    return out

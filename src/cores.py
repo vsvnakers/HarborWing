@@ -423,6 +423,9 @@ class RustCore:
     async def metrics(self):
         return await self.request("metrics")
 
+    async def incidents(self):
+        return await self.request("incidents")
+
     async def stop(self):
         if self.proc:
             if self.tun and self.proc.returncode is None:

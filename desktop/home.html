@@ -81,6 +81,18 @@
 </article>
 <div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><span id="connChChip" class="tag green conn-ch-chip" hidden></span><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
 <p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></section>
+<section hidden id="clinic">
+<article class="clinic-card">
+<div class="row wrap"><h3 data-i18n="clinic_title">访问诊所 · 网址故障一键排查</h3><span class="small" data-i18n="clinic_desc">输入打不开或报错（如 ERR_CONNECTION_RESET）的网址，自动判断是本地 Wi-Fi、分流规则、DNS、当前节点 IP 还是目标站点问题</span></div>
+<div class="row wrap"><input id="clinicInput" data-i18n-ph="clinic_ph" placeholder="粘贴打不开的网址或域名，例如 https://example.com"><button id="clinicRunBtn" class="primary" data-do="runClinic" data-i18n="clinic_run">开始排查</button></div>
+<div class="gp-pills clinic-samples"><span class="small" data-i18n="clinic_quick">常用测试：</span><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.google.com">Google</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://github.com">GitHub</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://chatgpt.com">ChatGPT</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://gemini.google.com">Gemini</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.baidu.com">百度 (直连)</button></div>
+<div id="clinicResult"></div>
+</article>
+<article class="clinic-radar-card">
+<div class="row wrap"><h3 data-i18n="clinic_radar_title">内核实时异常雷达</h3><span id="incidentBadge" class="tag"></span><span class="small" data-i18n="clinic_radar_desc">自动捕获重置/超时及内核无感自愈记录（仅驻留内存，不落盘）</span><button class="bare right" data-do="refreshIncidents" data-i18n="clinic_refresh">刷新</button></div>
+<div id="incidentList"></div>
+</article>
+</section>
 <section hidden id="rules">
 <article class="bypass-card" id="bypassCard">
 <div class="row wrap"><h3 data-i18n="bypass_title">排除域名（绕过代理）</h3><span id="bypassCount" class="tag"></span><button class="right" data-do="bypassPresetGame" data-i18n="bypass_game">＋ 常见游戏与平台直连</button><button data-do="bypassPresetCn" data-i18n="bypass_cn">＋ 常用国内/局域网</button><button data-do="bypassImportSys" data-i18n="bypass_sys">从系统读取</button><button data-do="bypassBulk" data-i18n="bypass_bulk">批量编辑</button><button class="bare" data-do="bypassReset" data-i18n="bypass_reset">恢复默认</button></div>

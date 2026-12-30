@@ -403,6 +403,10 @@ impl Config {
         Ok(())
     }
 
+    pub fn active_index(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
     pub fn select(&self, i: usize) -> bool {
         if i >= self.nodes.len() {
             return false;

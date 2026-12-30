@@ -5,7 +5,7 @@ const macDesktop=!!window.macPanel;
 const host=window.macPanel||window.browserPanel||window.chrome?.webview;
 const send=(cmd,data={})=>host?.postMessage(JSON.stringify({cmd,...data}));
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const nav={home:'概览',nodes:'代理节点',subs:'订阅管理',connections:'流量与进程',rules:'分流规则',apps:'应用托管',logs:'运行日志',settings:'设置'};
+const nav={home:'概览',nodes:'代理节点',subs:'订阅管理',connections:'流量与进程',clinic:'访问诊所',rules:'分流规则',apps:'应用托管',logs:'运行日志',settings:'设置'};
 const modes={follow:['跟随系统','自动读取当前系统代理与例外列表','change'],local:['本地代理','仅为手动指定本机端口的应用转发','nodes'],system:['系统代理','修改当前用户的系统代理，停止时恢复','pc'],tun:['TUN 模式','接管 IPv4 路由和常规 DNS，需要管理员权限','shield']};
 if(macDesktop){
  modes.tun[1]='通过 macOS 虚拟网卡接管 IPv4 和 IPv6 流量，需要管理员授权。停止后自动移除路由';
@@ -24,6 +24,7 @@ let selectedMonCh=prefGet('hw_ch_mon_sel','')||'';
 let connFilterCh='';
 let liveRates={up:0,down:0};
 let chHistory={},chLatest={};
+let clinicReport=null,clinicLoading=false,incidentsList=[];
 const channelTemplates=[
  ['Disney+ / 流媒体','disneyplus.com\nbamgrid.com\ndssott.com\nhbo.com\nmax.com'],
  ['Discord / 游戏社区','discord.com\ndiscordapp.com\ndiscordapp.net\ndiscord.gg'],
@@ -62,7 +63,7 @@ const modeTitle=k=>t('mode_'+k);
 const modeDesc=k=>(macDesktop&&k==='tun'&&getLang()==='zh')?'通过 macOS 虚拟网卡接管 IPv4 和 IPv6 流量，需要管理员授权。停止后自动移除路由':(macDesktop&&k==='system'&&getLang()==='zh')?'将当前网络的 HTTP 和 HTTPS 代理指向本机，停止时恢复，可能需要管理员授权':t('mode_'+k+'_desc');
 const pageLink=k=>'<button title="'+navTitle(k)+'" data-page="'+k+'">'+icon(k)+navTitle(k)+'</button>';
 function drawNav(){
- $('nav').innerHTML='<small>'+t('nav_work')+'</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>'+t('nav_net')+'</small>'+['connections','rules','apps','logs'].filter(k=>!macDesktop||k!=='apps').map(pageLink).join('');
+ $('nav').innerHTML='<small>'+t('nav_work')+'</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>'+t('nav_net')+'</small>'+['connections','clinic','rules','apps','logs'].filter(k=>!macDesktop||k!=='apps').map(pageLink).join('');
  $('settingsLink').innerHTML=icon('settings')+navTitle('settings');
  $('settingsLink').title=navTitle('settings');
  $('title').textContent=navTitle(page);
@@ -97,6 +98,7 @@ function init(){
  $('filter').oninput=$('group').onchange=drawConnections;
  if($('bypassFilter'))$('bypassFilter').oninput=drawBypass;
  if($('bypassInput'))$('bypassInput').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();click('bypassAdd');}};
+ if($('clinicInput'))$('clinicInput').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();click('runClinic');}};
  $('appScanQuery').oninput=drawAppScan;
  $('envAutoClear').onchange=()=>{
    const env=(state.appHost||{}).env||{};
@@ -158,6 +160,7 @@ function go(next){
  if(page==='rules'){fillActionSelect();drawBypass();drawRules();}
  if(page==='apps')drawApps();
  if(page==='connections'){drawChannelMonitor();drawConnections();}
+ if(page==='clinic'){drawClinic();drawIncidents();send('incidents');}
  if(page==='home')plot();
 }
 function paintTheme(){
@@ -472,6 +475,7 @@ function stats(sample){
  drawRailCard();
  plot();
  if(page==='nodes')updateChannelCardBadges();
+ if(Array.isArray(sample.incidents)){incidentsList=sample.incidents;if(page==='clinic')drawIncidents();}
  if(page==='connections'&&!pause){drawChannelMonitor();drawConnections();}
 }
 function drawPowerDial(on,busy=false){
@@ -951,6 +955,47 @@ function quickBtns(target){
    +[['DIRECT',t('act_DIRECT')],['PROXY',t('act_PROXY')],['BLOCK',t('act_BLOCK')]].map(([act,lbl])=>'<button class="q-btn" data-do="quickRule" data-act="'+act+'" data-target="'+esc(target)+'">'+lbl+'</button>').join('')
    +pick+'</div>';
 }
+function drawClinic(){
+ const el=$('clinicResult'),btn=$('clinicRunBtn');
+ if(btn){btn.disabled=clinicLoading;btn.textContent=clinicLoading?t('clinic_running'):t('clinic_run');}
+ if(!el)return;
+ if(clinicLoading){
+  el.innerHTML='<p class="gp-hint">'+esc(t('clinic_running'))+'</p>';
+  return;
+ }
+ if(!clinicReport){
+  el.innerHTML='<p class="gp-hint">'+esc(t('clinic_idle'))+'</p>';
+  return;
+ }
+ const r=clinicReport,v=r.verdict||{};
+ const acts=(v.actions||[]).map((a,idx)=>'<button type="button" class="'+(idx===0?'primary':'')+'" data-do="clinicAct" data-arg="'+idx+'">'+esc(a.label)+'</button>').join('');
+ const steps=(r.steps||[]).map(st=>{
+  const cls=st.ok?'ok':(st.status==='warn'?'warn':'error');
+  const alts=Array.isArray(st.items)?'<div class="clinic-alts">'+st.items.map(it=>'<span class="tag '+(it.ok?'green':'bad-tag')+'">'+esc(it.name)+(it.ok?' · '+it.ms+' ms':' · 超时/失败')+'</span>').join('')+'</div>':'';
+  return '<div class="clinic-step '+cls+'"><div class="clinic-step-head"><i class="clinic-dot"></i><span>'+esc(st.title)+'</span>'+(st.ms?'<span class="right small">'+st.ms+' ms</span>':'')+'</div><p>'+esc(st.detail)+'</p>'+alts+'</div>';
+ }).join('');
+ el.innerHTML='<div class="clinic-verdict '+(v.level||'warn')+'"><strong>'+esc(v.title||'')+'</strong><p>'+esc(v.summary||'')+'</p>'+(acts?'<div class="row wrap">'+acts+'</div>':'')+'</div><div class="clinic-steps">'+steps+'</div>';
+}
+function drawIncidents(){
+ const el=$('incidentList'),badge=$('incidentBadge');
+ if(badge){
+  const healed=incidentsList.filter(x=>x.recovered).length;
+  badge.textContent=incidentsList.length?t('clinic_radar_count',{n:incidentsList.length})+(healed?' · '+t('clinic_radar_healed')+' '+healed:''):t('clinic_radar_count',{n:0});
+  badge.className='tag '+(incidentsList.some(x=>!x.recovered)?'amber':healed?'green':'');
+ }
+ if(!el)return;
+ if(!incidentsList.length){
+  el.innerHTML='<p class="gp-hint">'+esc(t('clinic_radar_empty'))+'</p>';
+  return;
+ }
+ el.innerHTML='<div class="inc-list">'+incidentsList.map(x=>{
+  const tm=x.ts?new Date(x.ts*1000).toLocaleTimeString():'';
+  const tag=x.recovered?'<span class="tag green">'+esc(t('clinic_radar_healed'))+'</span>':'<span class="tag bad-tag">'+esc(t('clinic_radar_fail'))+'</span>';
+  const via=x.recovered&&x.recoveredBy?(' '+t('clinic_radar_via',{node:x.recoveredBy})):'';
+  const targetUrl=(x.port===80?'http://':'https://')+x.host+(x.port!==443&&x.port!==80?':'+x.port:'');
+  return '<div class="inc-row">'+tag+'<div class="inc-main"><strong>'+esc(x.host+':'+x.port)+'</strong><small>'+esc(x.reasonText)+' · '+esc(x.exit)+' ('+esc(x.rule)+')'+esc(via)+(x.elapsedMs?' · '+x.elapsedMs+' ms':'')+'</small></div><span class="inc-time">'+esc(tm)+'</span><button type="button" class="q-btn" data-do="clinicQuick" data-arg="'+esc(targetUrl)+'">'+esc(t('clinic_radar_probe'))+'</button></div>';
+ }).join('')+'</div>';
+}
 function drawBypass(){
  const list=$('bypassList'),cnt=$('bypassCount');if(!list)return;
  const all=state.bypass||[];
@@ -1264,6 +1309,34 @@ function click(op,i){
    else if(i==='preset_cn')send('rulePreset',{preset:'cn_smart'});
    else if(i==='go_subs')go('subs');
    break;
+ case 'runClinic':{
+   const raw=($('clinicInput')?.value||'').trim();
+   if(!raw){toast(t('clinic_ph'),true);break;}
+   clinicLoading=true;drawClinic();
+   send('clinic',{target:raw});break;
+ }
+ case 'clinicQuick':{
+   const raw=String(i||'').trim();
+   if($('clinicInput'))$('clinicInput').value=raw;
+   if(page!=='clinic')go('clinic');
+   clinicLoading=true;drawClinic();
+   send('clinic',{target:raw});break;
+ }
+ case 'refreshIncidents':send('incidents');break;
+ case 'clinicAct':{
+   const act=((clinicReport&&clinicReport.verdict&&clinicReport.verdict.actions)||[])[Number(i)];
+   if(!act)break;
+   if(act.kind==='switch_node'){send('select',{i:Number(act.index)});toast('已切换到节点');}
+   else if(act.kind==='bind_node'){send('quickRule',{action:'N'+act.index,target:act.host});toast('已为 '+act.host+' 绑定可用节点');}
+   else if(act.kind==='rule_proxy'){send('quickRule',{action:'PROXY',target:act.host});toast('已将 '+act.host+' 设为强制走代理');}
+   else if(act.kind==='rule_direct'){send('quickRule',{action:'DIRECT',target:act.host});toast('已将 '+act.host+' 设为直连');}
+   else if(act.kind==='remove_bypass'){send('bypass',{action:'remove',value:act.value});toast('已移出排除域名');}
+   else if(act.kind==='rotate_ip'){send('rotate',{scope:'main'});}
+   else if(act.kind==='preset_cn'){ruleDirty=false;send('rulePreset',{preset:'cn_smart'});}
+   else if(act.kind==='start_system'){choose('system');}
+   else if(act.kind==='resume'){send('resume');}
+   break;
+ }
  case 'applyPreset':
    modal('套用推荐分流方案','<p>将用所选推荐方案替换当前分流规则并自动保存生效（你随时可以手动修改）。继续吗？</p>',()=>{ruleDirty=false;send('rulePreset',{preset:i})});
    break;
@@ -1500,6 +1573,12 @@ function checkView(){
  click('toggleChMonitor');
  if($('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('channel monitor overflow');
  state.channels=prevChs;chMonCollapsed=prevChCol;selectedMonCh=prevChSel;connFilterCh=prevChFilt;
+ go('clinic');
+ clinicReport={target:{url:'https://example.org',host:'example.org',port:443},steps:[{id:'local_net',ok:true,status:'ok',ms:18,title:'本地 Wi-Fi',detail:'ok'},{id:'direct',ok:false,status:'reset',ms:40,title:'直连',detail:'reset'}],verdict:{level:'warn',code:'direct_reset_use_proxy',title:'走直连被重置',summary:'建议改走代理',actions:[{kind:'rule_proxy',host:'example.org',label:'强制走代理'}]}};
+ incidentsList=[{ts:Math.floor(Date.now()/1000),host:'example.org',port:443,rule:'MATCH',exit:'DIRECT',stage:'tls_handshake',reason:'direct_reset',reasonText:'直连握手被重置',recovered:true,recoveredBy:'JP-01',elapsedMs:88}];
+ drawClinic();drawIncidents();
+ if($('clinicResult').querySelectorAll('.clinic-step').length!==2||!$('incidentList').querySelector('.inc-row')||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('clinic layout');
+ clinicReport=null;incidentsList=[];drawClinic();drawIncidents();
  state.theme='dark';paintTheme();go('home');
  click('mode');if(document.querySelectorAll('.option').length!==4)throw Error('mode');click('dismiss');
  if(history.some((v,i)=>i&&history[i-1].at>v.at))throw Error('chart order');
@@ -1539,6 +1618,8 @@ host?.addEventListener('message',({data:m})=>{
  }
  case 'preview':$('matched').textContent=m.text;break;
  case 'diagnose':showDiagnose(m);break;
+ case 'clinic':clinicLoading=false;clinicReport=m;drawClinic();break;
+ case 'incidents':incidentsList=m.rows||[];if(page==='clinic')drawIncidents();break;
  case 'appScan':scannedApps=m.items||[];$('appScanBox').hidden=false;drawAppScan();break;
  case 'clientScan':drawClientScan(m.items||[]);break;
  case 'updateInfo':renderUpdateInfo(m);break;

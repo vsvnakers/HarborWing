@@ -19,15 +19,16 @@ use protocol::Mode;
 use route::{Config, Exit};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, BufRead, Write},
+    net::IpAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
@@ -36,6 +37,7 @@ use tokio::{
 };
 
 const MAX_ACTIVE_CONNS: usize = 2048;
+const MAX_INCIDENTS: usize = 48;
 // 4 * 0x3FFF (SS AEAD max chunk) and <= 0xFFFF (SS-2022 max chunk) to avoid 1-4 byte tail frames.
 const COPY_BUF_SIZE: usize = 65532;
 
@@ -107,6 +109,33 @@ pub(crate) struct ConnMeta {
     pub process: Option<String>,
 }
 
+struct Incident {
+    ts: u64,
+    host: String,
+    port: u16,
+    rule: &'static str,
+    exit: String,
+    stage: &'static str,
+    reason: &'static str,
+    recovered: bool,
+    recovered_by: Option<String>,
+    elapsed_ms: u64,
+}
+
+fn classify_io_err(error: &io::Error) -> &'static str {
+    use io::ErrorKind::*;
+    match error.kind() {
+        TimedOut => "timeout",
+        ConnectionRefused => "refused",
+        NetworkUnreachable | HostUnreachable | AddrNotAvailable => "unreachable",
+        ConnectionReset | BrokenPipe | UnexpectedEof | ConnectionAborted => "reset",
+        NotFound => "resolution",
+        PermissionDenied => "denied",
+        InvalidData | InvalidInput => "protocol",
+        _ => "other",
+    }
+}
+
 struct Stats {
     total: Traffic,
     seq: AtomicU64,
@@ -119,6 +148,7 @@ struct Stats {
     started: Instant,
     active: Mutex<HashMap<u64, (ConnMeta, Arc<Traffic>)>>,
     closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
+    incidents: Mutex<VecDeque<Incident>>,
 }
 
 impl Default for Stats {
@@ -135,28 +165,79 @@ impl Default for Stats {
             started: Instant::now(),
             active: Mutex::new(HashMap::new()),
             closed: Mutex::new(Vec::new()),
+            incidents: Mutex::new(VecDeque::with_capacity(MAX_INCIDENTS)),
         }
     }
 }
 
 impl Stats {
+    #[allow(clippy::too_many_arguments)]
+    fn record_incident(
+        &self,
+        host: &str,
+        port: u16,
+        rule: &'static str,
+        exit: String,
+        stage: &'static str,
+        reason: &'static str,
+        recovered: bool,
+        recovered_by: Option<String>,
+        elapsed_ms: u64,
+    ) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut list = self.incidents.lock().unwrap();
+        if list.len() >= MAX_INCIDENTS {
+            list.pop_front();
+        }
+        list.push_back(Incident {
+            ts,
+            host: host.chars().take(120).collect(),
+            port,
+            rule,
+            exit,
+            stage,
+            reason,
+            recovered,
+            recovered_by,
+            elapsed_ms,
+        });
+    }
+
+    fn incidents_json(&self) -> Value {
+        let rows: Vec<_> = self
+            .incidents
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|x| {
+                json!({
+                    "ts": x.ts,
+                    "host": x.host,
+                    "port": x.port,
+                    "rule": x.rule,
+                    "exit": x.exit,
+                    "stage": x.stage,
+                    "reason": x.reason,
+                    "recovered": x.recovered,
+                    "recoveredBy": x.recovered_by,
+                    "elapsedMs": x.elapsed_ms,
+                })
+            })
+            .collect();
+        json!({ "incidents": rows })
+    }
+
     // Count final failures once across HTTP, SOCKS and TUN. Never retain
     // destination names, server credentials or OS error messages.
     async fn dial<T>(&self, seconds: u64, job: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
         let result = timeout(Duration::from_secs(seconds), job)
             .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
         if let Err(error) = &result {
-            use io::ErrorKind::*;
-            let reason = match error.kind() {
-                TimedOut => "timeout",
-                ConnectionRefused => "refused",
-                NetworkUnreachable | HostUnreachable | AddrNotAvailable => "unreachable",
-                ConnectionReset | BrokenPipe | UnexpectedEof | ConnectionAborted => "reset",
-                NotFound => "resolution",
-                PermissionDenied => "denied",
-                InvalidData | InvalidInput => "protocol",
-                _ => "other",
-            };
+            let reason = classify_io_err(error);
             *self.dial_errors.lock().unwrap().entry(reason).or_default() += 1;
             self.failed_dials.fetch_add(1, Relaxed);
         }
@@ -349,20 +430,38 @@ fn is_replayable_first_flight(buf: &[u8]) -> bool {
     false
 }
 
+fn is_public_domain_host(host: &str) -> bool {
+    host.contains('.')
+        && host.parse::<IpAddr>().is_err()
+        && !host.ends_with(".local")
+        && !host.ends_with(".lan")
+        && !host.ends_with(".internal")
+        && !host.ends_with(".arpa")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_with_handshake_failover<C>(
     client: &mut C,
     remote: &mut Meter,
     initial: Vec<u8>,
     c: &Config,
     d: &Endpoint,
+    rule: &'static str,
     exit: Exit,
     used_exit: Exit,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
+    let direct_rescue_eligible = used_exit == Exit::Direct
+        && c.fallback
+        && !c.nodes.is_empty()
+        && matches!(rule, "MATCH" | "GEOIP")
+        && is_public_domain_host(&d.host);
+
     let mut active_idx = match used_exit {
-        Exit::Node(i) => i,
+        Exit::Node(i) => Some(i),
+        Exit::Direct if direct_rescue_eligible => None,
         _ => {
             if !initial.is_empty() {
                 remote.write_all(&initial).await?;
@@ -387,7 +486,9 @@ where
             res = remote.read(&mut rbuf) => match res {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
-                    c.failover.mark_good(&d.host, active_idx);
+                    if let Some(idx) = active_idx {
+                        c.failover.mark_good(&d.host, idx);
+                    }
                     client.write_all(&rbuf[..n]).await?;
                     tokio::io::copy_bidirectional_with_sizes(
                         client,
@@ -399,7 +500,9 @@ where
                     return Ok(());
                 }
                 Err(e) => {
-                    c.failover.mark_bad(&d.host, active_idx);
+                    if let Some(idx) = active_idx {
+                        c.failover.mark_bad(&d.host, idx);
+                    }
                     return Err(e);
                 }
             }
@@ -435,14 +538,22 @@ where
             tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
                 .await;
         if remote.t.down.load(Relaxed) == 0 && remote.t.up.load(Relaxed) > 0 {
-            c.failover.mark_bad(&d.host, active_idx);
+            if let Some(idx) = active_idx {
+                c.failover.mark_bad(&d.host, idx);
+            }
         }
         res?;
         return Ok(());
     }
 
-    let can_retry = c.fallback && !matches!(exit, Exit::Pinned(_)) && c.nodes.len() > 1;
-    let mut tried = vec![active_idx];
+    let first_exit_label = match active_idx {
+        Some(i) => format!("N{i}"),
+        None => "DIRECT".to_string(),
+    };
+    let mut first_fail_reason: Option<&'static str> = None;
+    let total_started = tokio::time::Instant::now();
+    let mut tried: Vec<usize> = active_idx.into_iter().collect();
+    let mut active_exit_policy = exit;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let attempt_started = tokio::time::Instant::now();
@@ -457,11 +568,25 @@ where
 
         match first_resp {
             Ok(Ok(n)) if n > 0 => {
-                c.failover
-                    .observe(active_idx, attempt_started.elapsed(), true);
-                c.failover.mark_good(&d.host, active_idx);
-                if tried.len() > 1 {
+                if let Some(idx) = active_idx {
+                    c.failover
+                        .observe(idx, attempt_started.elapsed(), true);
+                    c.failover.mark_good(&d.host, idx);
+                }
+                if let Some(reason) = first_fail_reason {
                     c.failover.recovered.fetch_add(1, Relaxed);
+                    let by = active_idx.map(|i| format!("N{i}"));
+                    remote.stats.record_incident(
+                        &d.host,
+                        d.port,
+                        rule,
+                        first_exit_label,
+                        "tls_handshake",
+                        reason,
+                        true,
+                        by,
+                        total_started.elapsed().as_millis() as u64,
+                    );
                 }
                 client.write_all(&rbuf[..n]).await?;
                 tokio::io::copy_bidirectional_with_sizes(
@@ -474,25 +599,81 @@ where
                 return Ok(());
             }
             outcome => {
-                c.failover
-                    .observe(active_idx, attempt_started.elapsed(), false);
-                c.failover.mark_bad(&d.host, active_idx);
+                let reason = match &outcome {
+                    Ok(Ok(_)) => if active_idx.is_none() { "direct_reset" } else { "reset" },
+                    Ok(Err(e)) => {
+                        let k = classify_io_err(e);
+                        if active_idx.is_none() && k == "reset" { "direct_reset" } else { k }
+                    }
+                    Err(_) => if active_idx.is_none() { "direct_timeout" } else { "timeout" },
+                };
+                if first_fail_reason.is_none() {
+                    first_fail_reason = Some(reason);
+                }
+                if let Some(idx) = active_idx {
+                    c.failover
+                        .observe(idx, attempt_started.elapsed(), false);
+                    c.failover.mark_bad(&d.host, idx);
+                }
                 let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let can_retry = if active_idx.is_none() {
+                    c.fallback && !c.nodes.is_empty()
+                } else {
+                    c.fallback && !matches!(active_exit_policy, Exit::Pinned(_)) && c.nodes.len() > 1
+                };
                 if !can_retry || tried.len() >= 3 || rem_after < Duration::from_millis(300) {
+                    remote.stats.record_incident(
+                        &d.host,
+                        d.port,
+                        rule,
+                        first_exit_label,
+                        "tls_handshake",
+                        first_fail_reason.unwrap_or(reason),
+                        false,
+                        None,
+                        total_started.elapsed().as_millis() as u64,
+                    );
                     return match outcome {
                         Ok(Ok(_)) => Ok(()),
                         Ok(Err(e)) => Err(e),
                         Err(_) => Err(io::ErrorKind::TimedOut.into()),
                     };
                 }
-                match upstream::dial_failover_retry(c, d, exit, &tried, rem_after).await {
+                let next_res = if active_idx.is_none() {
+                    // Direct TLS handshake was reset/timed out -> auto-rescue via active proxy node.
+                    let primary = c.active_index();
+                    active_exit_policy = Exit::Node(primary);
+                    c.failover.attempts.fetch_add(1, Relaxed);
+                    match timeout(rem_after, upstream::dial_resolved(c, d, active_exit_policy)).await {
+                        Ok(Ok((pipe, Exit::Node(idx)))) => Ok((pipe, idx)),
+                        Ok(Ok(_)) => Err(bad()),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+                    }
+                } else {
+                    upstream::dial_failover_retry(c, d, active_exit_policy, &tried, rem_after).await
+                };
+                match next_res {
                     Ok((next_pipe, next_idx)) => {
                         remote.pipe = next_pipe;
-                        active_idx = next_idx;
+                        active_idx = Some(next_idx);
                         tried.push(next_idx);
                         remote.stats.update_chain(remote.id, format!("N{next_idx}"));
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        remote.stats.record_incident(
+                            &d.host,
+                            d.port,
+                            rule,
+                            first_exit_label,
+                            "tls_handshake",
+                            first_fail_reason.unwrap_or(reason),
+                            false,
+                            None,
+                            total_started.elapsed().as_millis() as u64,
+                        );
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -535,15 +716,34 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         }
         return Ok(());
     }
-    let Ok((pipe, used_exit)) = stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await else {
-        if matches!(mode, Mode::Socks) {
-            client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        } else {
-            client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                .await?;
+    let dial_started = Instant::now();
+    let (pipe, used_exit) = match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let exit_lbl = match exit {
+                Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) => format!("N{i}"),
+                _ => "DIRECT".into(),
+            };
+            stats.record_incident(
+                &d.host,
+                d.port,
+                rule,
+                exit_lbl,
+                "dial",
+                classify_io_err(&err),
+                false,
+                None,
+                dial_started.elapsed().as_millis() as u64,
+            );
+            if matches!(mode, Mode::Socks) {
+                client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            } else {
+                client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await?;
+            }
+            return Ok(());
         }
-        return Ok(());
     };
     let id = stats.seq.fetch_add(1, Relaxed);
     let t = Arc::new(Traffic::default());
@@ -604,8 +804,17 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
     }
     let leftover = client.buffer().to_vec();
     let mut raw_client = client.into_inner();
-    relay_with_handshake_failover(&mut raw_client, &mut remote, leftover, &c, &d, exit, used_exit)
-        .await?;
+    relay_with_handshake_failover(
+        &mut raw_client,
+        &mut remote,
+        leftover,
+        &c,
+        &d,
+        rule,
+        exit,
+        used_exit,
+    )
+    .await?;
     Ok(())
 }
 
@@ -726,6 +935,7 @@ fn run() -> io::Result<()> {
             Some("reload_rules") => reply(id, json!(c.reload_rules(&msg["rules"]).is_ok())),
             Some("leases") => reply(id, c.dns.leases()),
             Some("connections") => reply(id, stats.snapshot()),
+            Some("incidents") => reply(id, stats.incidents_json()),
             Some("metrics") => reply(id, stats.metrics(&c)),
             Some("disable_tun") => {
                 if let Some(h) = tun_handle.as_mut() {
@@ -948,5 +1158,123 @@ mod stats_tests {
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("200 Connection Established"));
         assert!(text.contains("SSH-2.0-HarborWing"));
+    }
+
+    #[tokio::test]
+    async fn direct_tls_reset_auto_rescues_via_proxy_and_records_incident() {
+        // Rescue proxy node N0: accepts CONNECT, reads replayed ClientHello, sends TLS ServerHello.
+        let rescue_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let rescue_port = rescue_node.local_addr().unwrap().port();
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01];
+        client_hello.resize(5 + 0x40, 0x3c);
+        let expected_hello = client_hello.clone();
+        let server_hello = b"\x16\x03\x03\x00\x06\x02ok!!".to_vec();
+        let reply_bytes = server_hello.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = rescue_node.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await;
+            let mut got = vec![0u8; expected_hello.len()];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected_hello);
+            s.write_all(&reply_bytes).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+
+        // Simulate a DIRECT remote that drops connection right after receiving ClientHello.
+        let direct_rst = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let direct_port = direct_rst.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = direct_rst.accept().await.unwrap();
+            let mut ch = [0u8; 2048];
+            let _ = s.read(&mut ch).await;
+            drop(s);
+        });
+
+        let c = Arc::new(
+            Config::read(&json!({
+                "fallback": true,
+                "proxies": [
+                    {"name": "N0", "type": "http", "server": "127.0.0.1", "port": rescue_port}
+                ],
+                "rules": ["MATCH,DIRECT"]
+            }))
+            .unwrap(),
+        );
+        let stats = Arc::new(Stats::default());
+        let tr = Arc::new(Traffic::default());
+        let direct_sock = TcpStream::connect(("127.0.0.1", direct_port)).await.unwrap();
+        let mut remote = Meter {
+            pipe: Box::new(direct_sock),
+            stats: stats.clone(),
+            id: 1,
+            t: tr,
+        };
+        let (mut browser, mut relay_client) = tokio::io::duplex(8192);
+        let d = Endpoint {
+            host: "blocked-direct.example".into(),
+            port: 443,
+        };
+        let c_task = c.clone();
+        let relay = tokio::spawn(async move {
+            relay_with_handshake_failover(
+                &mut relay_client,
+                &mut remote,
+                Vec::new(),
+                &c_task,
+                &d,
+                "MATCH",
+                Exit::Direct,
+                Exit::Direct,
+            )
+            .await
+        });
+
+        browser.write_all(&client_hello).await.unwrap();
+        let mut resp = Vec::new();
+        browser.read_to_end(&mut resp).await.unwrap();
+        drop(browser);
+        relay.await.unwrap().unwrap();
+
+        assert_eq!(resp, server_hello);
+        assert!(c.failover.recovered.load(Relaxed) >= 1);
+        let inc = stats.incidents_json();
+        let rows = inc["incidents"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["host"], "blocked-direct.example");
+        assert_eq!(rows[0]["exit"], "DIRECT");
+        assert_eq!(rows[0]["reason"], "direct_reset");
+        assert_eq!(rows[0]["recovered"], true);
+        assert_eq!(rows[0]["recoveredBy"], "N0");
+    }
+
+    #[test]
+    fn incident_ring_buffer_is_bounded_and_classifies_errors() {
+        let stats = Stats::default();
+        for i in 0..64 {
+            stats.record_incident(
+                &format!("h{i}.example"),
+                443,
+                "MATCH",
+                "N0".into(),
+                "dial",
+                classify_io_err(&io::Error::new(io::ErrorKind::ConnectionReset, "rst")),
+                false,
+                None,
+                12,
+            );
+        }
+        let rows = stats.incidents_json();
+        let arr = rows["incidents"].as_array().unwrap();
+        assert_eq!(arr.len(), MAX_INCIDENTS);
+        // Newest-first order
+        assert_eq!(arr[0]["host"], "h63.example");
+        assert_eq!(arr[0]["reason"], "reset");
+        assert!(is_public_domain_host("example.com"));
+        assert!(!is_public_domain_host("127.0.0.1"));
+        assert!(!is_public_domain_host("nas.local"));
     }
 }
