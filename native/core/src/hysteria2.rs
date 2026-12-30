@@ -194,19 +194,28 @@ fn total_ports(ranges: &[(u16, u16)]) -> u64 {
 }
 
 fn pick_port(ranges: &[(u16, u16)], rand_val: u64) -> Option<u16> {
-    let total = total_ports(ranges);
-    if total == 0 {
+    pick_other_port(ranges, rand_val, 0)
+}
+
+// Remove every occurrence of the active port, including overlapping ranges.
+// A retry loop can otherwise silently skip an entire hop interval.
+fn pick_other_port(ranges: &[(u16, u16)], rand_val: u64, current: u16) -> Option<u16> {
+    let excluded = ranges.iter().filter(|&&(s,e)| s <= current && current <= e).count();
+    let available = total_ports(ranges) - excluded as u64;
+    if available == 0 {
         return None;
     }
-    let mut idx = rand_val % total;
+    let mut idx = rand_val % available;
     for &(s, e) in ranges {
-        let len = (e as u64) - (s as u64) + 1;
+        let skip = (s..=e).contains(&current);
+        let len = (e - s) as u64 + 1 - u64::from(skip);
         if idx < len {
-            return Some((s as u64 + idx) as u16);
+            let port = s + idx as u16;
+            return Some(port + u16::from(skip && port >= current));
         }
         idx -= len;
     }
-    ranges.first().map(|&(s, _)| s)
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -632,16 +641,7 @@ impl Hy2UdpSocket {
                 .is_ok()
         {
             let cur = self.active_port.load(Ordering::Relaxed);
-            let mut next = cur;
-            let count = total_ports(&self.hop_ranges);
-            for _ in 0..4 {
-                if let Some(p) = pick_port(&self.hop_ranges, self.next_rand()) {
-                    next = p;
-                    if count <= 1 || next != cur {
-                        break;
-                    }
-                }
-            }
+            let next = pick_other_port(&self.hop_ranges, self.next_rand(), cur).unwrap_or(cur);
             self.active_port.store(next, Ordering::Relaxed);
         }
         dest.set_port(self.active_port.load(Ordering::Relaxed));
@@ -1733,6 +1733,19 @@ mod tests {
         assert_eq!(parse_bandwidth_bps(&json!("500 kbps")), 62_500);
         assert_eq!(parse_bandwidth_bps(&json!("")), 0);
         assert_eq!(parse_bandwidth_bps(&json!(null)), 0);
+    }
+
+    #[test]
+    fn hops_always_leave_current_port_when_an_alternative_exists() {
+        let ranges = [(1, 3), (2, 2), (65534, 65535)];
+        for current in [1, 2, 3, 65534, 65535] {
+            for seed in 0..64 {
+                let port = pick_other_port(&ranges, seed, current).unwrap();
+                assert_ne!(port, current);
+                assert!(ranges.iter().any(|&(a,b)| (a..=b).contains(&port)));
+            }
+        }
+        assert_eq!(pick_other_port(&[(443,443), (443,443)], 1, 443), None);
     }
 
     #[test]

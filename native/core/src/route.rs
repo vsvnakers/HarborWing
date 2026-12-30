@@ -328,6 +328,7 @@ const MAX_GEO_DNS_CACHE: usize = 1024;
 
 pub struct Config {
     pub port: u16,
+    owners: crate::process::Resolver,
     pub dns: crate::dns::Resolver,
     pub tun: TunConfig,
     pub outbound_if: Arc<AtomicU32>,
@@ -516,6 +517,7 @@ impl Config {
         let outbound_if = dns.outbound_if.clone();
         Ok(Self {
             port,
+            owners: Default::default(),
             nodes,
             dns,
             tun,
@@ -675,56 +677,32 @@ impl Config {
         d: &Endpoint,
         udp: bool,
         src: std::net::SocketAddr,
-        dst_port: Option<u16>,
-    ) -> ((Exit, &'static str), Option<String>) {
+        peer: Option<std::net::SocketAddr>,
+    ) -> ((Exit, &'static str), crate::process::Owner) {
         let has_proc = self.rules.read().unwrap().has_proc_rules;
-        // Only shared AI endpoints need optional app attribution. Never queue a
-        // monitoring lookup behind a mandatory process rule.
-        let shared = d.host.ends_with("cloudcode-pa.googleapis.com")
-            || d.host.ends_with("cloudcode-pa.sandbox.googleapis.com")
-            || d.host == "generativelanguage.googleapis.com"
-            || d.host == "api.openai.com";
-        let name = if has_proc || shared {
-            #[cfg(target_os = "macos")]
-            {
-                // Avoid blocking the reactor or starting unbounded process scans.
-                static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-                let slot = if has_proc { SLOTS.acquire().await.ok() } else { SLOTS.try_acquire().ok() };
-                if let Some(permit) = slot {
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        crate::process::find_process_name(src, dst_port, udp)
-                    }).await.ok().flatten()
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            crate::process::find_process_name(src, dst_port, udp)
-        } else {
-            None
-        };
+        let owner = self.owners.lookup(src, peer, has_proc).await;
+        let name = if has_proc { owner.name() } else { None };
         let (exit, kind, need_dns) = {
             let rules = self.rules.read().unwrap();
-            let (p, e, k) = rules.lookup_with_ips(d, udp, name.as_deref(), None, &self.active);
+            let (p, e, k) = rules.lookup_with_ips(d, udp, name.map(String::as_str), None, &self.active);
             let need = rules
                 .first_resolve_geoip
                 .is_some_and(|gp| p > gp && d.host.parse::<IpAddr>().is_err());
             (e, k, need)
         };
         if !need_dns {
-            return ((exit, kind), name);
+            return ((exit, kind), owner);
         }
         let ips = self.resolve_geo_ips(&d.host).await;
         if ips.is_empty() {
-            return ((exit, kind), name);
+            return ((exit, kind), owner);
         }
         let (_, exit2, kind2) =
             self.rules
                 .read()
                 .unwrap()
-                .lookup_with_ips(d, udp, name.as_deref(), Some(&ips), &self.active);
-        ((exit2, kind2), name)
+                .lookup_with_ips(d, udp, name.map(String::as_str), Some(&ips), &self.active);
+        ((exit2, kind2), owner)
     }
 
     #[cfg(test)]

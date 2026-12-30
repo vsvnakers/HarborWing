@@ -402,6 +402,14 @@ class RustCore:
         future = asyncio.run_coroutine_threadsafe(self.request(op,**data),self.loop)
         return future.result(timeout=4)
 
+    def sample(self):
+        if getattr(self, "_compact", True):
+            result = self._sync("sample")
+            if isinstance(result, dict) and "destinationDeltas" in result:
+                return result
+            self._compact = False  # Older local executables only support connections.
+        return self.call("connections")
+
     def call(self, path):
         if path!="connections":
             raise ValueError("未知命令")

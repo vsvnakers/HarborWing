@@ -42,7 +42,7 @@ class ChannelTracker:
         self._totals = {}
         self._last_at = None
 
-    def update(self, conns, closed, channels, names, now=None):
+    def update(self, conns, closed, channels, names, now=None, *, deltas=None, groups=()):
         now = time.monotonic() if now is None else float(now)
         matchers = filters.compile_channel_matchers(channels)
         ch_ids = [cid for cid, _ in matchers]
@@ -60,55 +60,45 @@ class ChannelTracker:
         next_seen = {}
         conn_channels = {}
 
-        # Process active connections first so any id still in active is never double-counted in closed.
-        for item in conns or ():
-            id_key = str(item.get("id") or "")
-            m = item.get("metadata") or {}
-            host = m.get("host") or ""
+        def record(host, chains, du=0, dd=0, count=0, ref=""):
             hits = filters.match_channel_ids(host, matchers)
-            if id_key and hits:
-                conn_channels[id_key] = list(hits)
-            cur_up = max(0, int(item.get("upload") or 0))
-            cur_down = max(0, int(item.get("download") or 0))
-            if id_key:
-                prev_up, prev_down = self._seen.get(id_key, (0, 0))
-                next_seen[id_key] = (cur_up, cur_down)
-            else:
-                prev_up, prev_down = 0, 0
-            du = max(0, cur_up - prev_up)
-            dd = max(0, cur_down - prev_down)
-            if hits:
-                chain_out = " → ".join((names or {}).get(x, x) for x in reversed(item.get("chains") or []))
-                for cid in hits:
-                    self._totals[cid][0] += du
-                    self._totals[cid][1] += dd
-                    tick_up[cid] += du
-                    tick_down[cid] += dd
-                    active_cnt[cid] += 1
-                    if chain_out and chain_out not in exits[cid] and len(exits[cid]) < 2:
-                        exits[cid].append(chain_out)
+            if not hits:
+                return
+            if ref:
+                conn_channels[ref] = list(hits)
+            out = " → ".join((names or {}).get(x, x) for x in reversed(chains or []))
+            for cid in hits:
+                self._totals[cid][0] += du
+                self._totals[cid][1] += dd
+                tick_up[cid] += du
+                tick_down[cid] += dd
+                active_cnt[cid] += count
+                if out and out not in exits[cid] and len(exits[cid]) < 2:
+                    exits[cid].append(out)
 
-        # Drain recently closed connections (Rust core) to capture short-lived requests accurately.
-        for item in closed or ():
-            id_key = str(item.get("id") or "")
-            if id_key and id_key in next_seen:
-                continue
-            cur_up = max(0, int(item.get("upload") or 0))
-            cur_down = max(0, int(item.get("download") or 0))
-            prev_up, prev_down = self._seen.get(id_key, (0, 0)) if id_key else (0, 0)
-            du = max(0, cur_up - prev_up)
-            dd = max(0, cur_down - prev_down)
-            host = item.get("host") or (item.get("metadata") or {}).get("host") or ""
-            hits = filters.match_channel_ids(host, matchers)
-            if hits:
-                chain_out = " → ".join((names or {}).get(x, x) for x in reversed(item.get("chains") or []))
-                for cid in hits:
-                    self._totals[cid][0] += du
-                    self._totals[cid][1] += dd
-                    tick_up[cid] += du
-                    tick_down[cid] += dd
-                    if chain_out and chain_out not in exits[cid] and len(exits[cid]) < 2:
-                        exits[cid].append(chain_out)
+        # The Rust sampler advances exactly one cursor, even while switching views.
+        # Counts come from either the compact groups or the visible connection rows.
+        if deltas is not None:
+            for host, chain, count in groups:
+                record(host, [chain], count=count)
+            for chain, host, _, up, down in deltas:
+                record(host, [chain], up, down)
+
+        for active, items in ((True, conns), (False, closed if deltas is None else ())):
+            for item in items or ():
+                ref = str(item.get("id") or "")
+                if not active and ref and ref in next_seen:
+                    continue
+                host = item.get("host") or (item.get("metadata") or {}).get("host") or ""
+                du = dd = 0
+                if deltas is None:
+                    up = max(0, int(item.get("upload") or 0))
+                    down = max(0, int(item.get("download") or 0))
+                    prev = self._seen.get(ref, (0, 0))
+                    du, dd = max(0, up-prev[0]), max(0, down-prev[1])
+                    if active and ref:
+                        next_seen[ref] = (up, down)
+                record(host, item.get("chains"), du, dd, int(active), ref if active else "")
 
         self._seen = next_seen
         dt = (now - self._last_at) if (self._last_at is not None and now > self._last_at) else 1.0
@@ -129,14 +119,15 @@ class ChannelTracker:
         return result, conn_channels
 
 
-def describe(core,port,names,channels=None,tracker=None,usage=None):
-    raw=usage.poll(core, channels=channels) if usage is not None else core.call("connections")
+def describe(core,port,names,channels=None,tracker=None,usage=None,compact=False):
+    raw=usage.poll(core, channels=channels, compact=compact) if usage is not None else core.call("connections")
     conns=raw.get("connections") or []
     ch_stats=None
     conn_channels={}
     if channels is not None:
         tr=tracker if tracker is not None else ChannelTracker()
-        ch_stats,conn_channels=tr.update(conns,raw.get("closed"),channels,names)
+        ch_stats,conn_channels=tr.update(conns,raw.get("closed"),channels,names,
+            deltas=raw.get("destinationDeltas"),groups=raw.get("activeDestinations",()))
     restricted=False
     owners=None
     rows=[]
@@ -156,7 +147,7 @@ def describe(core,port,names,channels=None,tracker=None,usage=None):
         if channels is not None:
             row["channels"]=conn_channels.get(str(item.get("id") or ""),[])
         rows.append(row)
-    out=dict(up=raw.get("uploadTotal",0),down=raw.get("downloadTotal",0),count=len(conns),rows=rows,restricted=restricted)
+    out=dict(up=raw.get("uploadTotal",0),down=raw.get("downloadTotal",0),count=raw.get("activeCount",len(conns)),rows=rows,restricted=restricted)
     if ch_stats is not None:
         out["channels"]=ch_stats
     return out

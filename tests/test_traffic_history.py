@@ -3,6 +3,8 @@ import asyncio
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 
@@ -158,6 +160,123 @@ class UsageTests(unittest.TestCase):
         self.assertIn("DOMAIN-SUFFIX,gemini.google.com,N0", rules)
         self.assertIn("DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,N0", rules)
         self.assertNotIn("DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,N1", rules)
+
+    def test_external_directional_skew_reset_and_final_drain(self):
+        run = Session(self.history, self.nodes, False)
+        def sample(total, flow=None, final=False):
+            connections = [] if flow is None else [
+                dict(id="a", chains=["N0"], metadata=dict(host="chatgpt.com"),
+                     upload=flow[0], download=flow[1])]
+            run.sample(dict(connections=connections, uploadTotal=total[0], downloadTotal=total[1]),
+                       now=self.now, final=final)
+        sample((110,100), (100,110))
+        sample((110,110), (110,110))
+        rows = self.history.report(dict(hours=1,by="service"),self.nodes,self.now)["rows"]
+        self.assertEqual([(r["id"],r["up"],r["down"]) for r in rows], [("openai",110,110)])
+        sample((150,140), (150,160))
+        # Counter generation changes while old traffic is still ahead.
+        sample((10,12), (10,12))
+        sample((20,19), final=True)
+        rows = self.history.report(dict(hours=1,by="service"),self.nodes,self.now)["rows"]
+        self.assertEqual([(r["id"],r["up"],r["down"]) for r in rows],
+                         [("openai",160,152), ("unassigned",10,7)])
+
+    def test_external_unresolved_gap_settles_once_even_if_stop_poll_fails(self):
+        run = Session(self.history, self.nodes, False)
+        run.sample(dict(uploadTotal=45, downloadTotal=18, connections=[]), now=self.now)
+        run.sample({}, now=self.now, final=True)
+        run.sample({}, now=self.now, final=True)
+        rows = self.history.report(dict(hours=1),self.nodes,self.now)["rows"]
+        self.assertEqual(rows,[dict(id="unassigned",name="",up=45,down=18)])
+
+    def test_app_cross_filter_and_private_process_labels(self):
+        run = Session(self.history, self.nodes, False)
+        host = "daily-cloudcode-pa.googleapis.com"
+        run.sample(dict(exitTotals={"N0":[9,18],"N1":[1,2]}, destinationDeltas=[
+            ["N0",host,"Antigravity.exe",3,6],
+            ["N0",host,"OtherTool.exe",5,10],
+            ["N0",host,None,1,2],
+            ["N1","gemini.google.com","OtherTool.exe",1,2],
+        ]),now=self.now)
+        def query(**kw):
+            return self.history.report(dict(hours=1,**kw),self.nodes,self.now)
+        apps = query(by="app")
+        self.assertEqual(apps["unidentified"],3)
+        self.assertEqual([r["down"] for r in apps["rows"]],[12,6,2])
+        app = apps["rows"][0]
+        self.assertEqual(app["name"],"othertool.exe")
+        selected = query(by="service",app=app["id"],exit=node_id(self.nodes[0]),pick="cloudcode")
+        self.assertEqual(selected["details"][0]["host"],host)
+        self.assertEqual(selected["details"][0]["app"],"othertool.exe")
+        self.assertEqual(selected["points"][-1],[5,10])
+        self.assertNotIn(b"othertool", self.history.path.read_bytes())
+        self.assertEqual(History(self.home).report(dict(hours=1,by="app"),self.nodes,self.now)["unidentified"],30)
+
+    def test_rollups_migrate_legacy_and_agree_at_partial_edges(self):
+        minute = self.now//60
+        old = sqlite3.connect(self.history.path)
+        with old:
+            old.execute("CREATE TABLE traffic(minute INTEGER,node TEXT,service TEXT,host TEXT,up INTEGER,down INTEGER)")
+            old.executemany("INSERT INTO traffic VALUES (?,?,?,?,?,?)",
+                            ((minute-i, "direct", "gemini", "", 1, i%13) for i in range(2000)))
+        old.close()
+        for first, stop in [(1999,0),(1896,22),(1440,1),(119,0),(721,1),(603,586)]:
+            start, end = minute-first, minute-stop
+            result = self.history.report(dict(start=start,end=end,by="service"),[],self.now)
+            step = result["step"]
+            wanted = [[min(end,m+step)-m,sum((minute-j)%13 for j in range(m,min(m+step,end)))]
+                      for m in range(start,end,step)]
+            self.assertEqual(result["points"],wanted)
+            self.assertEqual(result["rows"][0]["up"],end-start)
+            self.assertEqual(result["rows"][0]["down"],sum(p[1] for p in wanted))
+        self.history.add({"direct":(77,1)}, self.now, final=True)
+        self.assertEqual(self.history.report(dict(hours=720),[],self.now)["rows"][0]["up"],2077)
+
+    def test_report_does_not_block_concurrent_writer_and_is_consistent(self):
+        ready, resume = threading.Event(), threading.Event()
+        h = self.history
+        h.add({"direct":(1,1)},self.now,final=True)
+        aggregate = h._aggregate
+        def blocked(*args):
+            ready.set()
+            self.assertTrue(resume.wait(4))
+            return aggregate(*args)
+        with patch.object(h,"_aggregate",blocked), ThreadPoolExecutor(2) as pool:
+            report = pool.submit(h.report,dict(hours=1),[],self.now)
+            try:
+                self.assertTrue(ready.wait(2))
+                pool.submit(h.add,{"direct":(4,4)},self.now,True).result(timeout=2)
+            finally:
+                resume.set()
+            self.assertEqual(report.result()["points"][-1],[1,1])
+        self.assertEqual(h.report(dict(hours=1),[],self.now)["points"][-1],[5,5])
+
+    def test_compact_details_full_and_close_preserve_channels(self):
+        run = Session(self.history, self.nodes, False)
+        tracker = processes.ChannelTracker()
+        host = "gemini.google.com"
+        class Engine:
+            def sample(self):
+                return dict(exitTotals={"N0":[1,2]}, destinationDeltas=[["N0",host,None,1,2]],
+                            activeCount=1, activeDestinations=[[host,"N0",1]])
+            def call(self, path):
+                return dict(exitTotals={"N0":[4,6]}, destinationDeltas=[["N0",host,None,3,4]],
+                            connections=[dict(id="x",metadata=dict(host=host),chains=["N0"],upload=4,download=6)])
+        engine = Engine()
+        def poll(compact):
+            return processes.describe(engine,0,{},filters.DEFAULT_CHANNELS,tracker,run,compact)
+        compact = poll(True)
+        self.assertEqual((compact["count"],compact["rows"]),(1,[]))
+        self.assertEqual(compact["channels"]["gemini"]["down"],2)
+        full = poll(False)
+        self.assertIn("gemini",full["rows"][0]["channels"])
+        self.assertEqual(full["channels"]["gemini"]["down"],6)
+        engine.sample = lambda:dict(exitTotals={"N0":[6,7]}, destinationDeltas=[["N0",host,None,2,1]],
+                                  activeCount=0, activeDestinations=[])
+        last = poll(True)
+        self.assertEqual(last["channels"]["gemini"]["count"],0)
+        self.assertEqual(last["channels"]["gemini"]["down"],7)
+        self.assertEqual(self.history.report(dict(hours=1),self.nodes)["points"][-1],[6,7])
 
     def test_retention_and_validation(self):
         self.history.add({'direct':(10,5)}, self.now-RETENTION*60, final=True)

@@ -81,7 +81,9 @@ function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.n
 // The service owns counters and time buckets. Each view owns its query and presentation.
 let usageData=null,usagePage=0,usageNode='',usageRequest=0,usageNext=0,usageWindow={hours:24};
 const usageSize=6;
-let usageBy='service',usageExit='',usageDebounce;
+let usageBy='service',usageExit='',usageApp='',usageDebounce;
+const usageView=Math.random().toString(36).slice(2);
+function stopDetails(){send('trafficIdle',{view:usageView})}
 function resetUsage(){
  usageNode='';usagePage=0;requestUsage();
 }
@@ -100,8 +102,12 @@ function initUsage(){
  $('usageGraph').checked=prefGet('hw_usage_graph','1')==='1';
  $('usageOnly').checked=prefGet('hw_usage_nodes','0')==='1';
  const by=prefGet('hw_usage_by','service');
- if(['service','address','node'].includes(by))usageBy=by;
+ if(['service','app','address','node'].includes(by))usageBy=by;
  $('usageSearch').oninput=()=>{clearTimeout(usageDebounce);usageDebounce=setTimeout(resetUsage,200)};
+ $('usageApp').onchange=()=>{usageApp=$('usageApp').value;resetUsage()};
+ document.addEventListener('visibilitychange',()=>{
+  if(page==='connections'&&!pause){if(document.hidden)stopDetails();else requestUsage()}
+ });
  $('usageExit').onchange=()=>{usageExit=$('usageExit').value;resetUsage()};
  $('usageSave').onchange=()=>{
   const remember=$('usageSave').checked;
@@ -142,9 +148,10 @@ function applyUsage(){
 }
 function requestUsage(options={}){
  usageNext=Date.now()+10000;
- send('usage',{...usageWindow,...options,by:usageBy,sort:$('usageSort').value,pick:usageNode,exit:usageExit,search:$('usageSearch').value.trim(),nodesOnly:$('usageOnly').checked,request:++usageRequest});
+ send('usage',{...usageWindow,...options,by:usageBy,app:usageApp,view:usageView,live:page==='connections'&&!pause&&!document.hidden,sort:$('usageSort').value,pick:usageNode,exit:usageExit,search:$('usageSearch').value.trim(),nodesOnly:$('usageOnly').checked,request:++usageRequest});
 }
 function usageName(row,by=usageBy){
+ if(by==='app')return row.name||t('usage_no_app');
  if(by==='address')return row.name||t('usage_hidden');
  if(by==='service'){
   if(['cloudcode','other','unassigned'].includes(row.id))return t('usage_'+row.id);
@@ -168,10 +175,17 @@ function usagePlot(d){
  el.innerHTML='<div class="usage-peak">'+t('usage_peak',{step:d.step,amount:fmt(max)})+'</div><svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 720 100" preserveAspectRatio="none"><path d="M0 8H720M0 54H720M0 99H720" stroke="var(--line)" stroke-dasharray="4 4"/>'+bars+'</svg><div class="usage-axis"><span>'+usageStamp(d.start)+'</span><span>'+usageStamp(d.end)+'</span></div>';
 }
 function usageFilters(d){
- const kind={node:'nodes',service:'services',address:'addresses'}[usageBy];
+ const kind={app:'apps',node:'nodes',service:'services',address:'addresses'}[usageBy];
  for(const b of $('usageBy').children)b.setAttribute('aria-pressed',String(b.dataset.arg===usageBy));
  $('usageSearch').placeholder=t('usage_search',{kind:t('usage_'+kind)});
  $('usageSearch').setAttribute('aria-label',$('usageSearch').placeholder);
+ const apps=$('usageApp');
+ apps.hidden=usageBy==='app';
+ apps.title=t('usage_app_hint');
+ apps.setAttribute('aria-label',t('usage_all_apps'));
+ const appOptions='<option value="">'+esc(t('usage_all_apps'))+'</option>'+(d?.apps||[]).map(r=>'<option value="'+esc(r.id)+'">'+esc(usageName(r,'app'))+'</option>').join('');
+ if(apps.innerHTML!==appOptions)apps.innerHTML=appOptions;
+ apps.value=usageApp;
  const select=$('usageExit');
  select.hidden=usageBy==='node';
  select.setAttribute('aria-label',t('usage_all'));
@@ -189,7 +203,9 @@ function usageDetails(d,selected){
  el.innerHTML='<div class="row wrap"><strong>'+esc(t('usage_breakdown'))+'</strong><small class="right">'+esc(t(d.more?'usage_top':'usage_shared'))+'</small></div><div class="usage-breakdown">'+rows.map(r=>{
   const host=r.host||t('usage_hidden'),node=usageName({id:r.exit,name:r.node},'node');
   const label=usageName({id:r.service,name:r.label},'service');
-  return '<div><span title="'+esc(host)+'">'+esc(host)+'<small>'+esc(label)+'</small></span><span title="'+esc(node)+'">→ '+esc(node)+'</span><strong title="'+(r.up+r.down).toLocaleString()+' B">'+fmt(r.up+r.down)+'<small>↓ '+fmt(r.down)+' · ↑ '+fmt(r.up)+'</small></strong></div>';
+  const app=r.app||t('usage_no_app');
+  const identity=label.toLowerCase()===app.toLowerCase()?label:label+' · '+app;
+  return '<div><span title="'+esc(host)+'">'+esc(host)+'<small>'+esc(identity)+'</small></span><span title="'+esc(node)+'">→ '+esc(node)+'</span><strong title="'+(r.up+r.down).toLocaleString()+' B">'+fmt(r.up+r.down)+'<small>↓ '+fmt(r.down)+' · ↑ '+fmt(r.up)+'</small></strong></div>';
  }).join('')+'</div>';
 }
 function drawUsage(){
@@ -200,6 +216,10 @@ function drawUsage(){
  usageFilters(d);usageDetails(d,selected);
  const totals=d?.totals?{up:d.totals[0],down:d.totals[1]}:list.reduce((a,r)=>({up:a.up+r.up,down:a.down+r.down}),{up:0,down:0});
  const shown=selected||totals;
+ const coverage=$('usageCoverage'),bytes=shown.up+shown.down;
+ coverage.hidden=!bytes||!d?.unidentified;
+ coverage.title=t('usage_app_hint');
+ coverage.textContent=coverage.hidden?'':t('usage_unknown_rate',{rate:(100*d.unidentified/bytes).toFixed(1),amount:fmt(d.unidentified)});
  $('usageRange').setAttribute('aria-label',t('usage_range'));
  $('usageSort').setAttribute('aria-label',t('usage_sort'));
  $('usageCaption').textContent=d?.error?t(d.error==='range'?'usage_invalid':'usage_error'):d?usageStamp(d.start)+' – '+usageStamp(d.end)+' · '+(d.truncated?t('usage_limit'):t('usage_count',{n:list.length})):t('usage_loading');
@@ -230,6 +250,7 @@ function drawUsage(){
 }
 function acceptUsage(m){
  if(m.request!==usageRequest)return;
+ if(usageApp&&!m.error&&!m.apps?.some(r=>r.id===usageApp)){usageApp='';resetUsage();return}
  if(usageExit&&!m.error&&!m.exits?.some(r=>r.id===usageExit)){usageExit='';resetUsage();return}
  if(usageNode&&!m.error&&!m.rows.some(r=>r.id===usageNode)){usageNode='';requestUsage();return}
  usageData=m;drawUsage();
@@ -310,6 +331,7 @@ function init(){
 }
 function go(next){
  if(!nav[next])return;
+ if(page==='connections'&&next!==page)stopDetails();
  page=next;$('title').textContent=navTitle(page);
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==page);
  document.querySelectorAll('aside [data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===page));
@@ -591,7 +613,7 @@ function drawPolicyBar(){
 }
 function stats(sample){
  data=sample;
- if(page==='connections'&&!pause&&Date.now()>=usageNext)requestUsage();
+ if(page==='connections'&&!pause&&!document.hidden&&Date.now()>=usageNext)requestUsage();
  const native=sample.native, panel=$('nativeMetrics');
  panel.hidden=!native;
  if(native){
@@ -1390,7 +1412,7 @@ function click(op,i){
  case 'mode':
    modal(t('hero_mode'),Object.entries(modes).map(([k,[,,glyph]])=>btn('choose',icon(glyph)+'<span>'+modeTitle(k)+'<small>'+modeDesc(k)+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
  case 'usageBy':
-   if(i!==usageBy){usageBy=i;prefSet('hw_usage_by',i);$('usageSearch').value='';if(i==='node')usageExit='';resetUsage()}
+   if(i!==usageBy){usageBy=i;prefSet('hw_usage_by',i);$('usageSearch').value='';if(i==='node')usageExit='';if(i==='app')usageApp='';resetUsage()}
    break;
  case 'usageApply':applyUsage();break;
  case 'usageClear':case 'usagePick':usageNode=op==='usageClear'||usageNode===i?'':i;requestUsage();break;
@@ -1661,7 +1683,7 @@ function click(op,i){
  case 'file':$('file').click();break;
  case 'source':send('source',{i,auto:!state.sources[i].auto});break;
  case 'forget':modal('移除订阅','<p>停止更新并删除已保存的链接。已导入节点将保留。</p>',()=>send('source',{i,remove:true}));break;
- case 'pause':pause=!pause;frozen=pause?data:null;$('pause').textContent=pause?'恢复刷新':'暂停刷新';drawConnections();break;
+ case 'pause':pause=!pause;if(pause)stopDetails();else requestUsage();frozen=pause?data:null;$('pause').textContent=pause?'恢复刷新':'暂停刷新';drawConnections();break;
  case 'clear':logs=[];drawLogs();break;
  case 'addRule':
    if(!$('pattern').value.trim())return toast('请输入域名或 IP 地址',true);
@@ -1855,8 +1877,9 @@ function checkView(){
    const oldUsage=usageData,oldPick=usageNode,oldBy=usageBy,graph=$('usageGraph').checked;
    usageData={rows:[{id:'test',name:'Long node '.repeat(12),up:12000,down:6800000}],points:[[0,0],[12000,6800000]],step:30,start:0,end:60};
    usageNode='test';
-   usageData.details=[{host:'subdomain.'.repeat(22)+'example',service:'cloudcode',node:'Long exit '.repeat(12),exit:'test',up:12000,down:6800000}];
-   for(usageBy of ['service','address','node']){
+   usageData.apps=[{id:'app',name:'Long application '.repeat(10)}];usageData.unidentified=128;
+   usageData.details=[{app:'Long application '.repeat(10),host:'subdomain.'.repeat(22)+'example',service:'cloudcode',node:'Long exit '.repeat(12),exit:'test',up:12000,down:6800000}];
+   for(usageBy of ['service','app','address','node']){
     $('usageGraph').checked=true;drawUsage();
     if($('usageDetails').hidden||overflow($('usageDetails'))||overflow($('usageCard')))throw Error('destination details '+lang+theme+usageBy);
    }

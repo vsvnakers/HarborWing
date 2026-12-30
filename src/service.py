@@ -157,6 +157,7 @@ class Service:
         self.channel_tracker=processes.ChannelTracker()
         self.history=traffic_history.History(b.HOME,b.RUST_ONLY)
         self.usage_session=None
+        self.detail_views={}
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
         self.next_geo_sync=0
@@ -394,7 +395,7 @@ class Service:
         core,session=self.core,self.usage_session
         if core and session:
             try:
-                await aio.wait_for(aio.to_thread(session.poll,core,True,self.data.get("channels",())),4)
+                await aio.wait_for(aio.to_thread(session.poll,core,True,self.data.get("channels",()),True),4)
             except Exception:
                 await aio.to_thread(session.sample,{},True)
         self.core=self.usage_session=None
@@ -1673,6 +1674,14 @@ class Service:
         self.log("已保存"+("，跟随系统时沿用上游规则" if self.mode=="follow" else ""))
 
     async def usage_report(self,msg):
+        # A visible connections view renews its lease every 10 s. Other tabs
+        # cannot revoke it and abandoned views automatically expire.
+        view=msg.get("view")
+        if msg.get("live") is True and isinstance(view,str) and 0<len(view)<=64:
+            now=time.monotonic()
+            self.detail_views={k:v for k,v in self.detail_views.items() if v>now}
+            if view in self.detail_views or len(self.detail_views)<64:
+                self.detail_views[view]=now+15
         reply=dict(event="usage",request=msg.get("request"))
         try:
             reply.update(await aio.to_thread(self.history.report,msg,self.data["nodes"],channels=self.data.get("channels",())))
@@ -1683,6 +1692,10 @@ class Service:
         return reply
 
     async def execute(self,msg):
+        if msg.get("cmd")=="trafficIdle":
+            if isinstance(msg.get("view"),str):
+                self.detail_views.pop(msg["view"],None)
+            return
         if msg.get("cmd")=="usage":
             self.send(await self.usage_report(msg))
             return
@@ -1793,7 +1806,8 @@ class Service:
             if core and self.core is core and not self.busy:
                 try:
                     sample=await aio.to_thread(processes.describe,core,self.port,self.names,
-                        channels=self.data.get("channels",()),tracker=self.channel_tracker,usage=self.usage_session)
+                        channels=self.data.get("channels",()),tracker=self.channel_tracker,usage=self.usage_session,
+                        compact=time.monotonic()>=max(self.detail_views.values(),default=0))
                     if isinstance(core,cores.RustCore) and self.core is core:
                         metrics=await core.metrics()
                         # Share counters only. Device identifiers and leases stay inside the service.

@@ -24,6 +24,18 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         await self.web.listen(0)
         self.web.service.state()
 
+    async def test_connection_details_are_leased_per_view(self):
+        for view in ("one","two"):
+            await self.web.api(dict(cmd="usage", hours=1, live=True, view=view))
+        self.assertEqual(set(self.web.service.detail_views),{"one","two"})
+        await self.web.api(dict(cmd="trafficIdle", view="one"))
+        self.assertEqual(set(self.web.service.detail_views),{"two"})
+        self.web.service.detail_views["two"]=0
+        await self.web.api(dict(cmd="usage", hours=1, live=True, view="three"))
+        self.assertEqual(set(self.web.service.detail_views),{"three"})
+        await self.web.api(dict(cmd="trafficIdle", view="three"))
+        self.assertFalse(self.web.service.detail_views)
+
     async def test_probe_delta_and_fresh_tab(self):
         since = self.web.serial
         self.web.publish(dict(event="delay", index=1, delay=57, health=dict(total=1, ok=1, loss=0), speedDone=1))

@@ -111,7 +111,7 @@ pub(crate) struct ConnMeta {
     pub network: &'static str,
     pub rule: &'static str,
     pub chain: String,
-    pub process: Option<String>,
+    pub process: process::Owner,
 }
 
 struct Incident {
@@ -163,7 +163,7 @@ impl Flow {
         if now == (up, down) || self.meta.host.len() > 253 {
             return;
         }
-        let key = (self.meta.chain.clone(), self.meta.host.clone(), self.meta.process.clone());
+        let key = (self.meta.chain.clone(), self.meta.host.clone(), self.meta.process.name().cloned());
         if pending.len() >= MAX_DESTINATIONS && !pending.contains_key(&key) {
             return;
         }
@@ -380,8 +380,16 @@ impl Stats {
     }
 
     fn snapshot(&self, details: bool) -> Value {
-        let closed_rows: Vec<_> = std::mem::take(&mut *self.closed.lock().unwrap())
-            .into_iter()
+        self.collect(details, false)
+    }
+
+    // Both views advance the same byte cursors. A switch never replays old traffic.
+    fn collect(&self, details: bool, compact: bool) -> Value {
+        let mut closed = std::mem::take(&mut *self.closed.lock().unwrap());
+        if compact {
+            closed.clear();
+        }
+        let closed_rows: Vec<_> = closed.into_iter()
             .map(|(id, host, chain, up, down)| {
                 json!({
                     "id": id.to_string(),
@@ -410,6 +418,23 @@ impl Stats {
         let destinations: Vec<_> = pending.into_iter()
             .map(|((chain, host, process), [up, down])| (chain, host, process, up, down))
             .collect();
+        if compact {
+            let mut counts = HashMap::new();
+            for (_, m, _, _) in &sample {
+                *counts.entry((&m.host, &m.chain)).or_insert(0usize) += 1;
+            }
+            let groups: Vec<_> = counts.into_iter()
+                .map(|((host, chain), n)| (host, chain, n))
+                .collect();
+            return json!({
+                "uploadTotal": self.total.up.load(Relaxed),
+                "downloadTotal": self.total.down.load(Relaxed),
+                "activeCount": sample.len(),
+                "activeDestinations": groups,
+                "exitTotals": totals,
+                "destinationDeltas": destinations,
+            });
+        }
         let rows: Vec<_> = sample.into_iter().map(|(id, m, up, down)| {
                 json!({
                     "id": id.to_string(),
@@ -419,7 +444,7 @@ impl Stats {
                         "sourceIP": m.src_ip,
                         "sourcePort": m.src_port,
                         "network": m.network,
-                        "process": m.process.as_deref().unwrap_or(""),
+                        "process": m.process.name().map_or("", String::as_str),
                     },
                     "rule": m.rule,
                     "chains": [m.chain],
@@ -832,7 +857,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         return datagram::associate(client, peer, d.port, c, stats).await;
     }
     c.dns.restore(&mut d)?;
-    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, peer, Some(c.port)).await;
+    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, peer, Some(client.get_ref().local_addr()?)).await;
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);
         if matches!(mode, Mode::Socks) {
@@ -962,7 +987,7 @@ mod stats_tests {
             network: "tcp",
             rule: "DOMAIN-SUFFIX",
             chain: "N0".into(),
-            process: None,
+            process: Default::default(),
         };
         assert!(stats.insert(1, meta, tr.clone()));
         tr.up.fetch_add(120, Relaxed);
@@ -982,13 +1007,42 @@ mod stats_tests {
     }
 
     #[test]
+    fn compact_and_full_samples_share_a_cursor() {
+        let stats = Stats::default();
+        let mut streams = Vec::new();
+        for id in 0..64 {
+            let t = Arc::new(Traffic::default());
+            let meta = ConnMeta {
+                host: "test.example".into(), dst_port: 443,
+                src_ip: "127.0.0.1".into(), src_port: 42, network: "tcp",
+                rule: "MATCH", chain: "N0".into(), process: process::Owner::known("test"),
+            };
+            assert!(stats.insert(id, meta, t.clone()));
+            t.up.fetch_add(10, Relaxed);
+            streams.push(t);
+        }
+        let first = stats.collect(true, true);
+        assert!(first.get("connections").is_none());
+        assert_eq!(first["activeDestinations"], json!([["test.example", "N0", 64]]));
+        assert_eq!(first["destinationDeltas"][0][3], 640);
+        streams[1].up.fetch_add(8, Relaxed);
+        stats.remove(1);
+        let full = stats.snapshot(true);
+        assert_eq!(full["connections"].as_array().unwrap().len(), 63);
+        assert_eq!(full["destinationDeltas"][0][3], 8);
+        let next = stats.collect(true, true);
+        assert_eq!(next["destinationDeltas"], json!([]));
+        assert_eq!(next["exitTotals"]["N0"], json!([648,0]));
+    }
+
+    #[test]
     fn destination_deltas_split_active_reroute_and_close() {
         let stats = Stats::default();
         let tr = Arc::new(Traffic::default());
         let meta = ConnMeta {
             host: "daily-cloudcode-pa.googleapis.com".into(), dst_port: 443,
             src_ip: "127.0.0.1".into(), src_port: 1, network: "tcp",
-            rule: "MATCH", chain: "N0".into(), process: Some("antigravity".into()),
+            rule: "MATCH", chain: "N0".into(), process: process::Owner::known("antigravity"),
         };
         assert!(stats.insert(1, meta, tr.clone()));
         tr.up.fetch_add(40, Relaxed);
@@ -1013,7 +1067,7 @@ mod stats_tests {
             let meta = ConnMeta {
                 host: "traffic.example".into(), dst_port: 443,
                 src_ip: "127.0.0.1".into(), src_port: 1, network: "tcp",
-                rule: "MATCH", chain: "N0".into(), process: None,
+                rule: "MATCH", chain: "N0".into(), process: Default::default(),
             };
             assert!(stats.insert(id, meta, tr.clone()));
             tr.up.fetch_add(7, Relaxed);

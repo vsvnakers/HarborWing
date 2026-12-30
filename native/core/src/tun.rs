@@ -459,7 +459,7 @@ async fn handle_tun_tcp(
         }
     }
 
-    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, src, Some(dst.port())).await;
+    let ((exit, rule), proc_name) = c.route_connection_async(&d, false, src, Some(dst)).await;
     let (exit, rule) = tun_route(&c, dst, (exit, rule));
     if exit == Exit::Reject {
         stats.rejected.fetch_add(1, Relaxed);

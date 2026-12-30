@@ -92,10 +92,12 @@
  <div class="row wrap usage-filters">
   <div id="usageBy" class="row" role="group">
    <button data-do="usageBy" data-arg="service" data-i18n="usage_services" aria-pressed="true">服务</button>
+   <button data-do="usageBy" data-arg="app" data-i18n="usage_apps" aria-pressed="false">应用</button>
    <button data-do="usageBy" data-arg="address" data-i18n="usage_addresses" aria-pressed="false">地址</button>
    <button data-do="usageBy" data-arg="node" data-i18n="usage_nodes" aria-pressed="false">出口</button>
   </div>
   <input id="usageSearch" type="search" maxlength="253" autocomplete="off" spellcheck="false">
+  <select id="usageApp"></select>
   <select id="usageExit"></select>
   <label class="check"><input type="checkbox" id="usageSave"><span data-i18n="usage_save">本地保存地址</span></label>
  </div>
@@ -105,7 +107,7 @@
   <label id="usageEndField"><span data-i18n="usage_end">结束</span> <input type="datetime-local" id="usageEnd"></label>
   <button data-do="usageApply" class="primary" data-i18n="usage_apply">查询</button>
  </div>
- <div class="row wrap usage-caption"><span class="small" id="usageCaption"></span><button id="usageClear" class="bare" data-do="usageClear" hidden></button></div>
+ <div class="row wrap usage-caption"><span class="small" id="usageCaption"></span><span class="small" id="usageCoverage" hidden></span><button id="usageClear" class="bare" data-do="usageClear" hidden></button></div>
  <div id="usageTotals" class="usage-totals"></div>
  <div id="usageChart" hidden></div>
  <div id="usageDetails" hidden></div>

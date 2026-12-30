@@ -763,9 +763,12 @@ button.usage-line:hover,button.usage-line.picked{background:var(--tint);color:va
 #usageBy{gap:2px;padding:3px;border-radius:10px;background:var(--bg)}
 #usageBy button{font-size:13px;font-weight:600;padding:6px 14px;background:transparent;border:0;box-shadow:none;color:var(--sub)}
 #usageBy button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
-.usage-filters input[type=search],#usageExit{padding:7px 10px;font-size:13px;min-width:0;max-width:100%}
+.usage-filters input[type=search],#usageExit,#usageApp{padding:7px 10px;font-size:13px;min-width:0;max-width:100%}
 #usageSearch{flex:1 1 130px;width:150px}
-#usageExit{width:155px}
+#usageExit,#usageApp{width:140px;text-overflow:ellipsis}
+#usageCoverage{margin-left:auto;color:var(--sub);cursor:help}
+#usageBy button{padding-inline:11px}
+@media(max-width:1150px){#usageBy{flex-shrink:0}#usageApp,#usageExit{flex:1 1 138px}#usageSearch{min-width:119px}}
 .usage-filters label{margin:0;font-size:12px;color:var(--sub)}
 #usageDetails{border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:13px}
 #usageDetails small{display:block;font-size:12px;color:var(--sub);font-weight:400}
