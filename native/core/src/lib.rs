@@ -237,9 +237,39 @@ impl Stats {
 
     // Count final failures once across HTTP, SOCKS and TUN. Never retain
     // destination names, server credentials or OS error messages.
-    async fn dial<T>(&self, seconds: u64, job: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+    async fn dial_datagram(
+        &self,
+        c: &Config,
+        d: &Endpoint,
+        exit: Exit,
+        rule: &'static str,
+    ) -> io::Result<(tunnel::Datagram, Exit, upstream::DialPlan)> {
+        let start = Instant::now();
+        let result = self.dial(6, tunnel::udp(c, d, exit)).await;
+        if let (Err(err), Exit::Pinned(idx)) = (&result, exit) {
+            self.record_incident(
+                &d.host,
+                d.port,
+                rule,
+                format!("N{idx}"),
+                "dial",
+                classify_io_err(err),
+                false,
+                None,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+        result
+    }
+
+    async fn dial<T>(
+        &self,
+        seconds: u64,
+        job: impl std::future::Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         let result = timeout(Duration::from_secs(seconds), job)
-            .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
         if let Err(error) = &result {
             let reason = classify_io_err(error);
             *self.dial_errors.lock().unwrap().entry(reason).or_default() += 1;
@@ -338,6 +368,11 @@ impl Stats {
             "rejected": self.rejected.load(Relaxed),
             "failedDials": self.failed_dials.load(Relaxed),
             "dialErrors": self.dial_errors.lock().unwrap().clone(),
+            "grpcDials": c.grpc.dials.load(Relaxed),
+            "grpcReused": c.grpc.reused.load(Relaxed),
+            "circuitsOpened": c.failover.opened.load(Relaxed),
+            "circuitsPending": c.failover.open_count(),
+            "coalescedFailures": c.failover.coalesced.load(Relaxed),
             "fallbackAttempts": c.failover.attempts.load(Relaxed),
             "fallbackRecovered": c.failover.recovered.load(Relaxed),
             "udpDrops": self.udp_drops.load(Relaxed),
@@ -354,10 +389,22 @@ impl Stats {
 }
 
 struct Meter {
+    first_read: Option<(Arc<route::FailoverMemory>, String, route::Attempt)>,
     pipe: Box<dyn upstream::Stream>,
     stats: Arc<Stats>,
     id: u64,
     t: Arc<Traffic>,
+}
+
+impl Meter {
+    // Half-open connections should become healthy on first downstream data,
+    // not when a long-running stream finally closes.
+    fn monitor(&mut self, plan: &mut upstream::DialPlan, c: &Config, d: &Endpoint) {
+        self.first_read = plan
+            .current
+            .take()
+            .map(|a| (c.failover.clone(), d.host.clone(), a));
+    }
 }
 
 impl Drop for Meter {
@@ -376,8 +423,15 @@ impl AsyncRead for Meter {
         let result = Pin::new(&mut self.pipe).poll_read(cx, buf);
         let n = (buf.filled().len() - before) as u64;
         if n > 0 {
+            if let Some((health, host, attempt)) = self.first_read.take() {
+                health.success(&host, &attempt);
+            }
             self.stats.total.down.fetch_add(n, Relaxed);
             self.t.down.fetch_add(n, Relaxed);
+        } else if result.is_ready() && buf.remaining() != 0 {
+            if let Some((health, host, attempt)) = self.first_read.take() {
+                health.cool(&host, attempt.index, attempt.network);
+            }
         }
         result
     }
@@ -423,15 +477,15 @@ fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
 }
 
 fn is_replayable_first_flight(buf: &[u8]) -> bool {
-    if let Some(expected) = tls_client_hello_expected_len(buf) {
-        return buf.len() >= 6 && buf[5] == 0x01 && buf.len() == expected;
-    }
-    if buf.len() <= 8192
-        && (buf.starts_with(b"GET ") || buf.starts_with(b"HEAD ") || buf.starts_with(b"OPTIONS "))
-    {
-        return buf.windows(4).any(|w| w == b"\r\n\r\n");
-    }
-    false
+    // A tunnel read can include pipelined requests or a body, even if
+    // the first method looks safe. Only one complete TLS handshake is eligible.
+    let Some(expected) = tls_client_hello_expected_len(buf) else {
+        return false;
+    };
+    buf.len() == expected
+        && buf.len() >= 9
+        && buf[5] == 1
+        && u32::from_be_bytes([0, buf[6], buf[7], buf[8]]) as usize == expected - 9
 }
 
 fn is_public_domain_host(host: &str) -> bool {
@@ -453,6 +507,7 @@ pub(crate) async fn relay_with_handshake_failover<C>(
     rule: &'static str,
     exit: Exit,
     used_exit: Exit,
+    mut plan: upstream::DialPlan,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -490,9 +545,7 @@ where
             res = remote.read(&mut rbuf) => match res {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
-                    if let Some(idx) = active_idx {
-                        c.failover.mark_good(&d.host, idx);
-                    }
+                    plan.delivered(c, d);
                     client.write_all(&rbuf[..n]).await?;
                     tokio::io::copy_bidirectional_with_sizes(
                         client,
@@ -504,9 +557,7 @@ where
                     return Ok(());
                 }
                 Err(e) => {
-                    if let Some(idx) = active_idx {
-                        c.failed_node(&d.host, idx);
-                    }
+                    plan.target_failed(c, d);
                     return Err(e);
                 }
             }
@@ -537,18 +588,10 @@ where
     }
 
     if !is_replayable_first_flight(&first_flight) {
+        remote.monitor(&mut plan, c, d);
         remote.write_all(&first_flight).await?;
-        let res =
-            tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
-                .await;
-        if let Some(idx) = active_idx {
-            if remote.t.down.load(Relaxed) > 0 {
-                c.failover.mark_good(&d.host, idx);
-            } else if remote.t.up.load(Relaxed) > 0 {
-                c.failed_node(&d.host, idx);
-            }
-        }
-        res?;
+        tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
+            .await?;
         return Ok(());
     }
 
@@ -558,12 +601,10 @@ where
     };
     let mut first_fail_reason: Option<&'static str> = None;
     let total_started = tokio::time::Instant::now();
-    let mut tried: Vec<usize> = active_idx.into_iter().collect();
     let mut active_exit_policy = exit;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let attempt_started = tokio::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(attempt_started);
+        let remaining = plan.remaining;
         let wait = remaining.min(Duration::from_secs(6));
         let first_resp = timeout(wait, async {
             remote.write_all(&first_flight).await?;
@@ -572,12 +613,12 @@ where
         })
         .await;
 
+        plan.remaining = remaining.saturating_sub(attempt_started.elapsed());
         match first_resp {
             Ok(Ok(n)) if n > 0 => {
                 if let Some(idx) = active_idx {
-                    c.failover
-                        .observe(idx, attempt_started.elapsed(), true);
-                    c.failover.mark_good(&d.host, idx);
+                    c.failover.observe(idx, attempt_started.elapsed(), true);
+                    plan.delivered(c, d);
                 }
                 if let Some(reason) = first_fail_reason {
                     c.failover.recovered.fetch_add(1, Relaxed);
@@ -616,18 +657,18 @@ where
                 if first_fail_reason.is_none() {
                     first_fail_reason = Some(reason);
                 }
-                if let Some(idx) = active_idx {
-                    c.failover
-                        .observe(idx, attempt_started.elapsed(), false);
-                    c.failed_node(&d.host, idx);
-                }
-                let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
+                // A destination reset after a successful tunnel handshake
+                // only cools this host. The session driver handles transport loss.
+                plan.target_failed(c, d);
+                let rem_after = plan.remaining;
                 let can_retry = if active_idx.is_none() {
                     c.fallback && !c.nodes.is_empty()
                 } else {
-                    c.fallback && !matches!(active_exit_policy, Exit::Pinned(_)) && c.nodes.len() > 1
+                    c.fallback
+                        && !matches!(active_exit_policy, Exit::Pinned(_))
+                        && c.nodes.len() > 1
                 };
-                if !can_retry || tried.len() >= 3 || rem_after < Duration::from_millis(300) {
+                if !can_retry || plan.tried.len() >= 4 || rem_after < Duration::from_millis(300) {
                     remote.stats.record_incident(
                         &d.host,
                         d.port,
@@ -645,25 +686,19 @@ where
                         Err(_) => Err(io::ErrorKind::TimedOut.into()),
                     };
                 }
-                let next_res = if active_idx.is_none() {
-                    // Direct TLS handshake was reset/timed out -> auto-rescue via active proxy node.
-                    let primary = c.active_index();
-                    active_exit_policy = Exit::Node(primary);
+                if active_idx.is_none() {
+                    active_exit_policy = Exit::Node(c.active_index());
                     c.failover.attempts.fetch_add(1, Relaxed);
-                    match timeout(rem_after, upstream::dial_resolved(c, d, active_exit_policy)).await {
-                        Ok(Ok((pipe, Exit::Node(idx)))) => Ok((pipe, idx)),
-                        Ok(Ok(_)) => Err(bad()),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err(io::ErrorKind::TimedOut.into()),
-                    }
-                } else {
-                    upstream::dial_failover_retry(c, d, active_exit_policy, &tried, rem_after).await
-                };
+                }
+                let next_res = plan
+                    .next(c, d, active_exit_policy, false, |idx| {
+                        upstream::dial_node(c, d, idx)
+                    })
+                    .await;
                 match next_res {
                     Ok((next_pipe, next_idx)) => {
                         remote.pipe = next_pipe;
                         active_idx = Some(next_idx);
-                        tried.push(next_idx);
                         remote.stats.update_chain(remote.id, format!("N{next_idx}"));
                     }
                     Err(e) => {
@@ -723,34 +758,37 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         return Ok(());
     }
     let dial_started = Instant::now();
-    let (pipe, used_exit) = match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let exit_lbl = match exit {
-                Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => format!("N{i}"),
-                _ => "DIRECT".into(),
-            };
-            stats.record_incident(
-                &d.host,
-                d.port,
-                rule,
-                exit_lbl,
-                "dial",
-                classify_io_err(&err),
-                false,
-                None,
-                dial_started.elapsed().as_millis() as u64,
-            );
-            if matches!(mode, Mode::Socks) {
-                client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            } else {
-                client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                    .await?;
+    let (pipe, used_exit, mut plan) =
+        match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let exit_lbl = match exit {
+                    Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => {
+                        format!("N{i}")
+                    }
+                    _ => "DIRECT".into(),
+                };
+                stats.record_incident(
+                    &d.host,
+                    d.port,
+                    rule,
+                    exit_lbl,
+                    "dial",
+                    classify_io_err(&err),
+                    false,
+                    None,
+                    dial_started.elapsed().as_millis() as u64,
+                );
+                if matches!(mode, Mode::Socks) {
+                    client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                } else {
+                    client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                        .await?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
+        };
     let id = stats.seq.fetch_add(1, Relaxed);
     let t = Arc::new(Traffic::default());
     let chain = match used_exit {
@@ -770,7 +808,13 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
     if !stats.insert(id, meta, t.clone()) {
         return Err(bad());
     }
-    let mut remote = Meter { pipe, stats, id, t };
+    let mut remote = Meter {
+        pipe,
+        stats,
+        id,
+        t,
+        first_read: None,
+    };
     match mode {
         Mode::Associate => return Err(bad()),
         Mode::Socks => client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?,
@@ -785,30 +829,16 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
                 return Err(bad());
             }
             remote.flush().await?;
-            let res = tokio::io::copy(&mut remote, &mut client).await;
-            if let Exit::Node(idx) = used_exit {
-                if remote.t.down.load(Relaxed) == 0 {
-                    c.failed_node(&d.host, idx);
-                } else {
-                    c.failover.mark_good(&d.host, idx);
-                }
-            }
-            res?;
+            remote.monitor(&mut plan, &c, &d);
+            tokio::io::copy(&mut remote, &mut client).await?;
             return Ok(());
         }
         Mode::HttpChunked(head) => {
             remote.write_all(&head).await?;
             protocol::forward_chunked(&mut client, &mut remote).await?;
             remote.flush().await?;
-            let res = tokio::io::copy(&mut remote, &mut client).await;
-            if let Exit::Node(idx) = used_exit {
-                if remote.t.down.load(Relaxed) == 0 {
-                    c.failed_node(&d.host, idx);
-                } else {
-                    c.failover.mark_good(&d.host, idx);
-                }
-            }
-            res?;
+            remote.monitor(&mut plan, &c, &d);
+            tokio::io::copy(&mut remote, &mut client).await?;
             return Ok(());
         }
     }
@@ -823,6 +853,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         rule,
         exit,
         used_exit,
+        plan,
     )
     .await?;
     Ok(())
@@ -871,13 +902,19 @@ mod stats_tests {
         ch.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb]);
         assert!(!is_replayable_first_flight(&ch));
 
-        assert!(is_replayable_first_flight(
+        assert!(!is_replayable_first_flight(
             b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"
         ));
         assert!(!is_replayable_first_flight(
             b"POST /pay HTTP/1.1\r\nHost: example.org\r\n\r\n"
         ));
         assert!(!is_replayable_first_flight(b"GET /partial"));
+        assert!(!is_replayable_first_flight(
+            b"GET / HTTP/1.1\r\n\r\nHEAD / HTTP/1.1\r\n\r\n"
+        ));
+        assert!(!is_replayable_first_flight(&[
+            0x16, 3, 1, 0, 5, 1, 0, 0, 0, 0
+        ]));
     }
 
     #[tokio::test]
@@ -900,7 +937,7 @@ mod stats_tests {
         // Node 1: accepts CONNECT, verifies replayed ClientHello, replies with TLS ServerHello.
         let good_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let good_port = good_node.local_addr().unwrap().port();
-        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01];
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0, 0, 60];
         client_hello.resize(5 + 0x40, 0x5a);
         let expected_hello = client_hello.clone();
         let server_hello = b"\x16\x03\x03\x00\x06\x02ok!!".to_vec();
@@ -1014,7 +1051,7 @@ mod stats_tests {
         // Rescue proxy node N0: accepts CONNECT, reads replayed ClientHello, sends TLS ServerHello.
         let rescue_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let rescue_port = rescue_node.local_addr().unwrap().port();
-        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01];
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0, 0, 60];
         client_hello.resize(5 + 0x40, 0x3c);
         let expected_hello = client_hello.clone();
         let server_hello = b"\x16\x03\x03\x00\x06\x02ok!!".to_vec();
@@ -1055,8 +1092,11 @@ mod stats_tests {
         );
         let stats = Arc::new(Stats::default());
         let tr = Arc::new(Traffic::default());
-        let direct_sock = TcpStream::connect(("127.0.0.1", direct_port)).await.unwrap();
+        let direct_sock = TcpStream::connect(("127.0.0.1", direct_port))
+            .await
+            .unwrap();
         let mut remote = Meter {
+            first_read: None,
             pipe: Box::new(direct_sock),
             stats: stats.clone(),
             id: 1,
@@ -1078,6 +1118,7 @@ mod stats_tests {
                 "MATCH",
                 Exit::Direct,
                 Exit::Direct,
+                upstream::DialPlan::new(),
             )
             .await
         });

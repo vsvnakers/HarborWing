@@ -22,37 +22,119 @@ const MAX_GRPC_WRITE: usize = 64 * 1024;
 /// Per-node HTTP/2 connection pool for gRPC transport: multiplexes streams over one
 /// long-lived TLS + HTTP/2 connection instead of doing a fresh handshake per request.
 type Client = Arc<h2::client::SendRequest<Bytes>>;
+type Gate = Arc<tokio::sync::Mutex<Option<std::time::Instant>>>;
+
+#[derive(Default)]
+struct Nodes {
+    clients: HashMap<usize, (Client, std::time::Instant)>,
+    gates: HashMap<usize, Gate>,
+}
 
 #[derive(Default)]
 pub struct GrpcPool {
-    slots: Arc<StdMutex<HashMap<usize, Client>>>,
+    slots: Arc<StdMutex<Nodes>>,
+    pub dials: std::sync::atomic::AtomicU64,
+    pub reused: std::sync::atomic::AtomicU64,
 }
 
 impl GrpcPool {
     #[cfg(test)]
     pub fn cached(&self, index: usize) -> bool {
-        self.slots.lock().unwrap().contains_key(&index)
+        self.slots.lock().unwrap().clients.contains_key(&index)
     }
 
     pub fn clear(&self) {
-        self.slots.lock().unwrap().clear();
+        *self.slots.lock().unwrap() = Nodes::default();
     }
 
-    pub fn evict(&self, index: usize) {
-        self.slots.lock().unwrap().remove(&index);
-    }
-
-    fn remove_current(slots: &StdMutex<HashMap<usize, Client>>, index: usize, old: &Client) {
-        let mut map = slots.lock().unwrap();
-        if map.get(&index).is_some_and(|cur| Arc::ptr_eq(cur, old)) {
-            map.remove(&index);
+    pub fn evict_before(&self, index: usize, started: std::time::Instant) {
+        let mut state = self.slots.lock().unwrap();
+        if state
+            .clients
+            .get(&index)
+            .is_some_and(|(_, born)| *born <= started)
+        {
+            state.clients.remove(&index);
         }
     }
 
+    fn remove_current(slots: &StdMutex<Nodes>, index: usize, old: &Client) {
+        let mut state = slots.lock().unwrap();
+        if state
+            .clients
+            .get(&index)
+            .is_some_and(|(cur, _)| Arc::ptr_eq(cur, old))
+        {
+            state.clients.remove(&index);
+        }
+    }
+
+    // Only the cold path waits on this node's gate. Cancellation releases it,
+    // and clearing the network replaces the gate identity before publication.
+    pub async fn open<F, Fut>(&self, idx: usize, opts: &GrpcOptions, dial: F) -> io::Result<Pipe>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = io::Result<Pipe>>,
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(stream) = self.try_open_cached(idx, opts).await {
+            return Ok(stream);
+        }
+        let gate = self
+            .slots
+            .lock()
+            .unwrap()
+            .gates
+            .entry(idx)
+            .or_default()
+            .clone();
+        let mut retry = gate.lock().await;
+        if !self.current(idx, &gate) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some(stream) = self.try_open_cached(idx, opts).await {
+            return Ok(stream);
+        }
+        if retry.is_some_and(|until| until > std::time::Instant::now()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.dials.fetch_add(1, Relaxed);
+        let result = async {
+            let pipe = dial().await?;
+            self.publish(idx, pipe, opts, &gate).await
+        }
+        .await;
+        *retry = result
+            .is_err()
+            .then(|| std::time::Instant::now() + Duration::from_millis(350));
+        result
+    }
+
+    fn current(&self, idx: usize, gate: &Gate) -> bool {
+        self.slots
+            .lock()
+            .unwrap()
+            .gates
+            .get(&idx)
+            .is_some_and(|g| Arc::ptr_eq(g, gate))
+    }
+
+    #[cfg(test)]
+    pub async fn store_and_open(
+        &self,
+        idx: usize,
+        pipe: Pipe,
+        opts: &GrpcOptions,
+    ) -> io::Result<Pipe> {
+        self.open(idx, opts, || async { Ok(pipe) }).await
+    }
+
     pub async fn try_open_cached(&self, node_idx: usize, opts: &GrpcOptions) -> Option<Pipe> {
-        let cached = self.slots.lock().unwrap().get(&node_idx)?.clone();
+        let cached = self.slots.lock().unwrap().clients.get(&node_idx)?.0.clone();
         if let Ok(mut ready) = (*cached).clone().ready().await {
             if let Ok(stream) = open_stream_on(&mut ready, opts, None) {
+                self.reused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(stream);
             }
         }
@@ -60,11 +142,12 @@ impl GrpcPool {
         None
     }
 
-    pub async fn store_and_open(
+    async fn publish(
         &self,
         node_idx: usize,
         pipe: Pipe,
         opts: &GrpcOptions,
+        gate: &Gate,
     ) -> io::Result<Pipe> {
         let mut builder = h2::client::Builder::new();
         builder
@@ -78,7 +161,19 @@ impl GrpcPool {
         let client = Arc::new(client);
         let old = Arc::downgrade(&client);
         let slots = Arc::downgrade(&self.slots);
-        self.slots.lock().unwrap().insert(node_idx, client.clone());
+        {
+            let mut state = self.slots.lock().unwrap();
+            if !state
+                .gates
+                .get(&node_idx)
+                .is_some_and(|g| Arc::ptr_eq(g, gate))
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            state
+                .clients
+                .insert(node_idx, (client.clone(), std::time::Instant::now()));
+        }
         let ping_pong = conn.ping_pong();
         tokio::spawn(async move {
             let keepalive = async {
@@ -445,6 +540,93 @@ impl AsyncWrite for GrpcStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opts() -> GrpcOptions {
+        GrpcOptions {
+            service_name: "Test".into(),
+            authority: "service.test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_burst_shares_one_dial_and_all_streams_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pool = Arc::new(GrpcPool::default());
+        let mut workers = tokio::task::JoinSet::new();
+        for i in 0..64u8 {
+            let pool = pool.clone();
+            workers.spawn(async move {
+                let mut stream = pool
+                    .open(0, &opts(), || async {
+                        tokio::task::yield_now().await;
+                        let (client, server) = tokio::io::duplex(65536);
+                        tokio::spawn(async move {
+                            let mut h2 = h2::server::handshake(server).await.unwrap();
+                            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                                tokio::spawn(async move {
+                                    let mut body = req.into_body();
+                                    let data = body.data().await.unwrap().unwrap();
+                                    body.flow_control().release_capacity(data.len()).unwrap();
+                                    let mut tx = respond
+                                        .send_response(http::Response::new(()), false)
+                                        .unwrap();
+                                    tx.send_data(data, true).unwrap();
+                                });
+                            }
+                        });
+                        Ok(Box::new(client) as Pipe)
+                    })
+                    .await
+                    .unwrap();
+                stream.write_all(&[i]).await.unwrap();
+                stream.shutdown().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), i);
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(result) = workers.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pool.dials.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(pool.reused.load(std::sync::atomic::Ordering::Relaxed), 63);
+    }
+
+    #[tokio::test]
+    async fn cancelled_dial_and_network_change_do_not_poison_pool() {
+        let pool = GrpcPool::default();
+        let opts = opts();
+        let timed = tokio::time::timeout(
+            Duration::from_millis(5),
+            pool.open(0, &opts, std::future::pending),
+        )
+        .await;
+        assert!(timed.is_err());
+        let (client, _peer) = tokio::io::duplex(65536);
+        let stale = pool
+            .open(0, &opts, || async {
+                pool.clear();
+                Ok(Box::new(client) as Pipe)
+            })
+            .await;
+        assert!(matches!(stale, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        assert!(!pool.cached(0));
+        let before = std::time::Instant::now();
+        let (client, _server) = tokio::io::duplex(65536);
+        let _pipe = pool
+            .store_and_open(0, Box::new(client), &opts)
+            .await
+            .unwrap();
+        pool.evict_before(0, before);
+        assert!(pool.cached(0));
+        assert!(pool.open(1, &opts, || async { Err(bad()) }).await.is_err());
+        let deferred = pool
+            .open(1, &opts, || async { panic!("duplicated failed dial") })
+            .await;
+        assert!(matches!(deferred, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
 
     #[test]
     fn gun_frame_roundtrip() {

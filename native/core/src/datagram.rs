@@ -61,9 +61,13 @@ impl Session {
         c: Arc<Config>,
         d: Endpoint,
         exit: Exit,
+        rule: &'static str,
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let socket = self.stats.dial(6, crate::tunnel::udp(&c, &d, exit)).await?;
+        let (socket, used, mut plan) = self.stats.dial_datagram(&c, &d, exit, rule).await?;
+        if let Exit::Node(idx) = used {
+            self.stats.update_chain(self.id, format!("N{idx}"));
+        }
         let mut buf = vec![0u8; 65536];
         let mut reply_buf = Vec::with_capacity(self.header.len() + 1500);
         let idle = tokio::time::sleep(Duration::from_secs(FLOW_IDLE_SECS));
@@ -89,6 +93,7 @@ impl Session {
                     }
                 }
             };
+            plan.delivered(&c, &d);
             self.send(&mut reply_buf, &buf[..size]).await?;
         }
     }
@@ -197,7 +202,7 @@ pub async fn associate(
                         id,
                         traffic,
                     };
-                    tasks.spawn(session.relay(c.clone(), d, exit, rx));
+                    tasks.spawn(session.relay(c.clone(), d, exit, rule, rx));
                     flows.insert(key.clone(), FlowEntry { tx, last_used: now });
                 }
                 if let Some(entry) = flows.get_mut(&key) {

@@ -3,7 +3,7 @@
 use crate::{
     bad, dns,
     route::{Config, Exit},
-    sniff, tunnel, upstream, ConnMeta, Endpoint, Meter, Stats, Traffic,
+    sniff, upstream, ConnMeta, Endpoint, Meter, Stats, Traffic,
 };
 use smoltcp::{
     iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet},
@@ -468,7 +468,8 @@ async fn handle_tun_tcp(
     }
 
     let started = tokio::time::Instant::now();
-    let (pipe, used_exit) = match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await {
+    let (pipe, used_exit, plan) = match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await
+    {
         Ok(pair) => pair,
         Err(err) => {
             let label = match exit {
@@ -501,7 +502,13 @@ async fn handle_tun_tcp(
     if !stats.insert(id, meta, t.clone()) {
         return Err(bad());
     }
-    let mut remote = Meter { pipe, stats, id, t };
+    let mut remote = Meter {
+        pipe,
+        stats,
+        id,
+        t,
+        first_read: None,
+    };
     let _ = crate::relay_with_handshake_failover(
         &mut stream,
         &mut remote,
@@ -511,6 +518,7 @@ async fn handle_tun_tcp(
         rule,
         exit,
         used_exit,
+        plan,
     )
     .await;
     Ok(())
@@ -534,7 +542,7 @@ async fn handle_tun_udp(
         stats.rejected.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let socket = stats.dial(6, tunnel::udp(&c, &d, exit)).await?;
+    let (socket, exit, mut plan) = stats.dial_datagram(&c, &d, exit, rule).await?;
     let id = stats.seq.fetch_add(1, Relaxed);
     let traffic = Arc::new(Traffic::default());
     let chain = match exit {
@@ -586,6 +594,7 @@ async fn handle_tun_udp(
                 }
             }
         };
+        plan.delivered(&c, &d);
         stats.total.down.fetch_add(size as u64, Relaxed);
         traffic.down.fetch_add(size as u64, Relaxed);
         if let Some(ip_pkt) = build_ip_udp(dst, src, &buf[..size]) {

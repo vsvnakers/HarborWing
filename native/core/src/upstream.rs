@@ -286,18 +286,32 @@ pub async fn open_node_idx(c: &Config, node_idx: Option<usize>, n: &Value) -> io
         .filter(|s| !s.is_empty())
         .unwrap_or(&node.host);
 
-    // P1: Reuse an existing pooled HTTP/2 connection for gRPC nodes before dialing TCP/TLS.
     if network == "grpc" {
-        if let Some(idx) = node_idx {
-            let grpc_opts = crate::grpc::GrpcOptions::from_node(n, default_host)?;
-            if let Some(stream) = c.grpc.try_open_cached(idx, &grpc_opts).await {
-                return Ok(stream);
-            }
-        }
+        let opts = crate::grpc::GrpcOptions::from_node(n, default_host)?;
+        let dial = || open_transport(c, n, &node, network);
+        return match node_idx {
+            Some(idx) => c.grpc.open(idx, &opts, dial).await,
+            None => crate::grpc::connect(dial().await?, &opts).await,
+        };
     }
+    let mut stream = open_transport(c, n, &node, network).await?;
+    match network {
+        "ws" => {
+            let ws_opts = crate::ws::WsOptions::from_node(n, default_host)?;
+            stream = crate::ws::connect(stream, &ws_opts).await?;
+        }
+        "httpupgrade" => {
+            let ws_opts = crate::ws::WsOptions::from_node(n, default_host)?;
+            stream = crate::ws::connect_httpupgrade(stream, &ws_opts).await?;
+        }
+        _ => {}
+    }
+    Ok(stream)
+}
 
+async fn open_transport(c: &Config, n: &Value, node: &Endpoint, network: &str) -> io::Result<Pipe> {
     let if_index = c.outbound_if.load(Relaxed);
-    let mut stream = tcp_if(&node, c.port, if_index).await?;
+    let mut stream = tcp_if(node, c.port, if_index).await?;
     let alpn: Option<Vec<Vec<u8>>> = match network {
         "ws" | "httpupgrade" => Some(vec![b"http/1.1".to_vec()]),
         "grpc" => Some(vec![b"h2".to_vec()]),
@@ -330,25 +344,6 @@ pub async fn open_node_idx(c: &Config, node_idx: Option<usize>, n: &Value) -> io
             let fp = n["fingerprint"].as_str().filter(|s| !s.is_empty());
             stream = tls_alpn_pinned(stream, sni, alpn.as_deref(), fp).await?;
         }
-    }
-    match network {
-        "ws" => {
-            let ws_opts = crate::ws::WsOptions::from_node(n, default_host)?;
-            stream = crate::ws::connect(stream, &ws_opts).await?;
-        }
-        "httpupgrade" => {
-            let ws_opts = crate::ws::WsOptions::from_node(n, default_host)?;
-            stream = crate::ws::connect_httpupgrade(stream, &ws_opts).await?;
-        }
-        "grpc" => {
-            let grpc_opts = crate::grpc::GrpcOptions::from_node(n, default_host)?;
-            stream = if let Some(idx) = node_idx {
-                c.grpc.store_and_open(idx, stream, &grpc_opts).await?
-            } else {
-                crate::grpc::connect(stream, &grpc_opts).await?
-            };
-        }
-        _ => {}
     }
     Ok(stream)
 }
@@ -457,7 +452,10 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
             .await?;
         let response = protocol::header(&mut s).await?;
         if !success(&response) {
-            return Err(bad());
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                TargetRejected,
+            ));
         }
     } else {
         socks5_handshake(&mut s, user, pass).await?;
@@ -467,7 +465,10 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
         let mut head = [0; 3];
         s.read_exact(&mut head).await?;
         if head != [5, 0, 0] {
-            return Err(bad());
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                TargetRejected,
+            ));
         }
         protocol::address(&mut s).await?;
         s.read_u16().await?;
@@ -475,111 +476,143 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
     Ok(Box::new(s))
 }
 
-pub async fn dial_resolved(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<(Pipe, Exit)> {
-    if exit == Exit::Direct {
-        let p = tcp_if(d, c.port, c.outbound_if.load(Relaxed)).await?;
-        return Ok((p, Exit::Direct));
-    }
-    let primary = match exit {
-        Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => i,
-        _ => return Err(bad()),
-    };
-    if matches!(exit, Exit::Pinned(_)) || !c.fallback || c.nodes.len() <= 1 {
-        let result = tokio::time::timeout(Duration::from_millis(11900), dial_node(c, d, primary))
-            .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        if result.is_err() {
-            c.failed_node(&d.host, primary);
-        }
-        return result.map(|p| (p, Exit::Node(primary)));
-    }
-    let candidates = c.candidates(&d.host, primary, exit);
-    let mut last_err = bad();
-    // Reserve time for each candidate within the outer 12-second deadline.
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(11900);
-    for (attempt, &idx) in candidates.iter().enumerate() {
-        let started = tokio::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(started);
-        let budget = (remaining / (candidates.len() - attempt) as u32).min(Duration::from_secs(6));
-        let result = tokio::time::timeout(budget, dial_node(c, d, idx)).await;
-        c.failover.observe(idx, started.elapsed(), matches!(result, Ok(Ok(_))));
-        match result {
-            Ok(Ok(pipe)) => {
-                if attempt > 0 {
-                    c.failover.recovered.fetch_add(1, Relaxed);
-                }
-                return Ok((pipe, Exit::Node(idx)));
-            }
-            Ok(Err(e)) => {
-                last_err = e;
-                c.failed_node(&d.host, idx);
-                if attempt + 1 < candidates.len() {
-                    c.failover.attempts.fetch_add(1, Relaxed);
-                }
-            }
-            Err(_) => {
-                last_err = io::ErrorKind::TimedOut.into();
-                c.failed_node(&d.host, idx);
-                if attempt + 1 < candidates.len() {
-                    c.failover.attempts.fetch_add(1, Relaxed);
-                }
-            }
-        }
-    }
-    Err(last_err)
+// One retry ledger for dialing and the optional TLS first flight. Client
+// think time is deliberately excluded from the upstream time budget.
+pub struct DialPlan {
+    pub remaining: Duration,
+    pub tried: Vec<usize>,
+    pub current: Option<crate::route::Attempt>,
 }
 
-pub async fn dial_failover_retry(
+impl DialPlan {
+    pub fn new() -> Self {
+        Self {
+            remaining: Duration::from_millis(11900),
+            tried: Vec::new(),
+            current: None,
+        }
+    }
+
+    pub fn delivered(&mut self, c: &Config, d: &Endpoint) {
+        if let Some(attempt) = self.current.take() {
+            c.failover.success(&d.host, &attempt);
+        }
+    }
+
+    pub fn target_failed(&mut self, c: &Config, d: &Endpoint) {
+        if let Some(attempt) = self.current.take() {
+            c.failure(&d.host, &attempt, false);
+        }
+    }
+
+    pub async fn next<T, F, Fut>(
+        &mut self,
+        c: &Config,
+        d: &Endpoint,
+        exit: Exit,
+        udp: bool,
+        dial: F,
+    ) -> io::Result<(T, usize)>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: std::future::Future<Output = io::Result<T>>,
+    {
+        let primary = match exit {
+            Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => i,
+            _ => return Err(bad()),
+        };
+        let mut candidates = if udp {
+            c.transport_candidates(&d.host, primary, exit, true)
+        } else {
+            c.candidates(&d.host, primary, exit)
+        };
+        candidates.retain(|i| !self.tried.contains(i));
+        candidates.truncate(4usize.saturating_sub(self.tried.len()));
+        let strict = matches!(exit, Exit::Pinned(_)) || !c.fallback || c.nodes.len() == 1;
+        let first_dial = self.tried.is_empty();
+        let mut last = io::Error::from(io::ErrorKind::NotConnected);
+        for (pos, &idx) in candidates.iter().enumerate() {
+            if self.remaining.is_zero() {
+                break;
+            }
+            let Some(attempt) = c.failover.begin(idx, strict) else {
+                continue;
+            };
+            if !self.tried.is_empty() {
+                c.failover.attempts.fetch_add(1, Relaxed);
+            }
+            self.tried.push(idx);
+            let share = self.remaining / (candidates.len() - pos) as u32;
+            let budget = if strict {
+                share
+            } else {
+                share.min(Duration::from_secs(6))
+            };
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(budget, dial(idx))
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+            let elapsed = started.elapsed();
+            self.remaining = self.remaining.saturating_sub(elapsed);
+            match result {
+                Ok(pipe) => {
+                    c.failover.observe(idx, elapsed, true);
+                    if first_dial && self.tried.len() > 1 {
+                        c.failover.recovered.fetch_add(1, Relaxed);
+                    }
+                    self.current = Some(attempt);
+                    return Ok((pipe, idx));
+                }
+                Err(err) => {
+                    use io::ErrorKind::*;
+                    // A refused destination, a retired network, or a local
+                    // queue limit is not evidence of a broken upstream.
+                    if !matches!(
+                        err.kind(),
+                        Interrupted | WouldBlock | AddrInUse | AddrNotAvailable | OutOfMemory
+                    ) {
+                        let node_fault = !err.get_ref().is_some_and(|e| e.is::<TargetRejected>());
+                        if node_fault {
+                            c.failover.observe(idx, elapsed, false);
+                        }
+                        c.failure(&d.host, &attempt, node_fault);
+                    }
+                    last = err;
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+#[derive(Debug)]
+struct TargetRejected;
+impl std::fmt::Display for TargetRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upstream rejected destination")
+    }
+}
+impl std::error::Error for TargetRejected {}
+
+pub async fn dial_resolved(
     c: &Config,
     d: &Endpoint,
     exit: Exit,
-    tried: &[usize],
-    remaining: Duration,
-) -> io::Result<(Pipe, usize)> {
-    let primary = match exit {
-        Exit::Node(i) | Exit::Regional(i) | Exit::Ai(i) => i,
-        _ => return Err(bad()),
-    };
-    if !c.fallback || c.nodes.len() <= 1 || remaining.is_zero() {
-        return Err(bad());
-    }
-    let candidates: Vec<usize> = c.candidates(&d.host, primary, exit)
-        .into_iter()
-        .filter(|idx| !tried.contains(idx))
-        .collect();
-    if candidates.is_empty() {
-        return Err(bad());
-    }
-    let mut last_err = bad();
-    let deadline = tokio::time::Instant::now() + remaining;
-    for (pos, &idx) in candidates.iter().enumerate() {
+) -> io::Result<(Pipe, Exit, DialPlan)> {
+    let mut plan = DialPlan::new();
+    if exit == Exit::Direct {
         let started = tokio::time::Instant::now();
-        let left = deadline.saturating_duration_since(started);
-        if left.is_zero() {
-            break;
-        }
-        c.failover.attempts.fetch_add(1, Relaxed);
-        let budget = (left / (candidates.len() - pos) as u32).min(Duration::from_secs(5));
-        let result = tokio::time::timeout(budget, dial_node(c, d, idx)).await;
-        c.failover
-            .observe(idx, started.elapsed(), matches!(result, Ok(Ok(_))));
-        match result {
-            Ok(Ok(pipe)) => return Ok((pipe, idx)),
-            Ok(Err(e)) => {
-                last_err = e;
-                c.failed_node(&d.host, idx);
-            }
-            Err(_) => {
-                last_err = io::ErrorKind::TimedOut.into();
-                c.failed_node(&d.host, idx);
-            }
-        }
+        let p = tcp_if(d, c.port, c.outbound_if.load(Relaxed)).await?;
+        plan.remaining = plan.remaining.saturating_sub(started.elapsed());
+        return Ok((p, Exit::Direct, plan));
     }
-    Err(last_err)
+    let (pipe, idx) = plan.next(c, d, exit, false, |i| dial_node(c, d, i)).await?;
+    Ok((pipe, Exit::Node(idx), plan))
 }
 
 #[allow(dead_code)]
 pub async fn dial(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Pipe> {
-    dial_resolved(c, d, exit).await.map(|(p, _)| p)
+    dial_resolved(c, d, exit).await.map(|(p, _, _)| p)
 }
 
 fn success(bytes: &[u8]) -> bool {
@@ -595,6 +628,13 @@ pub async fn probe(c: &Config, i: usize, url: &str) -> io::Result<()> {
         return Err(bad());
     }
     let d = Endpoint::new(a.host(), a.port_u16().unwrap_or(443))?;
+    if !c.nodes.get(i).is_some_and(|n| n["type"] != "disabled") {
+        return Err(bad());
+    }
+    let attempt = c
+        .failover
+        .begin(i, false)
+        .ok_or(io::ErrorKind::WouldBlock)?;
     let stream = dial_node(c, &d, i).await?;
     let mut s = BufReader::new(tls(stream, &d.host).await?);
     let path = u.path_and_query().map(|p| p.as_str()).unwrap_or("/");
@@ -605,5 +645,6 @@ pub async fn probe(c: &Config, i: usize, url: &str) -> io::Result<()> {
     if !success(&protocol::header(&mut s).await?) {
         return Err(bad());
     }
+    c.failover.success(&d.host, &attempt);
     Ok(())
 }

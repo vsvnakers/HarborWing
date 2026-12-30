@@ -297,7 +297,7 @@ def _terminate_pid(pid, wait_ms=1500):
         kernel.CloseHandle(ct.c_void_p(h))
 
 
-def stop_occupant(port, exclude_pids=(), timeout=3.5):
+def stop_occupant(port, exclude_pids=(), timeout=3.5, *, expected_app=None):
     """Stop the known proxy client & core occupying `port` and wait until `port` is released."""
     if not b.WINDOWS:
         raise RuntimeError("当前平台不支持自动关闭占用端口的其他代理进程")
@@ -305,6 +305,8 @@ def stop_occupant(port, exclude_pids=(), timeout=3.5):
     info = inspect_port(port, exclude_pids=exclude_pids)
     if not info:
         return {"ok": True, "port": port, "app": "", "stopped": []}
+    if expected_app and expected_app != info["app"]:
+        raise RuntimeError("端口占用已变化，请重新确认接管")
     if not info["stoppable"]:
         raise RuntimeError(info["reason"] or f"端口 {port} 被非已知代理进程占用，无法自动关闭")
 
@@ -330,7 +332,7 @@ def stop_occupant(port, exclude_pids=(), timeout=3.5):
             return {"ok": True, "port": port, "app": info["app"], "stopped": stopped}
         # In case a watchdog spawned a fresh core right before the GUI died, stop it once more.
         again = inspect_port(port, exclude_pids=exclude_pids)
-        if again and again["stoppable"]:
+        if again and again["stoppable"] and again["app"] == info["app"]:
             for pid in again["pids"]:
                 if _terminate_pid(pid, wait_ms=800) == "denied":
                     raise RuntimeError(

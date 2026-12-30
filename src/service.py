@@ -30,6 +30,9 @@ import updater
 ROOT=b.ROOT
 DEFAULT="https://www.gstatic.com/generate_204"
 MODES=("follow","local","system","tun")
+
+def startup_modes():
+    return ("manual","follow","local","system") if b.WINDOWS else ("manual","follow","local")
 PREF=b.HOME/"appearance.txt"
 APPEARANCE_FILE=b.HOME/"appearance.json"
 WALLPAPER_FILE=b.HOME/"wallpaper.img"
@@ -106,10 +109,14 @@ class Service:
     def __init__(self,send):
         self.send=send
         self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
-                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=True,target=DEFAULT,sources=[],ruleSources=[],pins=[],
+                       auto=False,automatic=False,autoFast=False,fallback=True,startupMode="manual",target=DEFAULT,sources=[],ruleSources=[],pins=[],
                        bypass=list(inherit.DEFAULT_BYPASS),
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS])
         self.data.update(b.load())
+        # Old profiles persisted the previous default even without user consent.
+        self.data.pop("autoTakeover", None)
+        if self.data["startupMode"] not in startup_modes():
+            self.data["startupMode"]="manual"
         if not isinstance(self.data.get("pins"), list):
             self.data["pins"]=[]
         self._last_resume=0.0
@@ -308,7 +315,7 @@ class Service:
             bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
             activePreset=(ap:=diagnose.detect_rule_preset(d["lines"],d["default"],bool(d["nodes"]))),
             cnDirectRisk=bool(d["nodes"]) and d.get("default")=="PROXY" and ap!="global_clean" and not diagnose.has_cn_direct(d["lines"],d["default"]),
-            **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",True)),preferredPort=d["port"]))
+            **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),startupMode=d["startupMode"],managementPort=self.management_port,preferredPort=d["port"]))
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
 
@@ -1028,12 +1035,10 @@ class Service:
                 raise RuntimeError("检测到系统 PAC 自动配置，请先关闭 PAC 后再接管系统代理")
             live=takeover.inspect_port(target_port,exclude_pids=self._own_pids())
             if live and not live["stoppable"]:
-                if msg.get("startup"):
-                    # Do not kill unknown non-proxy processes on startup; fall back cleanly.
-                    await self.start("system",d,force=True,clean_restore=True)
-                    self.log(live["reason"]+"，已使用避让端口启动系统代理")
-                    return
                 raise RuntimeError(live["reason"] or f"端口 {target_port} 被非已知代理进程占用，无法自动关闭")
+            expected=msg.get("expectedApp")
+            if expected and (not live or expected!=live["app"]):
+                raise RuntimeError("端口占用已变化，请重新确认接管")
             app_hint=live["app"] if live else (occ["app"] if occ else "")
             # Prune stale loopback nodes pointing to target_port (e.g. previously imported
             # "系统继承 · 127.0.0.1:7890"), which would otherwise block port 7890 and loop back.
@@ -1075,15 +1080,13 @@ class Service:
                             imported_app=chosen["app"]
                 except Exception:
                     pass
-            elif d["nodes"] and msg.get("startup") and d.get("default")=="DIRECT" and d.get("lines","").strip()=="BLOCK ads.example.org":
-                d["default"]="PROXY"
             previous_mode=self.mode
             was_running=bool(self.core)
             await self.stop()
             stopped={"ok":True,"port":target_port,"app":"","stopped":[]}
             if live and live["stoppable"]:
                 try:
-                    stopped=await aio.to_thread(takeover.stop_occupant,target_port,self._own_pids())
+                    stopped=await aio.to_thread(takeover.stop_occupant,target_port,self._own_pids(),expected_app=live["app"])
                 except Exception:
                     if was_running:
                         try: await self.start(previous_mode,self.data)
@@ -1225,7 +1228,7 @@ class Service:
                 "lines":d["lines"],
                 "bypass":list(d.get("bypass",inherit.DEFAULT_BYPASS)),
                 "channels":copy.deepcopy(d.get("channels",[])),
-                "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback","autoTakeover") if k in d},
+                "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback") if k in d},
                 "appearance":{k:v for k,v in self.appearance.items() if k not in ("bgMime","hasBg")},
                 "theme":self.theme,
                 "pins":list(d.get("pins",[])),
@@ -1273,7 +1276,7 @@ class Service:
                 if isinstance(st.get("port"),int) and 1<=st["port"]<=65535: d["port"]=st["port"]
                 if isinstance(st.get("target"),str) and urlsplit(st["target"]).scheme=="https": d["target"]=st["target"]
                 if st.get("speedRegion","")=="" or st.get("speedRegion") in filters.REGION_LABELS: d["speedRegion"]=st.get("speedRegion","")
-                for bk in ("auto","automatic","autoFast","fallback","autoTakeover"):
+                for bk in ("auto","automatic","autoFast","fallback"):
                     if bk in st: d[bk]=bool(st[bk])
                 if len(d["nodes"])<2:
                     d["automatic"]=False; d["autoFast"]=False
@@ -1660,19 +1663,24 @@ class Service:
             self.log("远程规则集已更新")
             return
         elif op=="settings":
+            if msg.get("portOnly"):
+                msg={**msg, **{k:d[k] for k in ("target","auto","automatic","fallback","autoFast","speedRegion")}}
             u=urlsplit(msg["target"])
             if u.scheme!="https" or not u.hostname or u.username: raise ValueError("测速目标需为 HTTPS 地址")
-            port=int(msg["port"])
-            if not 1<=port<=65535: raise ValueError("端口范围为 1–65535")
+            raw_port=str(msg.get("port",""))
+            if not raw_port.isascii() or not raw_port.isdecimal() or len(raw_port)>5 or not 1<=int(raw_port)<=65535:
+                raise ValueError("请输入 1–65535 之间的整数端口")
+            port=int(raw_port)
             auto_fast=bool(msg.get("autoFast",d.get("autoFast",False)))
             fallback=bool(msg.get("fallback",d.get("fallback",True)))
-            auto_takeover=bool(msg.get("autoTakeover",d.get("autoTakeover",True)))
+            startup=msg.get("startupMode",d["startupMode"])
+            if startup not in startup_modes(): raise ValueError("请选择可用的启动方式")
             if (msg["automatic"] or auto_fast) and len(d["nodes"])<2: raise ValueError("智能切换或自动优选至少需要两个节点")
             if msg["target"]!=d["target"] or msg["auto"] and not d["auto"]: self.next_test=0
             if port==self.management_port: raise ValueError("代理端口不能与管理端口相同")
             if d["engine"]=="rust" and d["dnsMode"]!="off" and port==d["dnsPort"]:
                 raise ValueError("代理端口不能与 DNS 端口相同")
-            d.update(target=msg["target"],auto=msg["auto"],automatic=msg["automatic"],autoFast=auto_fast,fallback=fallback,autoTakeover=auto_takeover,port=port)
+            d.update(target=msg["target"],auto=msg["auto"],automatic=msg["automatic"],autoFast=auto_fast,fallback=fallback,startupMode=startup,port=port)
             policy=msg.get("portMode",d["portMode"])
             if policy not in inherit.PORT_MODES: raise ValueError("未知端口策略")
             region=msg.get("speedRegion",d["speedRegion"])
@@ -1680,8 +1688,11 @@ class Service:
             if region!=self.data["speedRegion"]: self.next_test=0
             d.update(portMode=policy,speedRegion=region)
             changed=int(self.data["port"])!=port or policy!=self.data["portMode"] or bool(msg.get("retryPort"))
+            if changed and not self.core and policy=="fixed" and inherit._port_in_use(port):
+                raise ValueError(f"固定端口 {port} 已被占用，请更换端口或选择自动避让")
             reload=changed or d["automatic"]!=self.data["automatic"] or d["autoFast"]!=self.data.get("autoFast",False) or d["fallback"]!=self.data.get("fallback",True) or bool(self.guard and d["target"]!=self.data["target"])
             await self.commit(d,mode=self.mode if self.core and changed else None,reload=reload)
+            if not self.core: self.port_target=port
             self.log("设置已保存")
             return
         else: return
@@ -1730,22 +1741,28 @@ class Service:
         except Exception:
             pass
 
-    async def loop(self):
+    async def startup(self):
         self._auto_recover_stale_backup()
         self.state()
-        resume_mode=os.getenv("HARBORWING_RESUME_MODE","").strip()
-        if resume_mode in ("system","local","follow") and not b.BACKUP.exists():
-            os.environ.pop("HARBORWING_RESUME_MODE",None)
-            await self.execute(dict(cmd="start",mode=resume_mode))
-            if self.core:
-                self.log("已无缝接替旧版本并恢复"+diagnose.MODE_LABELS.get(resume_mode,resume_mode))
-        if not self.core and not b.BACKUP.exists():
-            if b.WINDOWS and self.data.get("autoTakeover",True):
-                await self.execute(dict(cmd="takeover",mode="system",importNodes=True,startup=True))
-                if not self.core:
-                    await self.execute(dict(cmd="start",mode="follow"))
-            else:
-                await self.execute(dict(cmd="start",mode="follow"))
+        mode=self.data["startupMode"]
+        # Even an update handoff must respect the user's current startup choice.
+        os.environ.pop("HARBORWING_RESUME_MODE",None)
+        if mode=="manual" or self.core or b.BACKUP.exists():
+            return
+        # Never stop another application or import its profile on launch.
+        if mode=="system":
+            try:
+                raw,_,pac,automatic=inherit.read_system()
+            except OSError:
+                self.log("无法确认系统代理状态，请手动启动","error")
+                return
+            if raw or pac or automatic:
+                self.log("已保留现有系统代理，请手动选择是否接管")
+                return
+        await self.execute(dict(cmd="start",mode=mode))
+
+    async def loop(self):
+        await self.startup()
         while True:
             now=time.monotonic()
             core=self.core

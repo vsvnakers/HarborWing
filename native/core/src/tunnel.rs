@@ -1260,7 +1260,25 @@ async fn extend_buf(
     Ok(())
 }
 
-pub async fn udp(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
+// Select once per flow, before sending any datagram. Existing NAT mappings
+// never migrate between exits, even when another node becomes healthier.
+pub async fn udp(
+    c: &Config,
+    d: &Endpoint,
+    exit: Exit,
+) -> io::Result<(Datagram, Exit, crate::upstream::DialPlan)> {
+    let mut plan = crate::upstream::DialPlan::new();
+    plan.remaining = std::time::Duration::from_millis(5900);
+    if exit == Exit::Direct {
+        return Ok((udp_on(c, d, exit).await?, exit, plan));
+    }
+    let (socket, idx) = plan
+        .next(c, d, exit, true, |idx| udp_on(c, d, Exit::Node(idx)))
+        .await?;
+    Ok((socket, Exit::Node(idx), plan))
+}
+
+async fn udp_on(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
     let if_index = c.outbound_if.load(Ordering::Relaxed);
     match exit {
         Exit::Direct => {

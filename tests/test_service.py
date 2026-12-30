@@ -64,6 +64,45 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         bridge.save({"port": 9321})
         self.assertEqual(service.Service(self.messages.append).data["port"], 9321)
 
+    async def test_legacy_launch_never_takes_over(self):
+        bridge.save({"autoTakeover": True, "port": 9234})
+        app = service.Service(self.messages.append)
+        self.addAsyncCleanup(app.shutdown)
+        with patch.object(bridge, "WINDOWS", True), patch.object(app, "state"):
+            self.assertEqual(app.data["startupMode"], "manual")
+            self.assertEqual(app.data["port"], 9234)
+            with patch.object(app, "execute") as execute:
+                await app.startup()
+                execute.assert_not_called()
+                app.data["startupMode"] = "system"
+                with patch.object(inherit, "read_system", return_value=("", "", True, False)):
+                    await app.startup()
+                    execute.assert_not_called()
+                with patch.object(inherit, "read_system", return_value=("", "", False, False)):
+                    await app.startup()
+                    execute.assert_awaited_once_with({"cmd": "start", "mode": "system"})
+
+    async def test_port_dialog_persists_without_starting(self):
+        cmd = dict(cmd="settings", portOnly=True, port=9321, portMode="fixed", startupMode="local")
+        with patch.object(inherit, "_port_in_use", return_value=True):
+            with self.assertRaises(ValueError):
+                await self.s.action(cmd)
+        self.assertEqual(self.s.data["port"], 7890)
+        self.s.management_port = 8123
+        for value in ("", 0, 1.5, "1e3", 65536, 8123):
+            with self.assertRaises(ValueError):
+                await self.s.action(dict(cmd, port=value))
+        with self.assertRaises(ValueError):
+            await self.s.action(dict(cmd, startupMode="takeover"))
+        with patch.object(inherit, "_port_in_use", return_value=False):
+            await self.s.action(cmd)
+        self.assertFalse(self.s.core)
+        saved = bridge.load()
+        self.assertEqual((saved["port"], saved["portMode"], saved["startupMode"]), (9321, "fixed", "local"))
+        with patch.object(self.s, "execute") as execute:
+            await self.s.startup()
+            execute.assert_awaited_once_with({"cmd": "start", "mode": "local"})
+
     async def test_private_subscription(self):
         with patch.object(inherit, "subscription_proxy", return_value={}), \
              patch.object(service.nodes, "fetch", return_value="http://user:privpass99@127.0.0.1:8787#Demo"):
@@ -130,7 +169,7 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(second.close)
         a, b = [s.sockets[0].getsockname()[1] for s in (first, second)]
         self.s.data["port"] = a
-        self.s.data["autoTakeover"] = False
+        self.s.data["startupMode"] = "follow"
         with patch.object(inherit, "read_system") as read, patch.object(bridge, "system_on") as write:
             read.return_value = (f"127.0.0.1:{a}", "", False, False)
             self.s.task(self.s.loop())

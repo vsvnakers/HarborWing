@@ -881,6 +881,7 @@ struct ReassemblyEntry {
 }
 
 pub struct Hy2Session {
+    born: std::time::Instant,
     conn: Connection,
     _endpoint: QuicEndpoint,
     _h3_sender: AsyncMutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
@@ -960,8 +961,14 @@ impl Hy2Session {
     }
 }
 
+#[derive(Default)]
+struct Hy2Slot {
+    current: Option<Arc<Hy2Session>>,
+    retry_after: Option<std::time::Instant>,
+}
+
 pub struct Hy2Pool {
-    sessions: StdMutex<HashMap<usize, Arc<AsyncMutex<Option<Arc<Hy2Session>>>>>>,
+    sessions: StdMutex<HashMap<usize, Arc<AsyncMutex<Hy2Slot>>>>,
 }
 
 impl Default for Hy2Pool {
@@ -973,12 +980,12 @@ impl Default for Hy2Pool {
 }
 
 impl Hy2Pool {
-    fn slot(&self, node_idx: usize) -> Arc<AsyncMutex<Option<Arc<Hy2Session>>>> {
+    fn slot(&self, node_idx: usize) -> Arc<AsyncMutex<Hy2Slot>> {
         self.sessions
             .lock()
             .unwrap()
             .entry(node_idx)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .or_insert_with(|| Arc::default())
             .clone()
     }
 
@@ -990,12 +997,44 @@ impl Hy2Pool {
     ) -> io::Result<Arc<Hy2Session>> {
         let slot = self.slot(node_idx);
         let mut guard = slot.lock().await;
-        if let Some(sess) = guard.as_ref() {
+        if !self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&node_idx)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if guard
+            .retry_after
+            .is_some_and(|t| t > std::time::Instant::now())
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if let Some(sess) = guard.current.as_ref() {
             if sess.is_alive() {
                 return Ok(sess.clone());
             }
         }
-        let sess = Arc::new(connect_session(c, n).await?);
+        let sess = match connect_session(c, n).await {
+            Ok(session) => Arc::new(session),
+            Err(e) => {
+                // Waiters share a failed cold start rather than each retrying QUIC auth.
+                guard.retry_after = Some(std::time::Instant::now() + Duration::from_millis(350));
+                return Err(e);
+            }
+        };
+        guard.retry_after = None;
+        if !self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&node_idx)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let weak_slot = Arc::downgrade(&slot);
         let old = Arc::downgrade(&sess);
         let conn = sess.conn.clone();
@@ -1003,12 +1042,16 @@ impl Hy2Pool {
             conn.closed().await;
             if let (Some(slot), Some(old)) = (weak_slot.upgrade(), old.upgrade()) {
                 let mut guard = slot.lock().await;
-                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &old)) {
-                    *guard = None;
+                if guard
+                    .current
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &old))
+                {
+                    guard.current = None;
                 }
             }
         });
-        *guard = Some(sess.clone());
+        guard.current = Some(sess.clone());
         Ok(sess)
     }
 
@@ -1016,16 +1059,23 @@ impl Hy2Pool {
         self.sessions.lock().unwrap().clear();
     }
 
-    pub fn evict(&self, index: usize) {
-        self.sessions.lock().unwrap().remove(&index);
+    pub fn evict_before(&self, index: usize, started: std::time::Instant) {
+        let slot = self.sessions.lock().unwrap().get(&index).cloned();
+        if let Some(slot) = slot {
+            if let Ok(mut guard) = slot.try_lock() {
+                if guard.current.as_ref().is_some_and(|s| s.born <= started) {
+                    guard.current = None;
+                }
+            }
+        }
     }
 
     pub async fn invalidate(&self, node_idx: usize, old: &Arc<Hy2Session>) {
         let slot = self.slot(node_idx);
         let mut guard = slot.lock().await;
-        if let Some(cur) = guard.as_ref() {
+        if let Some(cur) = guard.current.as_ref() {
             if Arc::ptr_eq(cur, old) {
-                *guard = None;
+                guard.current = None;
             }
         }
     }
@@ -1231,6 +1281,7 @@ async fn connect_session(c: &Config, n: &Value) -> io::Result<Hy2Session> {
         .unwrap_or(false);
 
     let session = Hy2Session {
+        born: std::time::Instant::now(),
         conn,
         _endpoint: endpoint,
         _h3_sender: AsyncMutex::new(send_req),

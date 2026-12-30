@@ -22,11 +22,36 @@ use std::{
 const FAILOVER_COOLDOWN_SECS: u64 = 300;
 const FAILOVER_MAX_ENTRIES: usize = 2048;
 
+const FAILURE_WINDOW: Duration = Duration::from_secs(45);
+const OPEN_SECS: u64 = 15;
+
+#[derive(Default)]
+struct Health {
+    last_failure: Option<Instant>,
+    open_until: Option<Instant>,
+    probes: std::sync::Weak<()>,
+    opens: u8,
+    generation: u64,
+}
+
+// An in-flight wave shares a generation. A late failure from that wave cannot
+// evict a replacement session or trigger N strikes for N multiplexed streams.
+pub struct Attempt {
+    pub index: usize,
+    pub started: Instant,
+    generation: u64,
+    pub network: u64,
+    _probe: Option<Arc<()>>,
+}
+
 /// Per-host bad-node short-term cooldown memory so requests that failed on one proxy IP
 /// immediately route around it for 5 minutes without stalling other hosts.
 #[derive(Default)]
 pub struct FailoverMemory {
-    failures: Mutex<HashMap<usize, (u8, Instant)>>,
+    failures: Mutex<HashMap<usize, Health>>,
+    network: AtomicU64,
+    pub opened: AtomicU64,
+    pub coalesced: AtomicU64,
     cooling: RwLock<HashMap<(String, usize), Instant>>,
     // Bounded by the configured node count, independent of destination count.
     quality: RwLock<HashMap<usize, (u64, Instant)>>,
@@ -36,8 +61,12 @@ pub struct FailoverMemory {
 
 impl FailoverMemory {
     pub fn clear(&self) {
-        self.failures.lock().unwrap().clear();
-        self.cooling.write().unwrap().clear();
+        let mut cooling = self.cooling.write().unwrap();
+        let mut states = self.failures.lock().unwrap();
+        self.network.fetch_add(1, Ordering::Relaxed);
+        states.clear();
+        drop(states);
+        cooling.clear();
         self.quality.write().unwrap().clear();
     }
 
@@ -58,20 +87,98 @@ impl FailoverMemory {
             .is_some_and(|&exp| exp > now)
     }
 
-    // Count failed requests across hosts. A TCP connect alone is not a
-    // success: a stale multiplexed stream can still reset on first read.
-    fn strike(&self, idx: usize) -> bool {
-        let now = Instant::now();
-        let mut failures = self.failures.lock().unwrap();
-        let entry = failures.entry(idx).or_insert((0, now));
-        let prev = if entry.1 > now { entry.0 } else { 0 };
-        *entry = (prev.saturating_add(1), now + Duration::from_secs(45));
-        entry.0 >= 2 && entry.0 % 2 == 0
+    pub fn begin(&self, index: usize, strict: bool) -> Option<Attempt> {
+        let mut states = self.failures.lock().unwrap();
+        let state = states.entry(index).or_default();
+        let started = Instant::now();
+        let mut probe = None;
+        if let Some(until) = state.open_until {
+            if (!strict && until > started) || state.probes.upgrade().is_some() {
+                return None;
+            }
+            // Dropping a cancelled dial releases the half-open slot.
+            let lease = Arc::new(());
+            state.probes = Arc::downgrade(&lease);
+            probe = Some(lease);
+        }
+        Some(Attempt {
+            index,
+            started,
+            generation: state.generation,
+            network: self.network.load(Ordering::Relaxed),
+            _probe: probe,
+        })
     }
 
-    pub fn mark_bad(&self, host: &str, idx: usize) {
+    pub fn success(&self, host: &str, attempt: &Attempt) {
+        let mut states = self.failures.lock().unwrap();
+        if attempt.network != self.network.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(state) = states.get_mut(&attempt.index) {
+            if state.generation != attempt.generation {
+                return;
+            }
+            if state.last_failure.is_some() || state.open_until.is_some() {
+                *state = Health {
+                    generation: state.generation.wrapping_add(1),
+                    ..Health::default()
+                };
+            }
+        }
+        drop(states);
+        let mut cooling = self.cooling.write().unwrap();
+        if attempt.network == self.network.load(Ordering::Relaxed) {
+            cooling.remove(&(host.to_owned(), attempt.index));
+        }
+    }
+
+    fn strike(&self, attempt: &Attempt) -> bool {
+        let mut states = self.failures.lock().unwrap();
+        if attempt.network != self.network.load(Ordering::Relaxed) {
+            return false;
+        }
+        let state = states.entry(attempt.index).or_default();
+        if state.generation != attempt.generation {
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        let now = Instant::now();
+        let repeat = state
+            .last_failure
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < FAILURE_WINDOW);
+        if state.open_until.is_none() && !repeat {
+            return false;
+        }
+        let seconds = OPEN_SECS << state.opens.min(3);
+        state.opens = state.opens.saturating_add(1);
+        state.open_until = Some(now + Duration::from_secs(seconds));
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.failures
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| h.open_until.is_some())
+            .count()
+    }
+
+    #[cfg(test)]
+    fn mark_bad(&self, host: &str, idx: usize) {
+        self.cool(host, idx, self.network.load(Ordering::Relaxed));
+    }
+
+    pub fn cool(&self, host: &str, idx: usize, network: u64) {
         let now = Instant::now();
         let mut map = self.cooling.write().unwrap();
+        if network != self.network.load(Ordering::Relaxed) {
+            return;
+        }
         if map.len() >= FAILOVER_MAX_ENTRIES {
             map.retain(|_, exp| *exp > now);
             if map.len() >= FAILOVER_MAX_ENTRIES {
@@ -90,72 +197,53 @@ impl FailoverMemory {
         );
     }
 
-    pub fn mark_good(&self, host: &str, idx: usize) {
-        self.failures.lock().unwrap().remove(&idx);
-        let present = {
-            let map = self.cooling.read().unwrap();
-            map.contains_key(&(host.to_owned(), idx))
-        };
-        if present {
-            self.cooling
-                .write()
-                .unwrap()
-                .remove(&(host.to_owned(), idx));
-        }
+    #[cfg(test)]
+    fn mark_good(&self, host: &str, idx: usize) {
+        self.success(host, &self.begin(idx, true).unwrap());
     }
 
-    pub fn candidates(&self, host: &str, primary: usize, total: usize, peers: &[usize], regional: bool) -> Vec<usize> {
-        if total == 0 {
-            return Vec::new();
-        }
-        let mut ordered = Vec::with_capacity(total.min(8));
-        ordered.push(primary);
-        for &p in peers {
-            if p < total && !ordered.contains(&p) {
-                ordered.push(p);
-                if ordered.len() >= 8 {
-                    break;
-                }
-            }
-        }
-        let preferred = ordered.len();
-        if !regional && ordered.len() < 8 {
-            for idx in 0..total {
-                if !ordered.contains(&idx) {
-                    ordered.push(idx);
-                    if ordered.len() >= 8 {
-                        break;
-                    }
-                }
-            }
-        }
+    // Scan the full allowed set, retaining only the best four. A recently
+    // tried destination moves behind older failures; no fixed list prefix.
+    fn candidates(
+        &self,
+        host: &str,
+        primary: usize,
+        eligible: &[usize],
+        peers: &[usize],
+        regional: bool,
+    ) -> Vec<usize> {
         let now = Instant::now();
-        let map = self.cooling.read().unwrap();
-        let mut fresh = Vec::with_capacity(ordered.len());
-        let mut stale = Vec::new();
-        for &idx in &ordered {
-            let cooling = map
-                .get(&(host.to_owned(), idx))
-                .is_some_and(|&exp| exp > now);
-            if cooling {
-                stale.push(idx);
-            } else {
-                fresh.push(idx);
+        let cooling = self.cooling.read().unwrap();
+        let quality = self.quality.read().unwrap();
+        let health = self.failures.lock().unwrap();
+        let mut best = Vec::with_capacity(4);
+        let mut key = (host.to_owned(), 0);
+        for &idx in eligible {
+            let preferred = idx == primary || peers.binary_search(&idx).is_ok();
+            if regional && !preferred {
+                continue;
+            }
+            key.1 = idx;
+            let stale = cooling.get(&key).filter(|&&until| until > now).copied();
+            let state = health.get(&idx);
+            let open = state.is_some_and(|h| {
+                h.open_until
+                    .is_some_and(|until| until > now || h.probes.strong_count() > 0)
+            });
+            let cost = quality
+                .get(&idx)
+                .filter(|(_, until)| *until > now)
+                .map_or(1000, |(cost, _)| *cost);
+            let rank = (open, stale, idx != primary, !preferred, cost, idx);
+            let pos = best.partition_point(|entry| entry < &rank);
+            if pos < 4 {
+                if best.len() == 4 {
+                    best.pop();
+                }
+                best.insert(pos, rank);
             }
         }
-        drop(map);
-        // Respect the primary and regional preference before ranking alternatives.
-        let quality = self.quality.read().unwrap();
-        fresh.sort_by_key(|&index| {
-            let score = quality.get(&index).filter(|(_, until)| *until > now)
-                .map_or(1000, |(cost, _)| *cost);
-            (index != primary, !ordered[..preferred].contains(&index), score)
-        });
-        fresh.extend(stale);
-        let failures = self.failures.lock().unwrap();
-        fresh.sort_by_key(|idx| failures.get(idx).is_some_and(|&(n, until)| n >= 2 && until > now));
-        fresh.truncate(4);
-        fresh
+        best.into_iter().map(|entry| entry.5).collect()
     }
 }
 
@@ -222,8 +310,10 @@ pub struct Config {
     pub hy2: crate::hysteria2::Hy2Pool,
     pub grpc: crate::grpc::GrpcPool,
     pub fallback: bool,
-    pub failover: FailoverMemory,
+    pub failover: Arc<FailoverMemory>,
     ai_nodes: Vec<usize>,
+    eligible: Vec<usize>,
+    udp_nodes: Vec<usize>,
     node_peers: Vec<Arc<[usize]>>,
     pub nodes: Vec<Value>,
     rules: RwLock<Rules>,
@@ -358,12 +448,28 @@ impl Config {
 
         // Display names are replaced with N<i> before reaching the core.
         // Only accept explicitly eligible, region-tagged nodes, even on reload.
-        let ai_nodes: Vec<usize> = nodes.iter().enumerate().filter_map(|(i, node)| {
-            let region = data["node-regions"].get(i)?.as_str()?;
-            (node["type"] != "disabled" && matches!(region,
-                "US" | "JP" | "SG" | "TW" | "KR" | "UK" | "DE" | "CA" | "AU" | "EU"
-            ) && data["ai-eligible"].get(i)?.as_bool()?).then_some(i)
-        }).collect();
+        let ai_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| {
+                let region = data["node-regions"].get(i)?.as_str()?;
+                (node["type"] != "disabled"
+                    && matches!(
+                        region,
+                        "US" | "JP" | "SG" | "TW" | "KR" | "UK" | "DE" | "CA" | "AU" | "EU"
+                    )
+                    && data["ai-eligible"].get(i)?.as_bool()?)
+                .then_some(i)
+            })
+            .collect();
+        let eligible: Vec<_> = (0..nodes.len())
+            .filter(|&i| nodes[i]["type"] != "disabled")
+            .collect();
+        let udp_nodes = eligible
+            .iter()
+            .copied()
+            .filter(|&i| nodes[i]["udp"] != false && nodes[i]["type"] != "http")
+            .collect();
         let rules = Rules::compile(&data["rules"], nodes.len(), group.is_some(), &ai_nodes)?;
         let fallback = data["fallback"].as_bool().unwrap_or(false);
         // One shared list per region, including the primary (deduplicated when dialing).
@@ -393,9 +499,11 @@ impl Config {
             hy2: crate::hysteria2::Hy2Pool::default(),
             grpc: crate::grpc::GrpcPool::default(),
             fallback,
-            failover: FailoverMemory::default(),
+            failover: Arc::default(),
             node_peers,
             ai_nodes,
+            eligible,
+            udp_nodes,
             rules: RwLock::new(rules),
             geo_dns_cache: Mutex::new(HashMap::new()),
             has_group: group.is_some(),
@@ -412,22 +520,53 @@ impl Config {
         self.hy2.clear();
     }
 
-    pub fn failed_node(&self, host: &str, idx: usize) {
-        self.failover.mark_bad(host, idx);
-        if self.failover.strike(idx) {
-            self.grpc.evict(idx);
-            self.hy2.evict(idx);
+    pub fn failure(&self, host: &str, attempt: &Attempt, node_fault: bool) {
+        if attempt.network != self.failover.network.load(Ordering::Relaxed) {
+            return;
+        }
+        self.failover.cool(host, attempt.index, attempt.network);
+        if node_fault && self.failover.strike(attempt) {
+            self.grpc.evict_before(attempt.index, attempt.started);
+            self.hy2.evict_before(attempt.index, attempt.started);
         }
     }
 
+    #[cfg(test)]
+    fn failed_node(&self, host: &str, idx: usize) {
+        self.failure(host, &self.failover.begin(idx, true).unwrap(), true);
+    }
+
     pub fn candidates(&self, host: &str, primary: usize, exit: Exit) -> Vec<usize> {
+        self.transport_candidates(host, primary, exit, false)
+    }
+
+    pub fn transport_candidates(
+        &self,
+        host: &str,
+        primary: usize,
+        exit: Exit,
+        udp: bool,
+    ) -> Vec<usize> {
+        let eligible = if udp { &self.udp_nodes } else { &self.eligible };
+        if matches!(exit, Exit::Pinned(_)) || !self.fallback {
+            return eligible
+                .binary_search(&primary)
+                .ok()
+                .map(|_| primary)
+                .into_iter()
+                .collect();
+        }
         let peers = match exit {
-            Exit::Ai(_) => self.ai_nodes.as_slice(),
-            Exit::Pinned(_) => return vec![primary],
+            Exit::Ai(_) => &self.ai_nodes[..],
             _ => self.peers_of(primary),
         };
-        self.failover.candidates(host, primary, self.nodes.len(), peers,
-            matches!(exit, Exit::Regional(_) | Exit::Ai(_)))
+        self.failover.candidates(
+            host,
+            primary,
+            eligible,
+            peers,
+            matches!(exit, Exit::Regional(_) | Exit::Ai(_)),
+        )
     }
 
     pub fn peers_of(&self, i: usize) -> &[usize] {
@@ -853,7 +992,6 @@ impl Rules {
 
         let exit = match best.1 {
             Exit::Group => Exit::Node(active.load(Ordering::Relaxed)),
-            Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) if is_udp => Exit::Node(i),
             exit => exit,
         };
         (best.0, exit, best.2)
@@ -1007,6 +1145,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn half_open_is_exclusive_and_stale_failures_are_coalesced() {
+        let f = FailoverMemory::default();
+        let wave: Vec<_> = (0..100).map(|_| f.begin(0, false).unwrap()).collect();
+        for attempt in &wave {
+            assert!(!f.strike(attempt));
+        }
+        assert_eq!(f.coalesced.load(Ordering::Relaxed), 99);
+        assert!(f.strike(&f.begin(0, false).unwrap()));
+        assert!(f.begin(0, false).is_none());
+        assert!(f.begin(1, false).is_some());
+        for _ in 0..300 {
+            f.failures.lock().unwrap().get_mut(&0).unwrap().open_until = Some(Instant::now());
+            let probe = f.begin(0, false).unwrap();
+            assert!(f.begin(0, false).is_none());
+            assert!(f.strike(&probe));
+        }
+        f.failures.lock().unwrap().get_mut(&0).unwrap().open_until = Some(Instant::now());
+        drop(f.begin(0, false).unwrap());
+        let probe = f.begin(0, false).unwrap();
+        f.success("probe.test", &probe);
+        assert_eq!(f.open_count(), 0);
+        assert!(!f.strike(&wave[0]));
+        assert!(f.begin(0, false).is_some());
+        f.clear();
+        assert!(!f.strike(&probe));
+    }
+
+    #[test]
+    fn candidates_explore_long_lists_and_preserve_udp_policy() {
+        let mut nodes: Vec<_> = (0..1000)
+            .map(|i| {
+                json!({
+                    "name":format!("N{i}"),"type":"socks5","server":"127.0.0.1","port":1234
+                })
+            })
+            .collect();
+        nodes[1]["type"] = json!("disabled");
+        nodes[2]["udp"] = json!(false);
+        let c = Config::read(&json!({"proxies":nodes,"rules":["MATCH,REGION:N0"],
+            "fallback":true,"node-regions":["JP","JP","JP","JP","US"]}))
+        .unwrap();
+        let d = Endpoint::new("list.test", 443).unwrap();
+        let exit = c.route_proto(&d, true).0;
+        assert_eq!(exit, Exit::Regional(0));
+        assert_eq!(c.transport_candidates(&d.host, 0, exit, true), vec![0, 3]);
+        assert!(c
+            .transport_candidates(&d.host, 2, Exit::Pinned(2), true)
+            .is_empty());
+        for i in 0..999 {
+            c.failover.mark_bad(&d.host, i);
+        }
+        assert_eq!(c.candidates(&d.host, 0, Exit::Node(0))[0], 999);
+        c.failover.clear();
+        for _ in 0..2 {
+            let choices = c.candidates(&d.host, 0, Exit::Node(0));
+            assert!(!choices.contains(&1));
+            for idx in choices {
+                c.failover.mark_bad(&d.host, idx);
+            }
+        }
+        assert!(c.candidates(&d.host, 0, Exit::Node(0))[0] >= 9);
+        for _ in 0..3 {
+            let ticket = c.failover.begin(0, false).unwrap();
+            c.failure("target.test", &ticket, false);
+        }
+        assert_eq!(c.failover.open_count(), 0);
+    }
+
     #[tokio::test]
     async fn consecutive_failures_evict_and_demote_but_keep_pins() {
         let c = Config::read(&json!({
@@ -1081,27 +1288,46 @@ mod tests {
         assert!(c.fallback);
         // Same-region peer N2 comes right after primary N0
         assert_eq!(
-            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0), false),
+            c.failover
+                .candidates("site-a.test", 0, &c.eligible, c.peers_of(0), false),
             vec![0, 2, 1, 3]
         );
         // Mark N0 bad for site-a.test: site-a skips N0 immediately, site-b still tries N0 first
         c.failover.mark_bad("site-a.test", 0);
         assert!(c.failover.is_cooling("site-a.test", 0));
         assert_eq!(
-            c.failover.candidates("site-a.test", 0, 4, c.peers_of(0), false),
+            c.failover
+                .candidates("site-a.test", 0, &c.eligible, c.peers_of(0), false),
             vec![2, 1, 3, 0]
         );
         assert_eq!(
-            c.failover.candidates("site-b.test", 0, 4, c.peers_of(0), false),
+            c.failover
+                .candidates("site-b.test", 0, &c.eligible, c.peers_of(0), false),
             vec![0, 2, 1, 3]
         );
-        assert_eq!(c.failover.candidates("site-a.test", 0, 4, c.peers_of(0), true), vec![2, 0]);
-        assert_eq!(c.failover.candidates("x", 1, 4, c.peers_of(1), true), vec![1]);
+        assert_eq!(
+            c.failover
+                .candidates("site-a.test", 0, &c.eligible, c.peers_of(0), true),
+            vec![2, 0]
+        );
+        assert_eq!(
+            c.failover
+                .candidates("x", 1, &c.eligible, c.peers_of(1), true),
+            vec![1]
+        );
         assert!(Arc::ptr_eq(&c.node_peers[0], &c.node_peers[2]));
         c.failover.observe(3, Duration::from_millis(12), true);
-        assert_eq!(c.failover.candidates("x", 0, 4, c.peers_of(0), false), vec![0, 2, 3, 1]);
+        assert_eq!(
+            c.failover
+                .candidates("x", 0, &c.eligible, c.peers_of(0), false),
+            vec![0, 2, 3, 1]
+        );
         c.failover.observe(3, Duration::from_millis(10), false);
-        assert_eq!(c.failover.candidates("x", 0, 4, c.peers_of(0), false), vec![0, 2, 1, 3]);
+        assert_eq!(
+            c.failover
+                .candidates("x", 0, &c.eligible, c.peers_of(0), false),
+            vec![0, 2, 1, 3]
+        );
         // Recovery clears cooldown
         c.failover.mark_good("site-a.test", 0);
         assert!(!c.failover.is_cooling("site-a.test", 0));

@@ -50,7 +50,7 @@ const bgPresets=[
 ];
 const defaultAppearance=()=>({style:'harbor',bgPreset:'none',bgOpacity:55,bgBlur:6,cardOpacity:86,radius:'standard',hasBg:false,lang:'zh'});
 let wallpaperUri='';
-let state={running:false,nodes:[],regions:[],sources:[],channels:[],bypass:[],nodeHealth:{},autoFast:false,fallback:true,autoTakeover:true,autostart:false,appHost:{apps:[],env:{enabled:false,autoClear:true,noProxy:'localhost,127.0.0.1,::1'},tools:[]},appearance:defaultAppearance(),mode:'follow',theme:'auto',delays:{},default:'DIRECT',port:0,started:0};
+let state={running:false,nodes:[],regions:[],sources:[],channels:[],bypass:[],nodeHealth:{},autoFast:false,fallback:true,startupMode:'manual',autostart:false,appHost:{apps:[],env:{enabled:false,autoClear:true,noProxy:'localhost,127.0.0.1,::1'},tools:[]},appearance:defaultAppearance(),mode:'follow',theme:'auto',delays:{},default:'DIRECT',port:0,started:0};
 let scannedApps=[];
 let frozen=null;
 let data={count:0,up:0,down:0,rows:[]},history=[],logs=[],page='home',pause=false,tray=false;
@@ -81,14 +81,13 @@ function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.n
 function init(){
  drawNav();
  if(macDesktop){
-   $('autoTakeover').closest('label').hidden=true;
    $('envSwitch').closest('article').hidden=true;
    $('webAction').closest('article').hidden=true;
  }
 
  drawPowerDial(false);
  $('waves').innerHTML=Array.from({length:18},(_,i)=>'<path d="M -10 '+(225+i*5)+' C 150 '+(148+i*3)+' 240 '+(300-i*6)+' 380 '+(136+i*4)+' S 555 '+(30-i*5)+' 630 '+(48+i*5)+'" fill="none" stroke="currentColor" stroke-width="1" opacity="'+(.06+i*.003)+'"/>').join('');
- for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback','autoTakeover'])$(field).oninput=()=>{settingsDirty=true;portHint()};
+ for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback'])$(field).oninput=()=>{settingsDirty=true;portHint()};
  $('autostart').onchange=()=>send('autostart',{enabled:$('autostart').checked});
  $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules();renderPresets()};
  $('default').onchange=()=>{ruleDirty=true;$('matched').textContent='';renderPresets()};
@@ -527,10 +526,7 @@ function handleTrayAction(m){
  if(act==='power'){
   if(state.running){send('stop');return;}
   if(state.mode==='system'){
-   if(state.systemProxyOwner==='PAC'){host?.postMessage('restore');choose('system');return;}
-   const occ=state.portOccupant;
-   if(occ&&occ.stoppable){send('takeover',{port:occ.port,mode:'system',importNodes:!state.nodes.length});return;}
-   send('start',{mode:'system',force:true});return;
+   host?.postMessage('restore');choose('system');return;
   }
   if(state.mode==='tun'&&state.platform?.windows&&!state.platform?.admin){
    host?.postMessage('restore');toast(getLang()==='en'?'TUN mode requires Administrator privileges':'TUN 模式需要管理员权限，请以管理员身份启动',true);return;
@@ -539,10 +535,7 @@ function handleTrayAction(m){
  }
  if(act==='system'){
   if(state.running&&state.mode==='system'){send('start',{mode:'follow'});return;}
-  if(state.systemProxyOwner==='PAC'){host?.postMessage('restore');choose('system');return;}
-  const occ=state.portOccupant;
-  if(occ&&occ.stoppable){send('takeover',{port:occ.port,mode:'system',importNodes:!state.nodes.length});return;}
-  send('start',{mode:'system',force:true});return;
+  host?.postMessage('restore');choose('system');return;
  }
  if(act==='tun'){
   if(state.running&&state.mode==='tun'){send('start',{mode:'follow'});return;}
@@ -590,7 +583,7 @@ function updateStatusVisuals(running,mode){
 }
 function render(){
  if(state.lines===$('raw').value&&state.default===$('default').value)ruleDirty=false;
- if((state.portMode||'auto')===$('portMode').value&&(state.speedRegion||'')===$('autoRegion').value&&state.target===$('target').value&&state.preferredPort===Number($('port').value)&&state.auto===$('auto').checked&&state.automatic===$('automatic').checked&&!!state.autoFast===$('autoFast').checked&&(state.fallback??true)===$('fallback').checked&&(state.autoTakeover??true)===$('autoTakeover').checked)settingsDirty=false;
+ if((state.portMode||'auto')===$('portMode').value&&(state.speedRegion||'')===$('autoRegion').value&&state.target===$('target').value&&state.preferredPort===Number($('port').value)&&state.auto===$('auto').checked&&state.automatic===$('automatic').checked&&!!state.autoFast===$('autoFast').checked&&(state.fallback??true)===$('fallback').checked)settingsDirty=false;
  const s=state,follow=s.mode==='follow';
  const node=s.nodes[s.active];
  const rust=s.engine==='rust';
@@ -630,15 +623,22 @@ function render(){
  $('active').textContent=follow?modeTitle('follow'):s.default==='PROXY'?(node?.name||(getLang()==='en'?'Select a node':'请选择节点')):actTitle(s.default);
  $('route').textContent=s.backupPort?'已自动接回 '+s.port+' · 保留备用入口 '+s.backupPort:follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):modeDesc('follow')):modeTitle(s.mode)+'   /   '+(s.health||(getLang()==='en'?'Rule Routing':'按规则分流'))+(s.portShifted?((getLang()==='en'?' · Shifted port ':' · 自动避让端口 ')+s.port):'');
  $('route').title=$('route').textContent;
- $('local').innerHTML=icon('copy',15)+'127.0.0.1:'+(s.port||s.preferredPort);
- $('local').disabled=!s.running;
+ $('local').innerHTML=icon('settings',15)+'127.0.0.1:'+(s.port||s.preferredPort||7890);
+ $('local').title=t('ports_title');
+ $('local').setAttribute('aria-label',t('ports_edit')+' · '+$('local').textContent);
+ $('local').disabled=!!s.busy;
+ $('copyPort').hidden=!s.running;
+ $('copyPort').innerHTML=icon('copy',15);
+ $('copyPort').title=t('ports_copy');
+ $('copyPort').setAttribute('aria-label',t('ports_copy'));
+ $('launchSummary').textContent=t('ports_start')+' · '+t('ports_'+(s.startupMode||'manual'));
  $('modeBtn').innerHTML=icon('change',16)+t('hero_mode');
  const occ=s.portOccupant;
  const showTakeover=!!(occ&&occ.stoppable&&(s.portShifted||follow||(!s.running&&s.systemProxyOwner)));
  if($('takeoverBtn')){
   $('takeoverBtn').hidden=!showTakeover;
   $('takeoverBtn').innerHTML=icon('shield',15)+t('hero_takeover',{port:occ?occ.port:''});
-  $('takeoverBtn').title=occ?('关闭 '+occ.app+'（'+occ.names.join('、')+'）并接管 127.0.0.1:'+occ.port):'';
+  $('takeoverBtn').title=occ?t('proxy_busy',occ):'';
   $('takeoverBtn').disabled=s.busy;
  }
  $('importSysBtn').hidden=!(follow&&s.upstream&&s.upstream!=='系统直连');
@@ -657,7 +657,7 @@ function render(){
  $('systemInfo').textContent=(s.upstream?'上游 · '+s.upstream+'   /   ':'')+(macDesktop?'菜单栏已就绪':tray?'托盘已注册':'当前使用任务栏')+'   /   '+(s.health||'代理变化每 4 秒检测一次');
  if(!ruleDirty){$('raw').value=s.lines||'';$('default').value=s.default;drawRules()}
  renderPresets();
- if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true;$('autoTakeover').checked=s.autoTakeover??true}
+ if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true}
  $('autostart').checked=!!s.autostart;
  if(previousStart!==s.started){
     frozen=null;pause=false;$('pause').textContent='暂停刷新';oldSample=null;history=[];chHistory={};chLatest={};previousStart=s.started;
@@ -807,14 +807,53 @@ function drawChannels(){
  updateChannelCardBadges();
 }
 function portHint(){
- const mode=$('portMode').value;
- const live=state.running?'当前监听 '+state.port+' · ':'';
- const detail=mode==='inherit'?'原端口 '+(state.inheritedPort||'尚未检测到')+(state.autoReclaim?'，空闲约 4 秒后自动接回，仍作为上游时保持避让。':'，优先使用检测到的本机代理端口。TUN 或进程分流下需手动重试。'):
-   mode==='fixed'?'端口冲突时提示并保留原配置。':'优先使用指定端口，冲突时复用上次可用端口。';
- $('portHint').textContent=live+(state.backupPort?'已自动接回，原有连接继续使用 '+state.backupPort+'。':detail+(state.portShifted?' 目标端口 '+state.portTarget+'。':''));
+ const mode=$('portMode').value||'auto';
+ const parts=state.running?[t('ports_active')+' '+state.port]:[];
+ if(mode==='inherit')parts.push(t('ports_original')+' '+(state.inheritedPort||t('ports_unknown')));
+ if(state.backupPort)parts.push(t('ports_backup')+' '+state.backupPort);
+ else if(state.portShifted)parts.push(t('ports_target')+' '+state.portTarget);
+ parts.push(t('ports_'+mode+'_tip'));
+ $('portHint').textContent=parts.join(' · ');
  $('retryPort').hidden=!state.running||!!state.backupPort||(!state.portShifted&&mode!=='inherit');
  $('retryPort').disabled=state.busy||settingsDirty;
- $('retryPort').title=settingsDirty?'请先保存设置':'重新读取可用端口并重启当前代理';
+ $('retryPort').textContent=t('ports_retry');
+ $('retryPort').title=settingsDirty?t('ports_busy'):t('ports_retry');
+}
+function openPortDialog(){
+ if(settingsDirty)return toast(t('ports_busy'),true);
+ const startup=state.startupMode||'manual';
+ const choices=['manual','local','follow'];
+ if(state.platform?.windows)choices.push('system');
+ const options=(keys,prefix)=>keys.map(k=>'<option value="'+k+'">'+esc(t(prefix+k))+'</option>').join('');
+ modal(t('ports_title'),'<div class="port-editor">'
+   +'<div class="port-status"><span>'+t(state.running?'ports_active':'ports_idle')+'</span><strong>127.0.0.1:'+(state.port||state.preferredPort||7890)+'</strong></div>'
+   +'<p class="small">'+t('ports_desc')+'</p>'
+   +'<label for="editPort">'+t('ports_label')+'</label><div class="row"><input id="editPort" inputmode="numeric" maxlength="5" autocomplete="off" aria-describedby="portError">'+btn('portReset',t('ports_reset'),'bare')+'</div>'
+   +'<div id="portError" role="alert" hidden></div>'
+   +'<label for="editPolicy">'+t('set_port_mode')+'</label><select id="editPolicy">'+options(['auto','fixed','inherit'],'pm_')+'</select><p class="small" id="policyHelp"></p>'
+   +'<label for="editStartup">'+t('ports_start')+'</label><select id="editStartup">'+options(choices,'ports_')+'</select><p class="small" id="startupHelp"></p>'
+   +(state.running?'<p class="small">'+t('ports_reconnect')+'</p>':'')
+   +'<div class="row wrap">'+btn('dismiss',t('ports_cancel'),'right')+btn('portSave',t('ports_apply'),'primary')+'</div></div>');
+ $('editPort').value=state.preferredPort||7890;
+ $('editPolicy').value=state.portMode||'auto';
+ $('editStartup').value=choices.includes(startup)?startup:'manual';
+ $('editPort').oninput=$('editPolicy').onchange=$('editStartup').onchange=validatePortDialog;
+ $('editPort').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();click('portSave')}};
+ $('editPort').select();
+ validatePortDialog();
+}
+function validatePortDialog(){
+ const raw=$('editPort').value, port=Number(raw);
+ const invalid=!/^[0-9]{1,5}$/.test(raw)||port<1||port>65535;
+ const conflict=port===state.managementPort||(state.engine==='rust'&&state.dnsMode!=='off'&&port===state.dnsPort);
+ const error=invalid?t('ports_invalid'):conflict?t('ports_conflict'):'';
+ $('portError').hidden=!error;
+ $('portError').textContent=error;
+ $('editPort').setAttribute('aria-invalid',String(!!error));
+ $('policyHelp').textContent=t('ports_'+$('editPolicy').value+'_tip');
+ $('startupHelp').textContent=t('ports_'+$('editStartup').value+'_tip');
+ $('modalBody').querySelector('[data-do=portSave]').disabled=!!error;
+ return !error;
 }
 function regionChoices(){
  const el=$('speedArea'), value=el.value;
@@ -1099,24 +1138,18 @@ function drawAppScan(){
 let confirmAction;
 function modal(title,html,confirm){
  $('modalTitle').textContent=title;
- $('modalBody').innerHTML=html+(confirm?'<div class="row">'+btn('dismiss','取消','right')+btn('ok','确认','primary')+'</div>':'');
+ $('modalBody').innerHTML=html+(confirm?'<div class="row">'+btn('dismiss',t('cancel'),'right')+btn('ok',t('confirm'),'primary')+'</div>':'');
  confirmAction=confirm;
  if(!$('modal').open)$('modal').showModal();
  $('modalBody').querySelector('input')?.focus();
 }
 function openTakeoverDialog(mode='system'){
  const occ=state.portOccupant;
- if(!occ||!occ.stoppable){
-  toast(occ?.reason||'未检测到可自动关闭的已知代理内核',true);
-  return;
- }
- const needNodes=!state.nodes.length;
- const importOpt=needNodes?'<label class="check"><input type="checkbox" id="tkImport" checked>同时从本机 '+esc(occ.app)+' 自动导入节点并切为默认代理（避免接管后变成直连）</label>':'';
- modal('彻底接管原代理（127.0.0.1:'+occ.port+'）',
-  '<p>检测到端口 <b>'+occ.port+'</b> 正被 <b>'+esc(occ.app)+'</b>（'+esc(occ.names.join('、'))+'）占用。</p>'
-  +'<p class="small">点击确认将先关闭原代理及其内核，再由 HarborWing 直接占用 <b>127.0.0.1:'+occ.port+'</b> 并接管系统代理；日后停止 HarborWing 时会自动关闭系统代理以防断网。</p>'
-  +importOpt,
-  ()=>send('takeover',{port:occ.port,mode,importNodes:needNodes?!!$('tkImport')?.checked:false}));
+ if(!occ?.stoppable)return toast(t('proxy_changed'),true);
+ const importOpt=state.nodes.length?'':'<label class="check"><input type="checkbox" id="tkImport">'+t('proxy_import')+'</label>';
+ modal(t('hero_takeover',{port:occ.port}),
+   '<p>'+esc(t('proxy_stop',occ))+'</p><p class="small">'+esc(occ.names.join(' · '))+'</p>'+importOpt,
+   ()=>send('takeover',{port:occ.port,expectedApp:occ.app,mode,importNodes:!!$('tkImport')?.checked}));
 }
 function choose(mode){
  const start=(extra={})=>send('start',{mode,...extra});
@@ -1124,27 +1157,21 @@ function choose(mode){
    const owner=state.systemProxyOwner||'';
    const occ=state.portOccupant;
    if(owner==='PAC'){
-     modal('检测到系统 PAC 自动配置','<p>当前 Windows 已启用自动代理脚本（PAC）。为避免破坏现有网络策略，请先在 Windows「网络和 Internet → 代理」中关闭自动设置脚本后再启用系统代理。</p><div class="row">'+btn('dismiss','知道了','right primary')+'</div>');
+     modal(modeTitle(mode),'<p>'+t('proxy_pac')+'</p><div class="row">'+btn('dismiss',t('ok_got'),'right primary')+'</div>');
      return;
    }
-   if(owner||(occ&&occ.stoppable)){
-     if(occ&&occ.stoppable){
-       const needNodes=!state.nodes.length;
-       const importOpt=needNodes?'<label class="check"><input type="checkbox" id="tkImport" checked>同时从本机 '+esc(occ.app)+' 自动导入节点并切为默认代理</label>':'';
-       modal('接管系统代理',
-         '<p>检测到 <b>'+esc(occ.app)+'</b>（'+esc(occ.names.join('、'))+'）正在占用 <b>127.0.0.1:'+occ.port+'</b>'+(owner?' 及系统代理（'+esc(owner)+'）':'')+'。</p>'
-         +'<p class="small">推荐「彻底接管」：关闭原代理内核并直接占用原端口 <b>'+occ.port+'</b>；也可仅切换系统代理（保留原软件运行，HarborWing 自动避让端口）。</p>'
-         +importOpt
-         +'<div class="row wrap">'+btn('dismiss','取消','')+btn('forceSystemOnly','仅切换系统代理','right')+btn('confirmTakeover','彻底接管 :'+occ.port,'primary')+'</div>');
-       return;
-     }
-     const extraNote=occ&&occ.reason?'<p class="small">'+esc(occ.reason)+'，将使用避让端口接管系统代理。</p>':'';
-     modal('接管系统代理','<p>当前已有其他程序占用 Windows 系统代理（<b>'+esc(owner)+'</b>）。</p>'+extraNote+'<p class="small">默认不覆盖对方设置；若点击下方确认，HarborWing 将暂时接管系统代理，并在停止转发时自动恢复原代理（'+esc(owner)+'）。当前默认出口为'+actions[state.default]+'。</p>',()=>start({force:true}));
+   if(occ?.stoppable){
+     modal(modeTitle(mode),'<div class="takeover-choice"><p>'+esc(t('proxy_busy',occ))+'</p><p class="small">'+t('proxy_keep')+'</p>'
+       +btn('forceSystemOnly',t('proxy_keep_btn'),'primary')+btn('confirmTakeover',t('proxy_review'))+btn('dismiss',t('cancel'),'bare')+'</div>');
      return;
    }
-   modal('启用'+modes[mode][0],'<p>'+modes[mode][1]+'。当前默认出口为'+actions[state.default]+'。请先确认分流规则和节点。</p>',()=>start());
- }else if(mode==='tun'){
-   modal('启用'+modes[mode][0],'<p>'+modes[mode][1]+'。当前默认出口为'+actions[state.default]+'。请先确认分流规则和节点。</p>',()=>start());
+   if(owner){
+     modal(modeTitle(mode),'<p>'+esc(owner)+'</p><p>'+t('proxy_keep')+'</p>',()=>start({force:true}));
+     return;
+   }
+ }
+ if(mode==='system'||mode==='tun'){
+   modal(modeTitle(mode),'<p>'+esc(modeDesc(mode))+'</p>',()=>start());
  }else {$('modal').close();start()}
 }
 function renderPresets(){
@@ -1169,22 +1196,22 @@ function click(op,i){
  case 'ok':$('modal').close();confirmAction?.();break;
  case 'toggle':if(!state.busy)state.running?send('stop'):choose(state.mode);break;
  case 'mode':
-   modal('切换入口',Object.entries(modes).map(([k,[name,hint,glyph]])=>btn('choose',icon(glyph)+'<span>'+name+'<small>'+hint+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
+   modal(t('hero_mode'),Object.entries(modes).map(([k,[,,glyph]])=>btn('choose',icon(glyph)+'<span>'+modeTitle(k)+'<small>'+modeDesc(k)+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
+ case 'portDialog':openPortDialog();break;
+ case 'portReset':$('editPort').value='7890';validatePortDialog();$('editPort').select();break;
+ case 'portSave':
+   if(state.busy||!validatePortDialog())break;
+   send('settings',{portOnly:true,port:Number($('editPort').value),portMode:$('editPolicy').value,startupMode:$('editStartup').value});
+   $('modal').close();break;
  case 'takeoverModal':openTakeoverDialog(state.mode==='local'?'local':'system');break;
  case 'forceSystemOnly':$('modal').close();send('start',{mode:'system',force:true});break;
- case 'confirmTakeover':{
-   const occ=state.portOccupant;
-   const importNodes=!!$('tkImport')?.checked;
-   $('modal').close();
-   if(occ&&occ.stoppable)send('takeover',{port:occ.port,mode:'system',importNodes});
-   break;
- }
+ case 'confirmTakeover':openTakeoverDialog('system');break;
  case 'choose':choose(i);break;
  case 'system':case 'tun':choose(state.running&&state.mode===op?'follow':op);break;
  case 'automatic':
    if(!state.automatic&&state.nodes.length<2)return toast('至少需要两个节点才能自动切换',true);
    if(settingsDirty)return toast('请先保存设置页中的修改',true);
-   send('settings',{port:state.preferredPort,target:state.target,auto:state.auto,automatic:!state.automatic,autoFast:!!state.autoFast,fallback:state.fallback??true,autoTakeover:state.autoTakeover??true});break;
+   send('settings',{port:state.preferredPort,target:state.target,auto:state.auto,automatic:!state.automatic,autoFast:!!state.autoFast,fallback:state.fallback??true});break;
  case 'copy':if(macDesktop){host.postMessage('copy');toast('已复制本地地址');break}navigator.clipboard.writeText('127.0.0.1:'+state.port).then(()=>toast('已复制本地地址'),()=>toast('复制失败，请手动复制',true));break;
  case 'theme':changeTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');break;
  case 'toggleLang':updateAppearance({lang:getLang()==='zh'?'en':'zh'});break;
@@ -1451,7 +1478,7 @@ function click(op,i){
  case 'delete':lines.splice(i,1);updateRules(lines);break;
  case 'ruleSet':send('ruleSet',{text:$('ruleSetInput').value,action:$('action').value});break;
  case 'saveRules':send('rules',rules());break;
- case 'retryPort':case 'saveSettings':send('settings',{retryPort:op==='retryPort',portMode:$('portMode').value,speedRegion:$('autoRegion').value,port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked,autoTakeover:$('autoTakeover').checked});break;
+ case 'retryPort':case 'saveSettings':send('settings',{retryPort:op==='retryPort',portMode:$('portMode').value,speedRegion:$('autoRegion').value,port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked});break;
  case 'quickRule':
    if(i&&i.action&&i.target)send('quickRule',{action:i.action,target:i.target});break;
  case 'pickRuleExit':
@@ -1613,6 +1640,20 @@ function checkView(){
     channels:['ai','gemini','openai','claude','copilot'].map(preset=>({preset,id:preset,name:preset,enabled:false,exit:'PROXY'}))};
    activeGroup='ai';applyAppearance();paintTheme();go('nodes');
    const overflow=el=>el.scrollWidth>el.clientWidth+2;
+   go('home');render();openPortDialog();
+   if(!$('modal').open||overflow($('modal'))||overflow($('modalBody'))||overflow($('scroll')))throw Error('port layout '+lang+theme);
+   $('editPort').value='65536';
+   if(validatePortDialog())throw Error('port validation');
+   click('portReset');
+   if($('editPort').value!=='7890'||!validatePortDialog())throw Error('reset port');
+   $('modal').close();
+   state.portOccupant={app:'Proxy',port:7890,stoppable:true,names:['Proxy']};
+   state.systemProxyOwner='127.0.0.1:7890';
+   choose('system');
+   if(!$('modalBody').querySelector('[data-do=forceSystemOnly]')||overflow($('modalBody')))throw Error('system choices');
+   click('confirmTakeover');
+   if(!$('modalBody').querySelector('[data-do=ok]')||overflow($('modalBody')))throw Error('takeover confirmation');
+   $('modal').close();go('nodes');
    for(const ch of state.channels){
     activeGroup=ch.id;drawChannels();
     if($('aiHint').hidden||!$('channelGrid').querySelector('.ai-policy')||overflow($('scroll'))||overflow($('aiHint'))||overflow($('channelGrid')))throw Error('AI group '+lang+theme+ch.id);

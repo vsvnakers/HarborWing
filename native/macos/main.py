@@ -210,7 +210,10 @@ class Delegate(NSObject):
                 "!document.getElementById('local').disabled && !!document.querySelector('[data-do=tun]') && "
                 "!!document.querySelector('#nav [data-page=apps]') && "
                 "!document.getElementById('autostart').closest('label').hidden && "
-                "document.getElementById('autoTakeover').closest('label').hidden",
+                "(document.getElementById('local').click(), document.getElementById('modal').open) && "
+                "document.getElementById('editStartup').value === 'manual' && "
+                "!document.querySelector('#editStartup option[value=system]') && "
+                "document.getElementById('modal').scrollWidth <= document.getElementById('modal').clientWidth+2",
                 self.checked)
 
     @objc.python_method

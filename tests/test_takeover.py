@@ -87,6 +87,14 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
              patch.object(takeover, "_win_process_snapshot", return_value=snap):
             self.assertIsNone(takeover.inspect_port(7890, exclude_pids=(500,)))
 
+    def test_takeover_refuses_a_changed_port_owner(self):
+        info = {"port": 7890, "app": "Other Proxy", "stoppable": True}
+        with patch.object(b, "WINDOWS", True), patch.object(takeover, "inspect_port", return_value=info), \
+             patch.object(takeover, "_terminate_pid") as stop:
+            with self.assertRaisesRegex(RuntimeError, "重新确认"):
+                takeover.stop_occupant(7890, expected_app="Previous Proxy")
+            stop.assert_not_called()
+
     def test_stop_occupant_handles_access_denied_cleanly(self):
         info = {"port": 7890, "app": "Clash Verge", "names": ["clash-verge.exe", "verge-mihomo.exe"],
                 "pids": [400, 401], "stoppable": True, "reason": ""}

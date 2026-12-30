@@ -705,3 +705,20 @@ dialog input,dialog textarea,dialog select{width:100%;margin:8px 0}
 .rust-warning{display:block;color:var(--red);line-height:1.5;overflow-wrap:anywhere}
 button.primary.danger-btn{background:var(--red);border-color:transparent;color:#fff}
 button.primary.danger-btn:hover{filter:brightness(1.08)}
+
+/* A single mixed listener, with separate edit and copy actions. */
+.heroBottom .endpoint{display:inline-flex;align-items:stretch;max-width:100%;min-width:0}
+.endpoint #local{font-variant-numeric:tabular-nums;min-width:0}
+.endpoint:has(#copyPort:not([hidden])) #local{border-top-right-radius:0;border-bottom-right-radius:0}
+.endpoint #copyPort{padding-inline:9px;border-radius:0 10px 10px 0;border-left:0}
+.port-editor{min-width:0;overflow-wrap:anywhere}
+.port-editor label{display:block;font-size:13px;font-weight:600;margin-top:16px}
+.port-editor input,.port-editor select{min-width:0;max-width:100%;box-sizing:border-box}
+.port-editor input{flex:1;font-variant-numeric:tabular-nums}
+.port-editor p{margin:2px 0 12px;line-height:1.5}
+.port-editor #portError{color:var(--red);font-size:13px}
+.port-status{display:flex;flex-wrap:wrap;justify-content:space-between;gap:5px 10px;background:var(--tint);color:var(--blue);padding:12px 14px;border-radius:12px;margin:16px 0 8px;font-variant-numeric:tabular-nums}
+#launchSummary,#portHint{min-width:0;overflow-wrap:anywhere}
+.takeover-choice{display:grid;gap:9px;overflow-wrap:anywhere;grid-template-columns:minmax(0,1fr)}
+.takeover-choice button{max-width:100%;white-space:normal}
+#modalBody #tkImport{width:auto;flex:none}
