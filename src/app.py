@@ -405,7 +405,8 @@ class Desk:
                 snap=inherit.read_system()
                 original=inherit.system_port(snap)
                 upstream=inherit.parse_servers(snap[0]).values() if mode=="跟随系统" else self.nodes
-                _,port=self.ports.choose(self.profile()["portMode"],port,inherit.local_ports(upstream),original=original)
+                blocked=inherit.local_ports(upstream) | inherit.local_ports(inherit.parse_servers(snap[0]).values())
+                _,port=self.ports.choose(self.profile()["portMode"],port,blocked)
                 if mode=="跟随系统":
                     cfg,summary=inherit.follow(port,snap,planned=True)
                 else:

@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import bridge as b
 import cores
@@ -10,6 +10,7 @@ import inherit
 import migrate
 import service
 import takeover
+import wing
 
 
 class DummyCore:
@@ -33,6 +34,26 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             "windows": True, "admin": False, "driver": False, "process": False,
         }))
 
+    def test_update_handoff_checks_the_runtime_image_on_the_process_handle(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        kernel = MagicMock()
+        kernel.OpenProcess.return_value = 101
+        images = iter([root / "other" / "mihomo.exe", root / "runtime" / "current" / "pythonw.exe",
+                       root / "runtime" / "previous" / "pythonw.exe"])
+
+        def image(handle, flags, buf, size):
+            buf.value = str(next(images))
+            return True
+
+        kernel.QueryFullProcessImageNameW.side_effect = image
+        with patch.object(b, "WINDOWS", True), patch.object(b, "HOME", root), \
+             patch.object(wing.ct, "windll", create=True) as dll:
+            dll.kernel32 = kernel
+            wing._terminate_pids([100, 101], "current")
+            kernel.TerminateProcess.assert_not_called()
+            wing._terminate_pids([102], "current")
+            kernel.TerminateProcess.assert_called_once()
+
     def test_inspect_known_gui_and_core_order(self):
         snap = {
             100: (1, "explorer.exe"),
@@ -49,10 +70,10 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info["app"], "FlClash")
         # Parent GUI must come FIRST so its watchdog cannot respawn the core.
         self.assertEqual(info["pids"][0], 200)
-        self.assertIn(201, info["pids"])
+        self.assertEqual(info["pids"], [200, 201])
         self.assertEqual(info["names"][0], "FlClash.exe")
 
-    def test_inspect_finds_detached_companion_gui_for_core(self):
+    def test_inspect_does_not_target_detached_gui(self):
         # FlClashCore.exe launched detached (ppid=1) while FlClash.exe runs separately.
         snap = {
             100: (1, "explorer.exe"),
@@ -65,8 +86,8 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             info = takeover.inspect_port(7890)
         self.assertTrue(info["stoppable"])
         self.assertEqual(info["app"], "FlClash")
-        self.assertEqual(info["pids"], [200, 8828])
-        self.assertEqual(info["names"], ["FlClash.exe", "FlClashCore.exe"])
+        self.assertEqual(info["pids"], [8828])
+        self.assertEqual(info["names"], ["FlClashCore.exe"])
 
     def test_inspect_rejects_unknown_process_and_excludes_own_tree(self):
         snap = {
@@ -102,7 +123,7 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
              patch.object(takeover, "inspect_port", return_value=info), \
              patch.object(takeover, "_terminate_pid", return_value="denied"):
             with self.assertRaisesRegex(RuntimeError, "管理员权限"):
-                takeover.stop_occupant(7890)
+                takeover.stop_occupant(7890, expected_app=info["app"], expected_pids=info["pids"])
 
     def test_stop_occupant_kills_gui_before_core_and_waits_free(self):
         info = {"port": 7890, "app": "FlClash", "names": ["FlClash.exe", "FlClashCore.exe"],
@@ -110,7 +131,7 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
         killed = []
         port_checks = iter([True, False])
 
-        def fake_kill(pid, wait_ms=1500):
+        def fake_kill(pid, expected_name, wait_ms=1500):
             killed.append(pid)
             return "ok"
 
@@ -118,7 +139,7 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
              patch.object(takeover, "inspect_port", side_effect=[info, None]), \
              patch.object(takeover, "_terminate_pid", side_effect=fake_kill), \
              patch.object(inherit, "_port_in_use", side_effect=lambda p: next(port_checks, False)):
-            res = takeover.stop_occupant(7890, timeout=1.0)
+            res = takeover.stop_occupant(7890, timeout=1.0, expected_app=info["app"], expected_pids=info["pids"])
         self.assertEqual(killed, [200, 201])
         self.assertTrue(res["ok"])
         self.assertEqual(res["stopped"], ["FlClash.exe", "FlClashCore.exe"])
@@ -166,7 +187,9 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             s.data["nodes"] = []
             s.data["default"] = "DIRECT"
             with patch.object(s, "queue_speed"):
-                await s.action({"cmd": "takeover", "port": 7890, "mode": "system", "importNodes": True})
+                s.manual_takeover = True
+                await s.action(dict(cmd="takeover", port=7890, mode="system", importNodes=True,
+                                    expectedOwner="127.0.0.1:7890", expectedApp=occ["app"], expectedPids=occ["pids"]))
 
             stop_occ.assert_called_once()
             self.assertEqual(s.port, 7890)
@@ -180,42 +203,29 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(sys_on.call_args.kwargs["clean_restore"])
             self.assertEqual(created_cores[-1].cfg["mixed-port"], 7890)
 
-    async def test_service_takeover_when_no_other_proxy_is_running(self):
+    async def test_takeover_requires_session_access_and_unchanged_target(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        events = []
-        sample_yaml = "proxies:\n  - {name: JP-01, type: http, server: 198.51.100.2, port: 8080}\n"
-        cand = {"id": "c2", "app": "FlClash", "name": "Saved", "count": 1, "domain": "", "hasUrl": False}
-        sec_map = {"c2": {"path": "saved.yaml", "url": "", "app": "FlClash", "name": "Saved"}}
-
-        with patch.object(b, "WINDOWS", True), \
-             patch.object(b, "HOME", temp), \
-             patch.object(b, "BACKUP", temp / "recovery.json"), \
-             patch.object(b, "load", lambda: {}), \
-             patch.object(b, "save", lambda data: None), \
-             patch.object(b, "autostart_get", lambda: False), \
-             patch.object(b, "system_on") as sys_on, \
-             patch.object(b, "restore"), \
-             patch.object(cores, "create", side_effect=lambda _: DummyCore()), \
-             patch.object(cores, "validate", lambda *a, **k: None), \
+        occ = dict(app="Clash", pids=[202], stoppable=True, names=["Clash"])
+        with patch.object(b, "WINDOWS", True), patch.object(b, "HOME", temp), \
+             patch.object(b, "load", return_value={"manualTakeover": True}), \
              patch.object(inherit, "read_system", return_value=("", "", False, False)), \
-             patch.object(inherit, "_port_in_use", return_value=False), \
-             patch.object(service.apphost, "sync_active_port"), \
-             patch.object(service.apphost, "on_service_stop"), \
-             patch.object(takeover, "inspect_port", return_value=None), \
-             patch.object(takeover, "stop_occupant") as stop_occ, \
-             patch.object(migrate, "scan_clients", return_value=([cand], sec_map)), \
-             patch.object(migrate, "read_candidate", return_value=(sample_yaml, "")):
-            s = service.Service(events.append)
-            self.addAsyncCleanup(s.shutdown)
-            s.data["nodes"] = []
-            with patch.object(s, "queue_speed"):
-                await s.action({"cmd": "takeover", "mode": "system", "importNodes": True, "startup": True})
-            stop_occ.assert_not_called()
-            self.assertEqual(s.port, 7890)
-            self.assertEqual(s.mode, "system")
-            self.assertEqual(len(s.data["nodes"]), 1)
-            self.assertEqual(s.data["default"], "PROXY")
-            self.assertTrue(sys_on.call_args.kwargs["clean_restore"])
+             patch.object(takeover, "inspect_port", return_value=occ) as inspect, \
+             patch.object(takeover, "stop_occupant") as stop, patch.object(migrate, "scan_clients") as scan:
+            s = service.Service(lambda event: None)
+            command = dict(cmd="takeover", port=7890, mode="system", importNodes=True,
+                           expectedApp="Clash", expectedOwner="", expectedPids=[201])
+            with self.assertRaises(ValueError):
+                await s.action(command)
+            s.manual_takeover = True
+            with self.assertRaises(ValueError):
+                await s.action(dict(command, startup=True))
+            with self.assertRaises(RuntimeError):
+                await s.action(command)
+            inspect.return_value = None
+            with self.assertRaises(RuntimeError):
+                await s.action(command)
+            stop.assert_not_called()
+            scan.assert_not_called()
 
     async def test_takeover_prunes_stale_loopback_inherited_node_and_reclaims_7890(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -245,7 +255,8 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
              patch.object(inherit, "_port_in_use", return_value=False), \
              patch.object(service.apphost, "sync_active_port"), \
              patch.object(service.apphost, "on_service_stop"), \
-             patch.object(takeover, "inspect_port", return_value=None), \
+             patch.object(takeover, "inspect_port", return_value=dict(stoppable=True, app="FlClash", pids=[301])), \
+             patch.object(takeover, "stop_occupant", return_value=dict(stopped=["FlClash"], app="FlClash")), \
              patch.object(migrate, "scan_clients", return_value=([cand], sec_map)), \
              patch.object(migrate, "read_candidate", return_value=(sample_yaml, "")):
             s = service.Service(events.append)
@@ -255,7 +266,9 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             s.data["selected"] = 0
             s.data["default"] = "PROXY"
             with patch.object(s, "queue_speed"):
-                await s.action({"cmd": "takeover", "port": 7890, "mode": "system", "importNodes": True, "startup": True})
+                s.manual_takeover = True
+                await s.action(dict(cmd="takeover", port=7890, mode="system", importNodes=True,
+                                    expectedOwner="", expectedApp="FlClash", expectedPids=[301]))
             # Stale 127.0.0.1:7890 loopback node must be removed, real node imported, and port 7890 bound directly.
             self.assertEqual(s.port, 7890)
             self.assertEqual(s.port_target, 7890)
@@ -336,7 +349,9 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(s.shutdown)
             await s.start("local", s.data)
             with self.assertRaisesRegex(RuntimeError, "管理员权限"):
-                await s.action({"cmd": "takeover", "port": 7890, "mode": "system"})
+                s.manual_takeover = True
+                await s.action(dict(cmd="takeover", port=7890, mode="system", expectedOwner="",
+                                    expectedApp=occ["app"], expectedPids=occ["pids"]))
             # Previous local mode must be restored instead of leaving user stopped.
             self.assertIsNotNone(s.core)
             self.assertEqual(s.mode, "local")

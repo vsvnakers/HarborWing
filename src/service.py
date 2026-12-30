@@ -6,7 +6,6 @@ import json
 import hashlib
 import os
 import re
-import socket
 from engine import pump
 import subprocess
 import sys
@@ -115,6 +114,7 @@ class Service:
         self.data.update(b.load())
         # Old profiles persisted the previous default even without user consent.
         self.data.pop("autoTakeover", None)
+        self.data.pop("manualTakeover", None)
         if self.data["startupMode"] not in startup_modes():
             self.data["startupMode"]="manual"
         if not isinstance(self.data.get("pins"), list):
@@ -139,15 +139,10 @@ class Service:
         self._client_candidates={}
         self.ports=inherit.PortHistory()
         self.port_target=self.data["port"]
-        self.reclaimed=None
-        self.process_routes=False
-        self.relay_tasks=set()
-        self.free_since=None
-        self.next_reclaim=0
         self.speed_done=self.speed_total=0
         self.speed_task=None
         self.speed_scope=""
-        self.takeover_owner=None
+        self.manual_takeover=False
         self.platform=cores.platform_status()
         self.management_port=None
         self.leases=[]
@@ -160,6 +155,7 @@ class Service:
         self.bypass_count=0
         self.names={}
         self.delays={}
+        self.probe_issues={}
         self.channel_tracker=processes.ChannelTracker()
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
@@ -239,8 +235,8 @@ class Service:
         if self.system or not b.WINDOWS:
             return ""
         try:
-            raw, _, pac, _ = inherit.read_system()
-            if pac:
+            raw, _, pac, auto = inherit.read_system()
+            if pac or (auto and not raw):
                 return "PAC"
             return str(raw or "").strip()
         except OSError:
@@ -263,7 +259,7 @@ class Service:
         if not refresh and cache and now-cache[0]<1.5:
             return cache[1]
         target=None
-        if self.core and not self.reclaimed and self.port!=self.port_target and self.port_target:
+        if self.core and self.port!=self.port_target and self.port_target:
             target=self.port_target
         elif not self.system:
             try: target=inherit.system_port(inherit.read_system())
@@ -275,7 +271,7 @@ class Service:
         if target:
             info=takeover.inspect_port(target,exclude_pids=self._own_pids())
             if info:
-                occ={k:info[k] for k in ("port","app","names","stoppable","reason")}
+                occ={k:info[k] for k in ("port","app","names","pids","stoppable","reason")}
         self._occ_cache=(now,occ)
         return occ
 
@@ -285,12 +281,12 @@ class Service:
             self._issues=[cores.node_issue(n) for n in d["nodes"]]
             self._checked_nodes=d["nodes"]
         self.send(dict(event="state",platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
-            port=self.port_target if self.reclaimed else self.port,backupPort=self.port if self.reclaimed else None,upstream=self.upstream,bypassCount=self.bypass_count,
+            port=self.port,upstream=self.upstream,bypassCount=self.bypass_count,
             systemProxyOwner=self._public_proxy_owner(),
             portOccupant=self._port_occupant(),
-            portMode=d["portMode"],inheritedPort=self.ports.original,portTarget=self.port_target,
-            autoReclaim=bool(d["portMode"]=="inherit" and not self.process_routes and self.mode!="tun" and self.ports.original==self.port_target),
-            portShifted=bool(self.core and not self.reclaimed and self.port!=self.port_target),
+            portMode=d["portMode"],inheritedPort=self.ports.last,portTarget=self.port_target,
+            manualTakeover=self.manual_takeover,
+            portShifted=bool(self.core and self.port!=self.port_target),
             speedScope=self.speed_scope,speedRegion=d["speedRegion"],speedDone=self.speed_done,speedTotal=self.speed_total,
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
@@ -301,7 +297,7 @@ class Service:
                         pinned=self._node_key(n) in set(d.get("pins",())))
                    for n,issue in zip(d["nodes"],self._issues)],
             regions=filters.available_regions(d["nodes"]),
-            delays=self.delays,nodeHealth=self.node_stats.snapshot(),
+            delays=self.delays,probeIssues=self.probe_issues,nodeHealth=self.node_stats.snapshot(),
             autostart=b.autostart_get(),
             appHost=apphost.public_state(),
             geoStatus=geodata.geo_status(),
@@ -319,19 +315,24 @@ class Service:
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
 
-    def _plan_port(self,mode,d,snap):
+    def _plan_port(self,mode,d,snap,claimed=None):
         blocked={self.management_port}
         if d["engine"]=="rust" and d["dnsMode"]!="off":
             blocked.add(int(d["dnsPort"]))
-        if mode=="follow":
-            blocked.update(inherit.local_ports(inherit.parse_servers(snap[0]).values()))
-        else:
+        # A temporarily idle system endpoint is still reserved for its owner.
+        if snap and snap[0]:
+            try:
+                reserved=inherit.local_ports(inherit.parse_servers(snap[0]).values())
+            except ValueError:
+                if mode=="follow": raise
+                reserved={inherit.system_port(snap)}
+            blocked.update(port for port in reserved if port!=claimed)
+        if mode!="follow":
             blocked.update(inherit.local_ports(d["nodes"]))
         owned={self.port} if self.core and self.port else set()
-        if self.reclaimed: owned.add(self.port_target)
         original=inherit.system_port(snap)
         if original in owned: original=None
-        target,listen=self.ports.choose(d["portMode"],int(d["port"]),blocked,owned,original)
+        target,listen=self.ports.choose(d["portMode"],int(d["port"]),blocked,owned)
         return target,listen,original
 
     @staticmethod
@@ -378,79 +379,7 @@ class Service:
             health.enable(cfg,d["selected"],d["target"],explicit_group=True)
         return cfg,None,""
 
-    async def _relay(self,reader,writer):
-        # Keep the original core running, including live tunnels and DNS state.
-        upstream=None
-        try:
-            remote,upstream=await aio.open_connection("127.0.0.1",self.port)
-            async with aio.TaskGroup() as group:
-                group.create_task(pump(reader,upstream,lambda _:None))
-                group.create_task(pump(remote,writer,lambda _:None))
-        except* (OSError,RuntimeError):
-            pass
-        finally:
-            writer.close()
-            if upstream: upstream.close()
-
-    def _accept_reclaimed(self,reader,writer):
-        if (not self.reclaimed or self.closing or not self.core
-                or self.core.proc.returncode is not None or len(self.relay_tasks)>=1024):
-            writer.close()
-            return
-        task=aio.create_task(self._relay(reader,writer))
-        self.relay_tasks.add(task)
-        task.add_done_callback(self.relay_tasks.discard)
-
-    async def reclaim_port(self,now):
-        if (not self.core or self.reclaimed or self.process_routes or self.mode=="tun" or self.data["portMode"]!="inherit"
-                or self.port==self.port_target or self.port_target!=self.ports.original
-                or now<self.next_reclaim or self.lock.locked()):
-            return
-        self.next_reclaim=now+2
-        async with self.lock:
-            target=self.port_target
-            # Never forward into an upstream, a control endpoint or ourselves.
-            try:
-                snap=inherit.read_system() if not self.system else None
-                if self.mode=="follow" and snap!=self.snapshot:
-                    self.free_since=None
-                    return
-                upstream=inherit.parse_servers(snap[0]).values() if self.mode=="follow" else self.data["nodes"]
-                if (target==self.management_port or target in inherit.local_ports(upstream)
-                        or (self.data["dnsMode"]!="off" and target==self.data["dnsPort"])
-                        or inherit.system_port(snap) not in (None,target) or inherit._port_in_use(target)):
-                    self.free_since=None
-                    return
-                if self.free_since is None:
-                    self.free_since=now
-                    return
-                if now-self.free_since<4: return
-                sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
-                try:
-                    if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
-                        sock.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-                    sock.bind(("127.0.0.1",target))
-                    sock.setblocking(False)
-                    self.reclaimed=await aio.start_server(self._accept_reclaimed,sock=sock)
-                except BaseException:
-                    sock.close()
-                    raise
-            except (OSError,ValueError):
-                self.free_since=None
-                self.next_reclaim=now+10
-                return
-            self.log(f"已自动接回 {target}，保留 {self.port} 上的连接")
-            self.state()
-
     async def stop(self):
-        self.free_since=None
-        self.next_reclaim=0
-        if self.reclaimed:
-            listener,self.reclaimed=self.reclaimed,None
-            listener.close()
-            for task in list(self.relay_tasks): task.cancel()
-            await aio.gather(*self.relay_tasks,return_exceptions=True)
-            await listener.wait_closed()
         if self.guard_task:
             self.guard_task.cancel()
             await aio.gather(self.guard_task,return_exceptions=True)
@@ -486,6 +415,15 @@ class Service:
         if not b.BACKUP.exists() or self.system:
             return
         try:
+            try:
+                snap=inherit.read_system()
+                ports=inherit.local_ports(inherit.parse_servers(snap[0]).values())
+            except (OSError,ValueError):
+                self.log("无法确认系统代理，已暂停自动恢复")
+                return
+            if snap[2] or any(inherit._port_in_use(port) for port in ports):
+                self.log("系统代理端口正在使用，已暂停自动恢复，请手动检查代理设置")
+                return
             b.restore()
             self.log("已自动恢复上次异常退出残留的系统代理设置")
         except (ValueError, KeyError, TypeError):
@@ -499,7 +437,7 @@ class Service:
         except OSError:
             pass
 
-    async def start(self,mode,d,force=False,clean_restore=False):
+    async def start(self,mode,d,*,expected_owner=None,claimed=None):
         if mode not in MODES: raise ValueError("入口不可用")
         if b.BACKUP.exists() and not self.system:
             self._auto_recover_stale_backup()
@@ -517,7 +455,7 @@ class Service:
             try: source=inherit.read_system()
             except OSError:
                 if mode=="follow": raise
-        preferred,listen_port,original=self._plan_port(mode,d,source)
+        preferred,listen_port,original=self._plan_port(mode,d,source,claimed)
         cfg,snap,label=self.config(mode,d,port=listen_port,snapshot=source)
         cores.validate(d["engine"],cfg)
         if (d["engine"]=="rust" and any(rule.startswith("PROCESS-NAME,") for rule in cfg["rules"])
@@ -526,10 +464,7 @@ class Service:
         dns=d["engine"]=="rust" and d["dnsMode"]!="off"
         if dns and d["dnsPort"] in (cfg["mixed-port"],self.management_port):
             raise ValueError("DNS 端口与代理或管理端口冲突")
-        # A confirmed takeover may be renewed only for the same restored owner.
-        previous_owner=self.takeover_owner if self.system and mode=="system" else None
         await self.stop()
-        self.takeover_owner=None
         if dns:
             cfg["dns"]={"enable":True,"listen":"127.0.0.1:"+str(d["dnsPort"]),"enhanced-mode":d["dnsMode"]}
         if d["engine"]=="rust" and d.get("doh") and "dns" in cfg:
@@ -545,7 +480,6 @@ class Service:
         core.fake_dns=fake_dns
         await core.start(cfg)
         self.core=core
-        self.process_routes=any(line.startswith("PROCESS-NAME,") for line in cfg["rules"])
         self.started=time.time()
         self.port=cfg["mixed-port"]
         self.port_target=preferred
@@ -558,15 +492,16 @@ class Service:
         self.bypass_count=len(inherit.bypass_rules(snap[1])) if snap and snap[1] else 0
         occupied_msg=""
         if mode=="system":
-            owner=self._system_proxy_owner()
-            renew=bool(previous_owner and previous_owner==owner)
             self.system=True
             try:
-                b.system_on(self.port,force=force or renew,clean_restore=clean_restore,bypass=d.get("bypass",()))
-                if force or renew: self.takeover_owner=owner
+                # Explicit permission applies to this request only, never to a restart.
+                force=bool(self.manual_takeover and expected_owner)
+                b.system_on(self.port,force=force,expected_owner=expected_owner,
+                            clean_restore=bool(claimed),bypass=d.get("bypass",()))
             except b.ProxyOccupied as exc:
                 self.system=False
                 self.mode="local"
+                b.update_instance_mode("local")
                 occupied_msg=str(exc) or "已保留现有系统代理或 PAC，HarborWing 仅提供本地端口"
             except Exception:
                 await self.stop()
@@ -588,7 +523,6 @@ class Service:
         if any(data.get(k) != self.data.get(k) for k in data.keys() | self.data.keys() if k not in mutable):
             return False
         cfg, _, _ = self.config(self.mode, data, port=self.port)
-        if self.reclaimed and any(line.startswith("PROCESS-NAME,") for line in cfg["rules"]): return False
         if bool(cfg.get("proxy-groups")) != bool(self.guard):
             return False
         previous = core.current_rules
@@ -606,7 +540,6 @@ class Service:
                 await self.stop()
             raise
         self.data = data
-        self.process_routes=any(line.startswith("PROCESS-NAME,") for line in cfg["rules"])
         self.log("分流规则已热更新，现有连接继续运行")
         return True
 
@@ -628,10 +561,26 @@ class Service:
             raise
         if any(old[k]!=d[k] for k in ("engine","nodes","target")):
             self.cancel_speed()
-            self.delays.clear()
+            self.clear_probes()
             self.node_stats.clear()
         self.data=d
         self._checked_nodes=None
+
+    def clear_probes(self):
+        self.delays.clear()
+        self.probe_issues.clear()
+
+    def record_probe(self,i,ms,issue):
+        if issue:
+            self.probe_issues[i]=issue
+        else:
+            self.probe_issues.pop(i,None)
+        if issue!="unsupported":
+            self.node_stats.record(i,ms)
+        self.delays[i]=ms or -1
+        self.speed_done+=1
+        self.send(dict(event="delay",index=i,delay=self.delays[i],issue=issue,
+                       health=self.node_stats.summary(i),speedDone=self.speed_done))
 
     def queue_speed(self,indices=None,region=""):
         if self.speed_task and not self.speed_task.done(): return
@@ -674,32 +623,38 @@ class Service:
                 compat=[]
                 for i in chosen:
                     if cores.node_issue(d["nodes"][i]):
-                        self.delays[i]=-1
-                        self.speed_done+=1
-                        self.send(dict(event="delay",index=i,delay=-1,speedDone=self.speed_done))
+                        self.record_probe(i,None,"unsupported")
                     else:
                         compat.append(i)
                 probe_chosen=compat
             if not probe_chosen:
-                self.log(f"{self.speed_scope}测速完成，0 / {len(chosen)} 可用（当前节点不兼容所选内核）")
+                self.log(f"{self.speed_scope}测速完成，已跳过 {len(chosen)} 个不兼容节点")
                 return
             pool=[d["nodes"][i] for i in probe_chosen]
             await runner.start(b.config(pool,0,0,"DIRECT",""))
             sem=aio.Semaphore(5)
             async def one(slot,i):
                 async with sem:
-                    try: val=await runner.delay(slot,d["target"])
-                    except (OSError,ValueError,RuntimeError): val=None
-                    if self.speed_task.cancelling(): return
-                    self.node_stats.record(i,val)
-                    self.delays[i]=val or -1
-                    self.speed_done+=1
-                    self.send(dict(event="delay",index=i,delay=self.delays[i],speedDone=self.speed_done))
+                    # Retry a fast disconnect once on the same node and target.
+                    # Never double a full timeout or count the retry as a second sample.
+                    started=time.monotonic()
+                    for attempt in range(2):
+                        try: val,issue=await runner.probe_delay(slot,d["target"])
+                        except (OSError,ValueError,RuntimeError): val,issue=None,"failed"
+                        if self.speed_task.cancelling(): return
+                        if (attempt or issue not in ("connect","response","failed")
+                                or time.monotonic()-started>=1): break
+                        await aio.sleep(0.2)
+                    self.record_probe(i,val,issue)
             async with aio.TaskGroup() as group:
                 for slot,i in enumerate(probe_chosen):
                     group.create_task(one(slot,i))
             ok=sum(self.delays.get(i,-1)>0 for i in chosen)
-            self.log(f"{self.speed_scope}测速完成，{ok} / {len(chosen)} 可用")
+            skipped=len(chosen)-len(probe_chosen)
+            summary=f"{self.speed_scope}测速完成，{ok} / {len(probe_chosen)} 测通"
+            if skipped: summary+=f"，跳过 {skipped} 个不兼容节点"
+            if not ok: summary+="。本次未测通不代表节点不可用，可在设置中检查 HTTPS 测速地址"
+            self.log(summary)
             # A scoped probe never changes the active route. Manual selection wins.
             if d.get("autoFast") and indices is None and not region and guard:
                 async with self.lock:
@@ -807,7 +762,7 @@ class Service:
             d["lines"]=tpl["lines"]
             d["default"]=tpl["default"]
         await self.commit(d,reload=bool(added or updated))
-        if added or updated: self.delays.clear()
+        if added or updated: self.clear_probes()
         reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
         self.log(f"新增 {added} 个，更新 {updated} 个"+("，跳过 "+reasons if reasons else ""))
         if msg["cmd"]=="import": self.send({"event":"imported"})
@@ -1009,7 +964,15 @@ class Service:
             previous=self.mode
             running=bool(self.core)
             self._occ_cache=None
-            try: await self.start(msg["mode"],d,force=bool(msg.get("force",False)))
+            owner=None
+            if msg.get("force"):
+                if (msg.get("mode")!="system" or not self.manual_takeover or msg.get("startup")
+                        or not b.WINDOWS or self.system):
+                    raise ValueError("请先在端口设置中允许本次手动接管")
+                owner=self._system_proxy_owner()
+                if not owner or owner=="PAC" or owner!=msg.get("expectedOwner"):
+                    raise ValueError("系统代理已变化，请重新确认")
+            try: await self.start(msg["mode"],d,expected_owner=owner)
             except Exception:
                 if msg.get("changed") and self.core: await self.stop()
                 if running and not self.core and previous=="follow" and b.MAC_APP and msg["mode"]=="tun":
@@ -1020,26 +983,25 @@ class Service:
             return
         if op=="takeover":
             if not b.WINDOWS: raise RuntimeError("当前平台不支持自动关闭原代理内核")
+            if msg.get("startup") or not self.manual_takeover:
+                raise ValueError("请在端口设置中允许本次手动接管，并确认目标应用")
             self._occ_cache=None
-            occ=self._port_occupant(refresh=True)
-            sys_snap=None
-            try: sys_snap=inherit.read_system()
-            except OSError: pass
-            sys_port=inherit.system_port(sys_snap) if sys_snap else None
-            target_port=int(msg.get("port") or (occ["port"] if occ else 0) or sys_port or self.port_target or d["port"] or 7890)
+            target_port=int(msg.get("port") or 0)
             if not 1<=target_port<=65535 or target_port==self.management_port:
                 raise ValueError("目标接管端口无效")
             mode=msg.get("mode","system")
             if mode not in ("system","local"): raise ValueError("接管入口仅支持系统代理或本地代理")
-            if mode=="system" and sys_snap and sys_snap[2]:
-                raise RuntimeError("检测到系统 PAC 自动配置，请先关闭 PAC 后再接管系统代理")
+            sys_snap=inherit.read_system()
+            owner=sys_snap[0].strip()
+            if (sys_snap[2] or (sys_snap[3] and not owner) or self.system
+                    or owner!=msg.get("expectedOwner") or (owner and
+                    (mode!="system" or inherit.system_port(sys_snap)!=target_port))):
+                raise RuntimeError("系统代理已变化或不属于目标端口，请重新确认")
             live=takeover.inspect_port(target_port,exclude_pids=self._own_pids())
-            if live and not live["stoppable"]:
-                raise RuntimeError(live["reason"] or f"端口 {target_port} 被非已知代理进程占用，无法自动关闭")
-            expected=msg.get("expectedApp")
-            if expected and (not live or expected!=live["app"]):
+            if (not live or not live["stoppable"] or not live["pids"]
+                    or live["app"]!=msg.get("expectedApp") or live["pids"]!=msg.get("expectedPids")):
                 raise RuntimeError("端口占用已变化，请重新确认接管")
-            app_hint=live["app"] if live else (occ["app"] if occ else "")
+            app_hint=live["app"]
             # Prune stale loopback nodes pointing to target_port (e.g. previously imported
             # "系统继承 · 127.0.0.1:7890"), which would otherwise block port 7890 and loop back.
             stale_loopbacks=[
@@ -1065,8 +1027,6 @@ class Service:
                     if app_hint:
                         matched=[c for c in pub_items if app_hint.lower() in c["app"].lower() and c["count"]>0]
                         if matched: chosen=max(matched,key=lambda c:c["count"])
-                    if not chosen and pub_items:
-                        chosen=max(pub_items,key=lambda c:c["count"])
                     if chosen and chosen["id"] in sec_map:
                         raw,_=await aio.to_thread(migrate.read_candidate,sec_map[chosen["id"]])
                         parsed,_=nodes.parse_report(raw)
@@ -1083,32 +1043,29 @@ class Service:
             previous_mode=self.mode
             was_running=bool(self.core)
             await self.stop()
-            stopped={"ok":True,"port":target_port,"app":"","stopped":[]}
-            if live and live["stoppable"]:
-                try:
-                    stopped=await aio.to_thread(takeover.stop_occupant,target_port,self._own_pids(),expected_app=live["app"])
-                except Exception:
-                    if was_running:
-                        try: await self.start(previous_mode,self.data)
-                        except Exception: pass
-                    raise
+            try:
+                if inherit.read_system()!=sys_snap:
+                    raise RuntimeError("系统代理已变化，请重新确认")
+                stopped=await aio.to_thread(takeover.stop_occupant,target_port,self._own_pids(),
+                                            expected_app=live["app"],expected_pids=live["pids"])
+            except Exception:
+                if was_running:
+                    try: await self.start(previous_mode,self.data)
+                    except Exception: pass
+                raise
             d["port"]=target_port
-            if d.get("portMode")=="fixed":
-                d["portMode"]="inherit"
-            self.ports.remember(target_port,target_port)
+            if d.get("portMode")=="inherit":
+                d["portMode"]="auto"
+            self._occ_cache=None
+            await self.start(mode,d,expected_owner=owner,claimed=target_port)
             self.data=d
             b.save(d)
-            self._occ_cache=None
-            await self.start(mode,d,force=True,clean_restore=True)
             procs="、".join(stopped["stopped"])
             app_name=stopped["app"] or app_hint or imported_app or "原代理"
             extra=f"，并自动导入 {imported_count} 个节点" if imported_count else ""
-            if procs:
-                self.log(f"已关闭 {app_name}（{procs}）并彻底接管 127.0.0.1:{self.port}{extra}")
-            elif imported_count:
-                self.log(f"已从 {imported_app} 自动导入 {imported_count} 个节点并接管 127.0.0.1:{self.port}")
-            else:
-                self.log(f"已无缝接管系统代理 127.0.0.1:{self.port}")
+            prefix=f"已关闭 {app_name}（{procs}），" if procs else ""
+            entry="系统代理" if self.system else "本地代理"
+            self.log(f"{prefix}{entry}已启动 127.0.0.1:{self.port}{extra}")
             if imported_count and d["nodes"] and not self.testing:
                 self.queue_speed()
             return
@@ -1144,7 +1101,7 @@ class Service:
                     d["selected"]=next((i for i in compat if not nodes.is_info_node(d["nodes"][i])),compat[0])
             if not self.core: cores.validate(engine,self.config("local",d)[0])
             await self.commit(d,mode=self.mode if self.core else None)
-            self.delays.clear()
+            self.clear_probes()
             self.node_stats.clear()
             self.next_test=0
             suffix=f"（可用 {len(d['nodes'])-skipped_rust} / {len(d['nodes'])}，已自动跳过 {skipped_rust} 个暂不兼容节点）" if skipped_rust else ""
@@ -1292,7 +1249,7 @@ class Service:
                 self.theme=parsed["theme"]
                 self._save_appearance()
             await self.commit(d,reload=bool(self.core))
-            self.delays.clear()
+            self.clear_probes()
             self.log("已从备份恢复配置并生效")
             return
         if op=="select":
@@ -1464,7 +1421,7 @@ class Service:
                 else:
                     reindexed.append(raw_ln)
             d["lines"]="\n".join(reindexed)
-            self.delays.clear()
+            self.clear_probes()
             self.node_stats.clear()
         elif op=="channel":
             act=msg.get("action","update")
@@ -1692,6 +1649,8 @@ class Service:
                 raise ValueError(f"固定端口 {port} 已被占用，请更换端口或选择自动避让")
             reload=changed or d["automatic"]!=self.data["automatic"] or d["autoFast"]!=self.data.get("autoFast",False) or d["fallback"]!=self.data.get("fallback",True) or bool(self.guard and d["target"]!=self.data["target"])
             await self.commit(d,mode=self.mode if self.core and changed else None,reload=reload)
+            if b.WINDOWS and msg.get("portOnly") and "manualTakeover" in msg:
+                self.manual_takeover=msg["manualTakeover"] is True
             if not self.core: self.port_target=port
             self.log("设置已保存")
             return
@@ -1756,8 +1715,9 @@ class Service:
             except OSError:
                 self.log("无法确认系统代理状态，请手动启动","error")
                 return
-            if raw or pac or automatic:
-                self.log("已保留现有系统代理，请手动选择是否接管")
+            target=self.ports.last if self.data["portMode"]=="inherit" and self.ports.last else self.data["port"]
+            if raw or pac or automatic or inherit._port_in_use(target):
+                self.log("已保留现有代理或端口，未自动启用系统代理")
                 return
         await self.execute(dict(cmd="start",mode=mode))
 
@@ -1787,7 +1747,6 @@ class Service:
                             self.log("检测到系统代理变更，正在刷新")
                             await self.execute(dict(cmd="start",mode="follow",changed=True))
                     except OSError: self.log("暂时无法读取系统代理","error")
-                await self.reclaim_port(now)
                 if self.data["auto"] and not self.testing and now>=self.next_test and self.data["nodes"]:
                     self.queue_speed(region=self.data["speedRegion"])
                 if now>=self.next_refresh:

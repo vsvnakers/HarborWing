@@ -512,7 +512,9 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
              patch.object(b, "refresh"):
             with self.assertRaises(b.ProxyOccupied):
                 b.system_on(17992, force=False)
-            b.system_on(17992, force=True)
+            with self.assertRaises(b.ProxyOccupied):
+                b.system_on(17992, force=True, expected_owner="127.0.0.1:7891")
+            b.system_on(17992, force=True, expected_owner="127.0.0.1:7890")
             self.assertEqual(db["ProxyServer"][0], "127.0.0.1:17992")
             b.restore()
             self.assertEqual(db, initial)

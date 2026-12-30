@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 from urllib import request, parse
+from urllib.error import HTTPError
 import shutil
 from filters import parse_rules, compile_rules, compile_channels
 WINDOWS=os.name=="nt"
@@ -144,12 +145,13 @@ class ProxyOccupied(RuntimeError):
     """Another application owns the user proxy or PAC."""
 
 
-def system_on(port, force=False, clean_restore=False, bypass=None):
+def system_on(port, force=False, clean_restore=False, bypass=None, *, expected_owner=None):
     if MAC_APP: return mac_platform.system_on(port,BACKUP,bypass)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         if BACKUP.exists(): raise RuntimeError("请先恢复上次的系统代理")
         if (read(k,"AutoConfigURL") or [""])[0]: raise ProxyOccupied("检测到 PAC，请先自行处理自动配置")
-        if not force and (read(k,"ProxyEnable") or [0])[0] and str((read(k,"ProxyServer") or [""])[0]).strip():
+        owner=str((read(k,"ProxyServer") or [""])[0]).strip() if (read(k,"ProxyEnable") or [0])[0] else ""
+        if owner and (not force or owner!=expected_owner):
             raise ProxyOccupied("检测到其他代理正在使用系统代理，未覆盖。请先关闭原软件的“系统代理”，或使用“跟随系统”模式。")
         new={"ProxyServer":[f"127.0.0.1:{port}",winreg.REG_SZ],"ProxyEnable":[1,winreg.REG_DWORD]}
         if bypass:
@@ -475,7 +477,19 @@ class Core:
             self.job=None
         if hasattr(self,"folder"): self.folder.cleanup()
 
-    async def delay(self,index,target):
+    async def probe_delay(self,index,target):
         path=f"proxies/N{index}/delay?"+parse.urlencode({"url":target,"timeout":5000})
-        try: return (await aio.to_thread(self.call,path,7))["delay"]
-        except (OSError,KeyError,ValueError): return None
+        try:
+            ms=(await aio.to_thread(self.call,path,7))["delay"]
+            if type(ms) is int and ms>0: return ms,""
+        except HTTPError as exc:
+            # The controller reports test timeouts as 504. A 503 is ambiguous.
+            exc.close()
+            return None,"timeout" if exc.code==504 else "failed"
+        except (OSError,KeyError,ValueError,TypeError):
+            pass
+        return None,"failed"
+
+    async def delay(self,index,target):
+        ms,_=await self.probe_delay(index,target)
+        return ms

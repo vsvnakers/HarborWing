@@ -39,9 +39,8 @@ const glyphs={
  clinic:'M12 2a10 10 0 1 0 10 10M12 6v6l4 2M19 2v6m-3-3h6'
 };
 function icon(n,w=19){return '<svg aria-hidden="true" viewBox="0 0 24 24" width="'+w+'" height="'+w+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="'+glyphs[n]+'"/></svg>'}
-function signalBars(d){
+function signalBars(d,cls){
  const lvl=d>0?(d<120?3:d<280?2:1):0;
- const cls=d>0?(d<120?'fast':d<280?'mid':'slow'):d===-1?'slow':'idle';
  return '<svg class="sig-svg '+cls+'" aria-hidden="true" viewBox="0 0 14 12" width="14" height="12">'
   +'<rect x="1" y="8" width="2.6" height="4" rx="1" class="'+(lvl>=1?'lit':'')+'"/>'
   +'<rect x="5.7" y="4.5" width="2.6" height="7.5" rx="1" class="'+(lvl>=2?'lit':'')+'"/>'

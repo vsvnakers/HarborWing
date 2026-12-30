@@ -4,7 +4,8 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
 
 import bridge as b
 import cores
@@ -22,9 +23,9 @@ class Probe:
         self.pool = cfg["proxies"]
         self.started.set()
 
-    async def delay(self, slot, target):
+    async def probe_delay(self, slot, target):
         await self.release.wait()
-        return 20 + slot
+        return 20 + slot, ""
 
     async def stop(self):
         self.closed = True
@@ -51,10 +52,9 @@ class Usability(unittest.IsolatedAsyncioTestCase):
             for i, name in enumerate(["日本 1", "香港 1", "日本 2"])
         ]
 
-    def test_port_restart_and_reclaim(self):
+    def test_port_history_only_reuses_our_listener(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as other:
-                # Reclaim requires both protocols to be free after closing other.
                 other.bind(("127.0.0.1", b.freeport()))
                 if kind == socket.SOCK_STREAM:
                     other.listen()
@@ -62,19 +62,20 @@ class Usability(unittest.IsolatedAsyncioTestCase):
                 snap = (f"127.0.0.1:{port}", "", False, False)
                 self.s.data["portMode"] = "inherit"
                 target, alt, original = self.s._plan_port("local", self.s.data, snap)
-                self.assertEqual((target, original), (port, port))
+                self.assertEqual(original, port)
+                self.assertEqual(target, self.s.ports.last or 7890)
                 self.assertNotEqual(port, alt)
                 self.s.ports.remember(original, alt)
                 history = inherit.PortHistory()
-                self.assertEqual(history.choose("inherit", 7890, set()), (port, alt))
+                self.assertEqual(history.choose("inherit", 7890, set()), (alt, alt))
                 with self.assertRaises(ValueError):
                     history.choose("fixed", port, set())
-            self.assertEqual(history.choose("inherit", 7890, set()), (port, port))
+            self.assertEqual(history.choose("inherit", 7890, set()), (alt, alt))
             self.assertNotEqual(self.s._plan_port("follow", self.s.data, snap)[1], port)
             self.assertEqual(history.choose("fixed", port, set()), (port, port))
 
     @unittest.skipUnless(cores.rust_binary() and not b.RUST_ONLY, "needs both cores")
-    async def test_live_mihomo_restart_and_handoff(self):
+    async def test_live_mihomo_restart_keeps_other_port_free(self):
         try:
             b.binary()
         except RuntimeError:
@@ -105,49 +106,47 @@ class Usability(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.s.start("local", dict(d, portMode="fixed", port=original))
         self.assertEqual(self.s.port, alternate)
-        await self.s.reclaim_port(1)
-        self.assertIsNone(self.s.free_since)
         before = self.s.core
         r, w = await aio.open_connection("127.0.0.1", alternate)
         self.addCleanup(w.close)
         await other.stop()
         source.return_value = ("", "", False, False)
-        await self.s.reclaim_port(5)
-        await self.s.reclaim_port(7)
-        self.assertIsNone(self.s.reclaimed)
-        await self.s.reclaim_port(9)
-        self.assertIsNotNone(self.s.reclaimed)
         self.assertIs(self.s.core, before)
-        self.assertEqual(self.events[-1]["port"], original)
-        self.assertEqual(self.events[-1]["backupPort"], alternate)
-        r2, w2 = await aio.open_connection("127.0.0.1", original)
-        for reader, writer in [(r, w), (r2, w2)]:
-            writer.write(b"\x05\x01\x00")
-            await writer.drain()
-            self.assertEqual(await aio.wait_for(reader.readexactly(2), 2), b"\x05\x00")
-            writer.close()
-            await writer.wait_closed()
+        w.write(b"\x05\x01\x00")
+        await w.drain()
+        self.assertEqual(await aio.wait_for(r.readexactly(2), 2), b"\x05\x00")
+        w.close()
+        await w.wait_closed()
         await self.s.action(dict(cmd="settings", port=d["port"], portMode="inherit",
             target=d["target"], auto=False, automatic=False, retryPort=True))
-        self.assertEqual(self.s.port, original)
-        _, writer = await aio.open_connection("127.0.0.1", original)
-        writer.close()
-        await writer.wait_closed()
+        self.assertEqual(self.s.port, alternate)
+        self.assertFalse(inherit._port_in_use(original))
 
-    async def test_reclaim_never_binds_a_configured_upstream(self):
-        target = b.freeport()
-        snap = (f"127.0.0.1:{target}", "", False, False)
-        self.s.core = Probe()
-        self.s.port = b.freeport()
-        self.s.data.update(portMode="inherit")
-        self.s.ports.remember(target, self.s.port)
-        self.s.port_target = target
-        self.s.snapshot = snap
-        with patch.object(inherit, "read_system", return_value=snap):
-            for now in range(0, 12, 2):
-                await self.s.reclaim_port(now)
-        self.assertIsNone(self.s.reclaimed)
-        self.assertIsNone(self.s.free_since)
+    def test_crash_recovery_defers_to_an_active_port_owner(self):
+        backup = b.HOME / "test-backup.json"
+        backup.touch()
+        with patch.object(b, "BACKUP", backup), patch.object(b, "restore") as restore, \
+             patch.object(inherit, "read_system", return_value=("127.0.0.1:7890", "", False, False)), \
+             patch.object(inherit, "_port_in_use", return_value=True) as busy:
+            self.s._auto_recover_stale_backup()
+            restore.assert_not_called()
+            self.assertTrue(backup.exists())
+            busy.return_value = False
+            self.s._auto_recover_stale_backup()
+            restore.assert_called_once()
+
+    def test_idle_system_endpoints_are_reserved_even_when_not_listening(self):
+        snap = ("http=localhost:8881;https=127.0.0.1:8882", "", False, False)
+        self.s.ports.remember(8881, 8882)
+        with patch.object(inherit, "_port_in_use", return_value=False):
+            for strategy in ("auto", "inherit"):
+                data = dict(self.s.data, port=8881, portMode=strategy)
+                self.assertNotIn(self.s._plan_port("local", data, snap)[1], {8881, 8882})
+            with self.assertRaises(ValueError):
+                self.s._plan_port("local", dict(data, portMode="fixed"), snap)
+            self.s.ports.remember(8881, 8883)
+            self.s.data["nodes"][0].update(server="localhost", port=8883)
+            self.assertNotEqual(self.s._plan_port("local", data, snap)[1], 8883)
 
     async def test_import_split_and_preserve_bypass(self):
         snap = ("http=localhost:8881;https=127.0.0.1:8882;socks=localhost:8883", "*.example.org;<local>;*video-demo*", False, False)
@@ -175,6 +174,43 @@ class Usability(unittest.IsolatedAsyncioTestCase):
         await aio.wait_for(probe.started.wait(), 2)
         return probe, self.s.speed_task
 
+    async def test_transient_probe_retries_same_slot_and_counts_once(self):
+        probe = Probe()
+        probe.probe_delay = AsyncMock(side_effect=[(None, "connect"), (1280, "")])
+        self.s.probe_issues[2] = "timeout"
+        with patch.object(cores, "create", return_value=probe):
+            await self.s.speed(indices=[2])
+        self.assertEqual([call.args for call in probe.probe_delay.await_args_list],
+                         [(0, self.s.data["target"])] * 2)
+        self.assertEqual(self.s.delays, {2: 1280})
+        self.assertEqual(self.s.probe_issues, {})
+        self.assertEqual(self.s.node_stats.summary(2)["total"], 1)
+        self.assertEqual(self.s.speed_done, 1)
+
+    async def test_probe_failures_and_unsupported_are_distinct(self):
+        probe = Probe()
+        probe.probe_delay = AsyncMock(side_effect=[(None, "timeout"), (None, "http_403")])
+        self.s.data["engine"] = "rust"
+        self.s.data["nodes"][1]["skip-cert-verify"] = True
+        with patch.object(cores, "create", return_value=probe):
+            await self.s.speed()
+        self.assertEqual(probe.probe_delay.await_count, 2)
+        self.assertEqual(self.s.probe_issues, {0: "timeout", 1: "unsupported", 2: "http_403"})
+        self.assertEqual(self.s.speed_done, 3)
+        self.assertIsNone(self.s.node_stats.summary(1))
+        self.assertEqual(self.events[-1]["probeIssues"], self.s.probe_issues)
+        self.assertEqual(len([m for m in self.events if m["event"] == "delay"]), 3)
+        await self.s.commit(dict(self.s.data, target="https://probe.example/"))
+        self.assertFalse(self.s.delays or self.s.probe_issues)
+
+    async def test_controller_timeout_is_not_a_generic_failure(self):
+        core = b.Core()
+        for status, reason in [(504, "timeout"), (503, "failed")]:
+            with patch.object(core, "call", side_effect=HTTPError("", status, "", {}, None)):
+                self.assertEqual(await core.probe_delay(0, "https://probe.example/"), (None, reason))
+        with patch.object(core, "call", return_value={"delay": 1400}):
+            self.assertEqual(await core.delay(0, "https://probe.example/"), 1400)
+
     async def test_manual_switch_while_probe_waits(self):
         probe, task = await self.begin(indices=[2])
         with patch.object(cores, "create", return_value=Probe()), \
@@ -192,8 +228,9 @@ class Usability(unittest.IsolatedAsyncioTestCase):
             finally:
                 await self.s.shutdown()
 
-    @unittest.skipUnless(b.WINDOWS, "Windows ownership guard")
-    async def test_takeover_confirmation_is_scoped_to_restored_owner(self):
+    async def test_manual_consent_never_renews_on_restart(self):
+        self.enterContext(patch.object(b, "WINDOWS", True))
+        self.enterContext(patch.object(inherit, "_port_in_use", return_value=False))
         with patch.object(cores, "create", side_effect=lambda _: Probe()), \
              patch.object(service.apphost, "sync_active_port"), \
              patch.object(service.apphost, "on_service_stop"), \
@@ -201,9 +238,17 @@ class Usability(unittest.IsolatedAsyncioTestCase):
              patch.object(b, "system_on") as apply, patch.object(b, "restore"), \
              patch.object(inherit, "read_system", return_value=("127.0.0.1:17890", "", False, False)) as read:
             try:
-                await self.s.start("system", self.s.data, force=True)
-                await self.s.start("system", self.s.data)
+                command = dict(cmd="start", mode="system", force=True, expectedOwner=read.return_value[0])
+                with self.assertRaises(ValueError):
+                    await self.s.action(command)
+                self.s.manual_takeover = True
+                with self.assertRaises(ValueError):
+                    await self.s.action(dict(command, expectedOwner="127.0.0.1:17891"))
+                apply.assert_not_called()
+                await self.s.action(command)
                 self.assertTrue(apply.call_args.kwargs["force"])
+                await self.s.start("system", self.s.data)
+                self.assertFalse(apply.call_args.kwargs["force"])
                 read.return_value = ("127.0.0.1:17891", "", False, False)
                 apply.side_effect = b.ProxyOccupied("changed")
                 await self.s.start("system", self.s.data)

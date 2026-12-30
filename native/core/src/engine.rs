@@ -247,10 +247,13 @@ impl Core {
                         upstream::probe(&c, i, msg["url"].as_str().unwrap_or("")),
                     )
                     .await;
-                    respond(if matches!(result, Ok(Ok(()))) {
-                        json!(now.elapsed().as_millis().max(1) as u64)
-                    } else {
-                        Value::Null
+                    // Keep the numeric/null contract for existing hosts and health checks.
+                    let detail = msg["detail"] == true;
+                    respond(match result {
+                        Ok(Ok(())) => json!(now.elapsed().as_millis().max(1) as u64),
+                        Ok(Err(issue)) if detail => json!({"issue": issue}),
+                        Err(_) if detail => json!({"issue": "timeout"}),
+                        _ => Value::Null,
                     });
                 });
             }

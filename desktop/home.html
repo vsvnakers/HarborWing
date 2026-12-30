@@ -155,7 +155,7 @@
 <p>此开关仅控制本机 TCP / UDP 监听。TUN 内部仍会处理 DNS。请在应用中单独指定此解析器。Fake-IP 需配合本内核转发，普通模式会向系统解析器查询域名。</p>
 </section></article><article><h3 data-i18n="set_net">网络与自动化</h3><p data-i18n="set_net_desc">设置保存在当前用户账户下。运行中修改网络参数可能重连。</p>
 <div class="row wrap"><button data-do="portDialog" class="bare" data-i18n="ports_title">端口与启动</button><span class="small" id="launchSummary"></span></div>
-<div class="field"><label for="portMode" data-i18n="set_port_mode">端口策略</label><select id="portMode"><option value="auto" data-i18n="pm_auto">自动避让</option><option value="inherit" data-i18n="pm_inherit">继承系统端口</option><option value="fixed" data-i18n="pm_fixed">固定端口</option></select></div>
+<div class="field"><label for="portMode" data-i18n="set_port_mode">端口策略</label><select id="portMode"><option value="auto" data-i18n="pm_auto">自动避让</option><option value="inherit" data-i18n="pm_inherit">复用上次本地端口</option><option value="fixed" data-i18n="pm_fixed">固定端口</option></select></div>
 <div class="row wrap"><span class="small" id="portHint"></span><button class="bare" data-do="retryPort" id="retryPort">重新尝试</button></div>
 <div class="field"><label for="port" data-i18n="set_port">首选 / 备用端口</label><input id="port" type="number" min="1" max="65535"></div>
 <div class="field"><label for="target" data-i18n="set_target">HTTPS 测速地址</label><input id="target" type="url"></div>

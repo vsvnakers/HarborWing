@@ -187,6 +187,9 @@ class RustProxy(unittest.IsolatedAsyncioTestCase):
         await self.start(pool=nodes.parse(f"http://127.0.0.1:{port}")[0])
         self.assertIsNone(await self.core.delay(0,"https://probe.example/"))
         self.assertEqual(self.seen,[bytes([22])])
+        self.assertEqual(await self.core.probe_delay(0,"https://probe.example/"),(None,"tls"))
+        self.assertEqual(await self.core.probe_delay(0,"http://probe.example/"),(None,"target"))
+        self.assertEqual(self.seen,[bytes([22])]*2)
 
     async def test_malformed_or_recursive(self):
         await self.start()

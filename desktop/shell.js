@@ -416,8 +416,10 @@ function updateHeroDelay(){
  const d=show?state.delays[active]:undefined;
  if(!show||!(d>0||d===-1)){el.hidden=true;return;}
  el.hidden=false;
- el.className='hero-delay '+(d>0?(d<120?'fast':d<280?'mid':'slow'):'slow');
- el.textContent=d>0?(d+' ms'):'超时';
+ const result=probeView(active);
+ el.className='hero-delay '+result.tone;
+ el.textContent=result.text;
+ el.title=result.title;
 }
 function drawPolicyBar(){
  const bar=$('policyBar'),hint=$('policyHint');if(!bar)return;
@@ -490,7 +492,7 @@ function syncTrayState(){
  const nodeLabel=s.mode==='follow'?(s.upstream||(getLang()==='en'?'Follow System':'跟随系统')):(s.default==='PROXY'?(node?.name||''):actTitle(s.default));
  const ranked=(s.nodes||[]).map((n,i)=>{
   const rawD=s.delays?.[i];
-  const delay=rawD>0?Math.round(rawD):(rawD===-1?0:-1);
+  const delay=rawD>0?Math.round(rawD):(rawD===-1&&s.probeIssues?.[i]!=='unsupported'?0:-1);
   return {i,name:n.name||'',delay,active:i===s.active&&s.running&&s.mode!=='follow'&&s.default==='PROXY',pinned:!!n.pinned};
  }).sort((a,b)=>{
   if(a.active!==b.active)return a.active?-1:1;
@@ -621,7 +623,7 @@ function render(){
  $('online').textContent=(s.running?t('hero_on'):t('hero_off'))+' · '+(rust?'Rust':'Mihomo');
  $('home').classList.toggle('off',!s.running);
  $('active').textContent=follow?modeTitle('follow'):s.default==='PROXY'?(node?.name||(getLang()==='en'?'Select a node':'请选择节点')):actTitle(s.default);
- $('route').textContent=s.backupPort?'已自动接回 '+s.port+' · 保留备用入口 '+s.backupPort:follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):modeDesc('follow')):modeTitle(s.mode)+'   /   '+(s.health||(getLang()==='en'?'Rule Routing':'按规则分流'))+(s.portShifted?((getLang()==='en'?' · Shifted port ':' · 自动避让端口 ')+s.port):'');
+ $('route').textContent=follow?(s.upstream?'已继承上游 · '+s.upstream+(s.bypassCount?'（含 '+s.bypassCount+' 条例外直连）':'')+(s.portShifted?' · 避免端口冲突自动使用 '+s.port:''):modeDesc('follow')):modeTitle(s.mode)+'   /   '+(s.health||(getLang()==='en'?'Rule Routing':'按规则分流'))+(s.portShifted?((getLang()==='en'?' · Shifted port ':' · 自动避让端口 ')+s.port):'');
  $('route').title=$('route').textContent;
  $('local').innerHTML=icon('settings',15)+'127.0.0.1:'+(s.port||s.preferredPort||7890);
  $('local').title=t('ports_title');
@@ -634,7 +636,7 @@ function render(){
  $('launchSummary').textContent=t('ports_start')+' · '+t('ports_'+(s.startupMode||'manual'));
  $('modeBtn').innerHTML=icon('change',16)+t('hero_mode');
  const occ=s.portOccupant;
- const showTakeover=!!(occ&&occ.stoppable&&(s.portShifted||follow||(!s.running&&s.systemProxyOwner)));
+ const showTakeover=!!(s.manualTakeover&&!(s.running&&s.mode==='system')&&occ&&occ.stoppable&&(s.portShifted||follow||(!s.running&&s.systemProxyOwner)));
  if($('takeoverBtn')){
   $('takeoverBtn').hidden=!showTakeover;
   $('takeoverBtn').innerHTML=icon('shield',15)+t('hero_takeover',{port:occ?occ.port:''});
@@ -810,11 +812,10 @@ function portHint(){
  const mode=$('portMode').value||'auto';
  const parts=state.running?[t('ports_active')+' '+state.port]:[];
  if(mode==='inherit')parts.push(t('ports_original')+' '+(state.inheritedPort||t('ports_unknown')));
- if(state.backupPort)parts.push(t('ports_backup')+' '+state.backupPort);
- else if(state.portShifted)parts.push(t('ports_target')+' '+state.portTarget);
+ if(state.portShifted)parts.push(t('ports_target')+' '+state.portTarget);
  parts.push(t('ports_'+mode+'_tip'));
  $('portHint').textContent=parts.join(' · ');
- $('retryPort').hidden=!state.running||!!state.backupPort||(!state.portShifted&&mode!=='inherit');
+ $('retryPort').hidden=!state.running||(!state.portShifted&&mode!=='inherit');
  $('retryPort').disabled=state.busy||settingsDirty;
  $('retryPort').textContent=t('ports_retry');
  $('retryPort').title=settingsDirty?t('ports_busy'):t('ports_retry');
@@ -832,6 +833,7 @@ function openPortDialog(){
    +'<div id="portError" role="alert" hidden></div>'
    +'<label for="editPolicy">'+t('set_port_mode')+'</label><select id="editPolicy">'+options(['auto','fixed','inherit'],'pm_')+'</select><p class="small" id="policyHelp"></p>'
    +'<label for="editStartup">'+t('ports_start')+'</label><select id="editStartup">'+options(choices,'ports_')+'</select><p class="small" id="startupHelp"></p>'
+   +(state.platform?.windows?'<label class="manual-permission"><input id="manualTakeover" type="checkbox"'+(state.manualTakeover?' checked':'')+'>'+t('proxy_allow')+'</label><p class="small">'+t('proxy_guard')+'</p>':'')
    +(state.running?'<p class="small">'+t('ports_reconnect')+'</p>':'')
    +'<div class="row wrap">'+btn('dismiss',t('ports_cancel'),'right')+btn('portSave',t('ports_apply'),'primary')+'</div></div>');
  $('editPort').value=state.preferredPort||7890;
@@ -865,10 +867,18 @@ function regionChoices(){
  el.replaceChildren(new Option('全部地区',''),...choices.map(([code,label])=>new Option(label,code)));
  el.value=value;
 }
-function delayClass(d){
- return 'delay-pill '+(d>0?(d<120?'fast':d<280?'mid':'slow'):d===-1?'slow':'');
+function probeView(i){
+ const d=state.delays[i],issue=state.probeIssues?.[i];
+ if(d>0)return {tone:'ok',text:d+' ms',title:t('probe_ok')};
+ if(d!==-1)return {tone:'idle',text:'',title:''};
+ if(issue==='unsupported')return {tone:'idle',text:t('probe_skipped'),title:t('probe_unsupported')};
+ const code=/^http_([1-5]\d{2})$/.exec(issue)?.[1];
+ const label={timeout:'nodes_timeout',connect:'probe_connect',tls:'probe_tls'}[issue];
+ const text=code?'HTTP '+code:t(label||'probe_fail');
+ const detail={response:'probe_response',target:'probe_target',cooldown:'probe_cooldown',timeout:'probe_limit'}[issue];
+ const reason=code?t('probe_http',{code}):detail?t(detail):text;
+ return {tone:code||issue==='tls'?'warn':'failed',text,title:reason+' · '+t('probe_hint')};
 }
-function delayText(d){return d>0?d+' ms':d===-1?t('nodes_timeout'):''}
 function protoClass(t){
  const k=String(t||'').toLowerCase();
  if(k==='vless'||k==='anytls')return 'proto-vless';
@@ -895,16 +905,31 @@ function drawRegionChips(){
  const chips=[['',t('nodes_all'),state.nodes.length,'🌐'],...regs.map(r=>[r.code,regionLabel(r.code),r.indices.length,regionFlags[r.code]||''])];
  wrap.innerHTML=chips.map(([code,label,cnt,flag])=>'<button type="button" role="tab" aria-selected="'+(cur===code)+'" class="region-chip '+(cur===code?'active':'')+'" data-do="pickRegion" data-arg="'+esc(code)+'">'+(flag?'<span class="r-flag">'+flag+'</span>':'')+'<span>'+esc(label)+'</span><em>'+cnt+'</em></button>').join('');
 }
+function probeRate(h){
+ if(!h?.total)return '';
+ return '<span title="'+esc(t('probe_rate',h))+'" class="delay-pill stab-pill '+(h.loss===0?'ok':'warn')+'">'+(100-h.loss)+'%</span>';
+}
 function updateDelay(m){
  state.delays[m.index]=m.delay;
+ state.probeIssues??={};
+ if(m.issue)state.probeIssues[m.index]=m.issue;
+ else delete state.probeIssues[m.index];
+ if(m.health)state.nodeHealth[m.index]=m.health;
  state.speedDone=m.speedDone;
  if(m.index===state.active)updateHeroDelay();
  updateProbeBar();
  if(page!=='nodes')return;
  const pill=$('nodeDelay'+m.index);
- if(pill){pill.textContent=delayText(m.delay);pill.className=delayClass(m.delay)}
+ const result=probeView(m.index);
+ if(pill){pill.textContent=result.text;pill.className='delay-pill '+result.tone;pill.title=result.title}
  const sig=$('nodeSig'+m.index);
- if(sig)sig.innerHTML=signalBars(m.delay);
+ if(sig){
+  sig.innerHTML=signalBars(m.delay,result.tone);
+  if(m.health){
+   sig.parentElement.querySelector('.stab-pill')?.remove();
+   sig.insertAdjacentHTML('beforebegin',probeRate(m.health));
+  }
+ }
  $('nodeCount').textContent=progressText();
 }
 function progressText(){
@@ -973,19 +998,15 @@ function drawNodes(){
  grid.innerHTML=list.map(n=>{
     const selected=activeCh?(!!activeCh.enabled&&activeCh.exit==='N'+n.i):(n.i===state.active&&state.mode!=='follow'&&state.running&&state.default==='PROXY');
     const h=(state.nodeHealth||{})[String(n.i)];
-    let stab='';
-    if(h&&h.total>0){
-      const sCls=h.loss===0?'fast':(h.loss<=30?'mid':'slow');
-      const sTxt=h.loss===0?'100%':(h.loss<=30?(100-h.loss)+'%':h.loss+'%');
-      stab='<span class="delay-pill stab-pill '+sCls+'">'+sTxt+'</span>';
-    }
+    const result=probeView(n.i);
+    const stab=probeRate(h);
     const testButton='<button type="button" class="probe" data-do="testOne" data-i="'+n.i+'" aria-label="'+esc(t('nodes_probe_one'))+'"'+(state.testing?' disabled':'')+'>'+icon('bolt',16)+'</button>';
     const pinTitle=n.pinned?t('nodes_unpin'):t('nodes_pin');
     const tools='<span class="node-tools"><button type="button" class="mini-icon '+(n.pinned?'pinned':'')+'" data-do="pin" data-i="'+n.i+'" title="'+esc(pinTitle)+'" aria-label="'+esc(pinTitle)+'">'+icon('star',14)+'</button><button type="button" class="mini-icon" data-do="rename" data-i="'+n.i+'" title="'+esc(t('nodes_rename'))+'" aria-label="'+esc(t('nodes_rename'))+'">'+icon('edit',14)+'</button><button type="button" class="mini-icon danger" data-do="remove" data-i="'+n.i+'" title="'+esc(t('nodes_remove'))+'" aria-label="'+esc(t('nodes_remove'))+'">'+icon('trash',14)+'</button></span>';
     const showRustWarn=(state.engine==='rust'||state.rustOnly)&&n.rustIssue;
     const rustWarn=showRustWarn?('<small class="rust-warning">'+(n.rustIssue.startsWith('Rust')?'':'Rust · ')+esc(n.rustIssue)+'</small>'):'';
     return '<article class="node '+(selected?'selected':'')+(n.pinned?' pinned':'')+'" data-select-node="'+n.i+'" title="'+esc(n.name+' · '+n.server+':'+n.port)+'">'
-      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+(activeCh?t('grp_node_active'):t('nodes_active'))+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d)+'</span><span id="nodeDelay'+n.i+'" class="'+delayClass(n.d)+'">'+delayText(n.d)+'</span>'+testButton+'</span></div>'
+      +'<div class="row node-head"><span class="tag proto-tag '+protoClass(n.type)+'">'+esc(n.type.toUpperCase())+'</span>'+(selected?'<span class="active-badge"><i></i>'+(activeCh?t('grp_node_active'):t('nodes_active'))+'</span>':'')+'<span class="right row probe-results">'+stab+'<span id="nodeSig'+n.i+'" class="sig-wrap">'+signalBars(n.d,result.tone)+'</span><span id="nodeDelay'+n.i+'" class="delay-pill '+result.tone+'" title="'+esc(result.title)+'">'+esc(result.text)+'</span>'+testButton+'</span></div>'
       +'<div class="row node-title-row"><h3 title="'+esc(n.name)+'">'+esc(n.name)+'</h3>'+tools+'</div>'
       +'<div class="node-meta"><span class="small">'+esc(n.server)+':'+n.port+'</span>'+rustWarn+'</div>'
       +'</article>';
@@ -1145,11 +1166,13 @@ function modal(title,html,confirm){
 }
 function openTakeoverDialog(mode='system'){
  const occ=state.portOccupant;
- if(!occ?.stoppable)return toast(t('proxy_changed'),true);
+ const owner=state.systemProxyOwner||'';
+ if(owner)mode='system';
+ if(!state.manualTakeover||!occ?.stoppable||!occ.pids?.length)return toast(t('proxy_changed'),true);
  const importOpt=state.nodes.length?'':'<label class="check"><input type="checkbox" id="tkImport">'+t('proxy_import')+'</label>';
  modal(t('hero_takeover',{port:occ.port}),
    '<p>'+esc(t('proxy_stop',occ))+'</p><p class="small">'+esc(occ.names.join(' · '))+'</p>'+importOpt,
-   ()=>send('takeover',{port:occ.port,expectedApp:occ.app,mode,importNodes:!!$('tkImport')?.checked}));
+   ()=>send('takeover',{port:occ.port,expectedApp:occ.app,expectedPids:occ.pids,expectedOwner:owner,mode,importNodes:!!$('tkImport')?.checked}));
 }
 function choose(mode){
  const start=(extra={})=>send('start',{mode,...extra});
@@ -1160,13 +1183,18 @@ function choose(mode){
      modal(modeTitle(mode),'<p>'+t('proxy_pac')+'</p><div class="row">'+btn('dismiss',t('ok_got'),'right primary')+'</div>');
      return;
    }
+   if(!state.manualTakeover&&(owner||occ?.stoppable)){
+     modal(modeTitle(mode),'<div class="takeover-choice"><p>'+esc(occ?t('proxy_busy',occ):owner)+'</p><p>'+t('proxy_protected')+'</p>'
+       +btn('choose',t('ports_local'),'primary','local')+btn('portDialog',t('ports_title'))+btn('dismiss',t('cancel'),'bare')+'</div>');
+     return;
+   }
    if(occ?.stoppable){
      modal(modeTitle(mode),'<div class="takeover-choice"><p>'+esc(t('proxy_busy',occ))+'</p><p class="small">'+t('proxy_keep')+'</p>'
-       +btn('forceSystemOnly',t('proxy_keep_btn'),'primary')+btn('confirmTakeover',t('proxy_review'))+btn('dismiss',t('cancel'),'bare')+'</div>');
+       +btn('forceSystemOnly',t('proxy_keep_btn'),'primary',esc(owner))+btn('confirmTakeover',t('proxy_review'))+btn('dismiss',t('cancel'),'bare')+'</div>');
      return;
    }
    if(owner){
-     modal(modeTitle(mode),'<p>'+esc(owner)+'</p><p>'+t('proxy_keep')+'</p>',()=>start({force:true}));
+     modal(modeTitle(mode),'<p>'+esc(owner)+'</p><p>'+t('proxy_keep')+'</p>',()=>start({force:true,expectedOwner:owner}));
      return;
    }
  }
@@ -1201,10 +1229,10 @@ function click(op,i){
  case 'portReset':$('editPort').value='7890';validatePortDialog();$('editPort').select();break;
  case 'portSave':
    if(state.busy||!validatePortDialog())break;
-   send('settings',{portOnly:true,port:Number($('editPort').value),portMode:$('editPolicy').value,startupMode:$('editStartup').value});
+   send('settings',{portOnly:true,port:Number($('editPort').value),portMode:$('editPolicy').value,startupMode:$('editStartup').value,manualTakeover:!!$('manualTakeover')?.checked});
    $('modal').close();break;
  case 'takeoverModal':openTakeoverDialog(state.mode==='local'?'local':'system');break;
- case 'forceSystemOnly':$('modal').close();send('start',{mode:'system',force:true});break;
+ case 'forceSystemOnly':$('modal').close();send('start',{mode:'system',force:!!i,expectedOwner:i});break;
  case 'confirmTakeover':openTakeoverDialog('system');break;
  case 'choose':choose(i);break;
  case 'system':case 'tun':choose(state.running&&state.mode===op?'follow':op);break;
@@ -1536,7 +1564,7 @@ document.addEventListener('click',e=>{
   if(b.disabled)return;
   if(b.dataset.page)go(b.dataset.page);
   if(b.dataset.do){
-    const arg=(b.dataset.do==='quickRule'||b.dataset.do==='pickRuleExit'||b.dataset.do==='toggleHostApp')?{action:b.dataset.act,target:b.dataset.target??b.dataset.arg}:(b.dataset.arg??b.dataset.ch??(b.dataset.do==='choose'?b.dataset.i:Number(b.dataset.i)));
+    const arg=(b.dataset.do==='quickRule'||b.dataset.do==='pickRuleExit'||b.dataset.do==='toggleHostApp')?{action:b.dataset.act,target:b.dataset.target??b.dataset.arg}:(b.dataset.arg??b.dataset.ch??(['choose','forceSystemOnly'].includes(b.dataset.do)?b.dataset.i:Number(b.dataset.i)));
     click(b.dataset.do,arg);
   }
   return;
@@ -1635,21 +1663,38 @@ function checkView(){
  channelsCollapsed=false;
  for(const lang of ['zh','en'])for(const theme of ['light','dark']){
    state={...savedAi.state,theme,appearance:{...defaultAppearance(),lang},active:0,mode:'local',
+    running:true,default:'PROXY',delays:{0:1280,1:-1},probeIssues:{1:'unsupported'},
+    nodeHealth:{0:{ok:6,total:10,loss:40},1:{ok:0,total:10,loss:100}},
     nodes:[{name:'HK 01',type:'http'},{name:'JP 01',type:'http'}],
     regions:[{code:'HK',label:'香港',indices:[0]},{code:'JP',label:'日本',indices:[1]}],
     channels:['ai','gemini','openai','claude','copilot'].map(preset=>({preset,id:preset,name:preset,enabled:false,exit:'PROXY'}))};
    activeGroup='ai';applyAppearance();paintTheme();go('nodes');
    const overflow=el=>el.scrollWidth>el.clientWidth+2;
+   const rate=i=>$('nodeDelay'+i).parentElement.querySelector('.stab-pill');
+   if(!$('nodeDelay0').classList.contains('ok')||!$('nodeSig0').querySelector('.ok')||
+      $('nodeDelay1').textContent!==t('probe_skipped')||overflow($('nodeGrid')))throw Error('probe layout '+lang+theme);
+   if(!compactNodes&&(rate(0).textContent!=='60%'||rate(1).textContent!=='0%'))throw Error('probe rate');
+   for(const [issue,label] of [['tls',t('probe_tls')],['http_403','HTTP 403'],['timeout',t('nodes_timeout')],['failed',t('probe_fail')]]){
+     updateDelay({index:0,delay:-1,issue,speedDone:1});
+     if($('nodeDelay0').textContent!==label||$('heroDelay').textContent!==label||overflow($('nodeGrid')))throw Error('probe '+issue);
+   }
+   updateDelay({index:0,delay:1280,health:{ok:7,total:10,loss:30},speedDone:1});
+   if(rate(0).textContent!=='70%')throw Error('probe rate update');
+   if(!$('heroDelay').classList.contains('ok')||state.probeIssues[0]||$('nodeDelay0').title!==t('probe_ok'))throw Error('probe recovery');
+   state.platform={...state.platform,windows:true};state.manualTakeover=false;
    go('home');render();openPortDialog();
+   if(!$('manualTakeover')||$('manualTakeover').checked)throw Error('manual takeover default');
    if(!$('modal').open||overflow($('modal'))||overflow($('modalBody'))||overflow($('scroll')))throw Error('port layout '+lang+theme);
    $('editPort').value='65536';
    if(validatePortDialog())throw Error('port validation');
    click('portReset');
    if($('editPort').value!=='7890'||!validatePortDialog())throw Error('reset port');
    $('modal').close();
-   state.portOccupant={app:'Proxy',port:7890,stoppable:true,names:['Proxy']};
+   state.portOccupant={app:'Proxy',port:7890,stoppable:true,names:['Proxy'],pids:[123]};
    state.systemProxyOwner='127.0.0.1:7890';
    choose('system');
+   if($('modalBody').querySelector('[data-do=forceSystemOnly],[data-do=confirmTakeover]')||!$('modalBody').querySelector('[data-do=portDialog]')||overflow($('modalBody')))throw Error('protected proxy');
+   state.manualTakeover=true;choose('system');
    if(!$('modalBody').querySelector('[data-do=forceSystemOnly]')||overflow($('modalBody')))throw Error('system choices');
    click('confirmTakeover');
    if(!$('modalBody').querySelector('[data-do=ok]')||overflow($('modalBody')))throw Error('takeover confirmation');

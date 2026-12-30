@@ -80,13 +80,14 @@ async def launch(test=False, samples=()):
                 proc.terminate()
                 await proc.wait()
 
+_RUNTIME_IMAGES = {"pythonw.exe", "python.exe", "wingview.exe", "harborwing-core.exe", "mihomo.exe"}
+
 def _find_other_runtime_pids(my_hash):
     """Find running HarborWing processes belonging to a different cached runtime hash (legacy takeover)."""
     if not bridge.WINDOWS:
         return []
     runtime_root = os.path.normcase(str((bridge.HOME / "runtime").resolve())) + os.sep
     my_folder = str(my_hash or "").strip().lower()
-    allowed_names = {"pythonw.exe", "python.exe", "wingview.exe", "harborwing-core.exe", "mihomo.exe"}
     me = os.getpid()
     found = []
     try:
@@ -111,7 +112,7 @@ def _find_other_runtime_pids(my_hash):
             while ok:
                 pid = int(entry.th32ProcessID)
                 name = str(entry.szExeFile).lower()
-                if pid != me and name in allowed_names:
+                if pid != me and name in _RUNTIME_IMAGES:
                     h = kernel.OpenProcess(0x1000, False, pid)
                     if h:
                         try:
@@ -132,17 +133,26 @@ def _find_other_runtime_pids(my_hash):
     return found
 
 
-def _terminate_pids(pids):
+def _terminate_pids(pids, my_hash):
     if not bridge.WINDOWS or not pids:
         return
     kernel = ct.windll.kernel32
     kernel.OpenProcess.restype = ct.c_void_p
     for pid in pids:
         try:
-            h = kernel.OpenProcess(0x0001, False, int(pid))
+            h = kernel.OpenProcess(0x1001, False, int(pid))
             if h:
                 try:
-                    kernel.TerminateProcess(ct.c_void_p(h), 0)
+                    # A process ID from the old runtime snapshot could now belong to another app.
+                    image = ct.create_unicode_buffer(1024)
+                    size = ct.c_uint32(len(image))
+                    if not kernel.QueryFullProcessImageNameW(ct.c_void_p(h), 0, image, ct.byref(size)):
+                        continue
+                    path = Path(image.value).resolve()
+                    if (path.parent.parent == (bridge.HOME / "runtime").resolve()
+                            and path.parent.name.lower() != my_hash.lower()
+                            and path.name.lower() in _RUNTIME_IMAGES):
+                        kernel.TerminateProcess(ct.c_void_p(h), 0)
                 finally:
                     kernel.CloseHandle(ct.c_void_p(h))
         except Exception:
@@ -211,7 +221,7 @@ def main():
                 if not mutex:
                     pids=legacy_pids or _find_other_runtime_pids(my_hash)
                     if pids:
-                        _terminate_pids(pids)
+                        _terminate_pids(pids, my_hash)
                         mutex=_wait_acquire_mutex(kernel,attempts=25,delay=0.12)
                 if not mutex:
                     ct.windll.user32.MessageBoxW(None,"旧版 HarborWing 正在退出，请稍后再试","HarborWing",0)

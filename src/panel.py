@@ -49,6 +49,13 @@ class Panel:
         elif kind == "delay" and "state" in self.latest:
             state = self.latest["state"][1]
             state["delays"][event["index"]] = event["delay"]
+            issues = state.setdefault("probeIssues", {})
+            if event.get("issue"):
+                issues[event["index"]] = event["issue"]
+            else:
+                issues.pop(event["index"], None)
+            if event.get("health"):
+                state.setdefault("nodeHealth", {})[str(event["index"])] = event["health"]
             state["speedDone"] = event.get("speedDone",0)
             # A fresh tab receives the updated snapshot. Existing tabs only
             # need changes since their last poll, bounded by the node count.

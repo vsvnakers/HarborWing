@@ -16,7 +16,7 @@ using Microsoft.Web.WebView2.Core;
 class TrayNodeItem {
     public int index;
     public string name = "";
-    public int delay = -1; // -1 untested, 0 timeout, >0 ms
+    public int delay = -1; // -1 untested, 0 probe failed, >0 ms
     public bool active;
     public bool pinned;
 }
@@ -270,8 +270,8 @@ class TrayNodesForm : Form {
                 } else {
                     using (var dp = new Pen(sub, 1.2f * sc)) g.DrawEllipse(dp, cx - Px(3f), cy - Px(3f), Px(6f), Px(6f));
                 }
-                string dText = n.delay > 0 ? (n.delay + "ms") : (n.delay == 0 ? T("超时", "Err") : "-");
-                Color dCol = n.delay > 0 ? (n.delay < 180 ? emerald : (n.delay < 450 ? amber : danger)) : (n.delay == 0 ? danger : sub);
+                string dText = n.delay > 0 ? (n.delay + "ms") : (n.delay == 0 ? T("未测通", "Err") : "-");
+                Color dCol = n.delay > 0 ? emerald : (n.delay == 0 ? danger : sub);
                 RectangleF nameRect = new RectangleF(rh.rect.X + Px(26), rh.rect.Y, rh.rect.Width - Px(78), rh.rect.Height);
                 using (var tb = new SolidBrush(n.active ? emerald : txt)) {
                     g.DrawString(n.name, n.active ? fBold : fRow, tb, nameRect, sfLeft);

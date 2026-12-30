@@ -189,10 +189,6 @@ def inspect_port(port, exclude_pids=()):
     app_label = ""
     seen = set()
 
-    children_map = {}
-    for pid, (ppid, _) in snap.items():
-        children_map.setdefault(ppid, []).append(pid)
-
     def name_of(pid):
         info = snap.get(pid)
         return (info[1] if info else "") or _query_exe_name(pid)
@@ -224,19 +220,12 @@ def inspect_port(port, exclude_pids=()):
                         gui_pids.append((parent, pexe))
                         seen.add(parent)
                     app_label = KNOWN_GUIS[plow]
-                    # Also include sibling known-core children of that GUI so nothing respawns.
-                    for child in children_map.get(parent, ()):
-                        if child not in seen and child not in excluded:
-                            cexe = name_of(child)
-                            if cexe.lower() in KNOWN_CORES:
-                                core_pids.append((child, cexe))
-                                seen.add(child)
                     break
                 cur = parent
         else:
             unknown_names.append(exe or f"PID {pid}")
 
-    if unknown_names and not (gui_pids or core_pids):
+    if unknown_names:
         first = unknown_names[0]
         return {
             "port": port,
@@ -247,23 +236,13 @@ def inspect_port(port, exclude_pids=()):
             "reason": f"端口 {port} 被 {first}（非已知代理软件）占用，安全起见不自动关闭",
         }
 
-    # If a known core belongs to a specific proxy client (e.g. FlClashCore.exe -> FlClash,
-    # verge-mihomo.exe -> Clash Verge) and was detached or launched via a helper/service,
-    # also include that client's running GUI wrapper(s) so its watchdog cannot respawn the core.
-    if app_label and core_pids:
-        for spid, (_, sexe) in sorted(snap.items()):
-            if spid in seen or spid in excluded:
-                continue
-            if KNOWN_GUIS.get(sexe.lower()) == app_label:
-                gui_pids.append((spid, sexe))
-                seen.add(spid)
-
-    # Order: parent GUI first (prevents watchdog respawn), then proxy core(s).
+    # Do not include detached clients or sibling cores merely because their names match.
     ordered = gui_pids + core_pids
-    names = []
-    for _, exe in ordered:
-        if exe not in names:
-            names.append(exe)
+    names = [exe for _, exe in ordered]
+    if len(listeners)>1 and (len(gui_pids)!=1 or not all(
+            pid==gui_pids[0][0] or snap.get(pid, (0,))[0]==gui_pids[0][0] for pid in listeners)):
+        return dict(port=port,app="多个进程",names=names,pids=[],stoppable=False,
+                    reason="多个应用共用此端口，请手动处理")
     return {
         "port": port,
         "app": app_label or (names[0] if names else "其他代理"),
@@ -274,11 +253,11 @@ def inspect_port(port, exclude_pids=()):
     }
 
 
-def _terminate_pid(pid, wait_ms=1500):
+def _terminate_pid(pid, expected_name, wait_ms=1500):
     """Terminate a single Windows process cleanly. Returns ('ok'|'gone'|'denied'|'error')."""
     kernel = ct.windll.kernel32
     kernel.OpenProcess.restype = ct.c_void_p
-    h = kernel.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE, False, int(pid))
+    h = kernel.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not h:
         err = ct.get_last_error() or kernel.GetLastError()
         if err == 5:
@@ -287,6 +266,12 @@ def _terminate_pid(pid, wait_ms=1500):
             return "gone"
         return "error"
     try:
+        # Verify the image on the same handle used to stop it, in case the PID was recycled.
+        buf = ct.create_unicode_buffer(1024)
+        size = ct.c_uint32(len(buf))
+        if (not kernel.QueryFullProcessImageNameW(ct.c_void_p(h), 0, buf, ct.byref(size))
+                or PureWindowsPath(buf.value).name.lower()!=expected_name.lower()):
+            raise RuntimeError("进程已变化，请重新确认接管")
         if not kernel.TerminateProcess(ct.c_void_p(h), 0):
             err = kernel.GetLastError()
             if err == 5:
@@ -297,23 +282,22 @@ def _terminate_pid(pid, wait_ms=1500):
         kernel.CloseHandle(ct.c_void_p(h))
 
 
-def stop_occupant(port, exclude_pids=(), timeout=3.5, *, expected_app=None):
+def stop_occupant(port, exclude_pids=(), timeout=3.5, *, expected_app=None, expected_pids=None):
     """Stop the known proxy client & core occupying `port` and wait until `port` is released."""
     if not b.WINDOWS:
         raise RuntimeError("当前平台不支持自动关闭占用端口的其他代理进程")
     port = int(port)
     info = inspect_port(port, exclude_pids=exclude_pids)
-    if not info:
-        return {"ok": True, "port": port, "app": "", "stopped": []}
-    if expected_app and expected_app != info["app"]:
+    if (not info or not expected_app or expected_app != info["app"]
+            or not expected_pids or expected_pids != info["pids"]):
         raise RuntimeError("端口占用已变化，请重新确认接管")
     if not info["stoppable"]:
         raise RuntimeError(info["reason"] or f"端口 {port} 被非已知代理进程占用，无法自动关闭")
 
     stopped = []
     denied = []
-    for pid, exe in zip(info["pids"], info["names"] + [info["names"][-1]] * len(info["pids"])):
-        status = _terminate_pid(pid)
+    for pid, exe in zip(info["pids"], info["names"], strict=True):
+        status = _terminate_pid(pid, exe)
         if status == "denied":
             denied.append(exe)
         elif status == "ok":
@@ -330,14 +314,7 @@ def stop_occupant(port, exclude_pids=(), timeout=3.5, *, expected_app=None):
     while time.monotonic() < deadline:
         if not inherit._port_in_use(port):
             return {"ok": True, "port": port, "app": info["app"], "stopped": stopped}
-        # In case a watchdog spawned a fresh core right before the GUI died, stop it once more.
-        again = inspect_port(port, exclude_pids=exclude_pids)
-        if again and again["stoppable"] and again["app"] == info["app"]:
-            for pid in again["pids"]:
-                if _terminate_pid(pid, wait_ms=800) == "denied":
-                    raise RuntimeError(
-                        f"原代理内核以管理员权限运行，普通权限无法关闭。请先在系统托盘退出 {info['app']} 后重试。"
-                    )
+        # A replacement process was never part of the user confirmation.
         time.sleep(0.12)
 
     if denied:

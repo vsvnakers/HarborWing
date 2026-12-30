@@ -451,7 +451,7 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
         s.write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n").as_bytes())
             .await?;
         let response = protocol::header(&mut s).await?;
-        if !success(&response) {
+        if !matches!(response_status(&response), Some(200..=299)) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 TargetRejected,
@@ -615,35 +615,35 @@ pub async fn dial(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Pipe> {
     dial_resolved(c, d, exit).await.map(|(p, _, _)| p)
 }
 
-fn success(bytes: &[u8]) -> bool {
+fn response_status(bytes: &[u8]) -> Option<u16> {
     let mut fields = [httparse::EMPTY_HEADER; 100];
     let mut res = httparse::Response::new(&mut fields);
-    res.parse(bytes).is_ok_and(|v| v.is_complete()) && matches!(res.code, Some(200..=299))
+    if res.parse(bytes).ok()?.is_complete() { res.code } else { None }
 }
 
-pub async fn probe(c: &Config, i: usize, url: &str) -> io::Result<()> {
-    let u: http::Uri = url.parse().map_err(|_| bad())?;
-    let a = u.authority().ok_or_else(bad)?;
+pub async fn probe(c: &Config, i: usize, url: &str) -> Result<(), String> {
+    let u: http::Uri = url.parse().map_err(|_| "target")?;
+    let a = u.authority().ok_or("target")?;
     if u.scheme_str() != Some("https") || a.as_str().contains('@') {
-        return Err(bad());
+        return Err("target".into());
     }
-    let d = Endpoint::new(a.host(), a.port_u16().unwrap_or(443))?;
+    let d = Endpoint::new(a.host(), a.port_u16().unwrap_or(443)).map_err(|_| "target")?;
     if !c.nodes.get(i).is_some_and(|n| n["type"] != "disabled") {
-        return Err(bad());
+        return Err("unsupported".into());
     }
-    let attempt = c
-        .failover
-        .begin(i, false)
-        .ok_or(io::ErrorKind::WouldBlock)?;
-    let stream = dial_node(c, &d, i).await?;
-    let mut s = BufReader::new(tls(stream, &d.host).await?);
+    let attempt = c.failover.begin(i, false).ok_or("cooldown")?;
+    let stream = dial_node(c, &d, i).await.map_err(|_| "connect")?;
+    let mut s = BufReader::new(tls(stream, &d.host).await.map_err(|_| "tls")?);
     let path = u.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     s.write_all(
         format!("GET {path} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n").as_bytes(),
     )
-    .await?;
-    if !success(&protocol::header(&mut s).await?) {
-        return Err(bad());
+    .await
+    .map_err(|_| "response")?;
+    let header = protocol::header(&mut s).await.map_err(|_| "response")?;
+    let code = response_status(&header).ok_or("response")?;
+    if !(200..=299).contains(&code) {
+        return Err(format!("http_{code}"));
     }
     c.failover.success(&d.host, &attempt);
     Ok(())

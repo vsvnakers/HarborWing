@@ -68,7 +68,7 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         bridge.save({"autoTakeover": True, "port": 9234})
         app = service.Service(self.messages.append)
         self.addAsyncCleanup(app.shutdown)
-        with patch.object(bridge, "WINDOWS", True), patch.object(app, "state"):
+        with patch.object(bridge, "WINDOWS", True), patch.object(app, "state"), patch.object(inherit, "_port_in_use", return_value=False):
             self.assertEqual(app.data["startupMode"], "manual")
             self.assertEqual(app.data["port"], 9234)
             with patch.object(app, "execute") as execute:
@@ -81,6 +81,25 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
                 with patch.object(inherit, "read_system", return_value=("", "", False, False)):
                     await app.startup()
                     execute.assert_awaited_once_with({"cmd": "start", "mode": "system"})
+
+    async def test_startup_protects_active_proxy_and_busy_listener(self):
+        self.s.data["startupMode"] = "system"
+        with patch.object(self.s, "state"), patch.object(self.s, "execute") as execute, \
+             patch.object(inherit, "_port_in_use", return_value=True) as busy, \
+             patch.object(inherit, "read_system", return_value=("", "", False, False)) as read:
+            await self.s.startup()
+            busy.return_value = False
+            read.return_value = ("127.0.0.1:7890", "", False, False)
+            await self.s.startup()
+            execute.assert_not_awaited()
+
+    async def test_permission_is_not_persisted(self):
+        with patch.object(bridge, "WINDOWS", True), patch.object(bridge, "save") as save:
+            await self.s.action(dict(cmd="settings", portOnly=True, port=7890, manualTakeover=True))
+            self.assertTrue(self.s.manual_takeover)
+            self.assertNotIn("manualTakeover", save.call_args.args[0])
+            await self.s.action(dict(cmd="settings", portOnly=True, port=7890, manualTakeover=False))
+            self.assertFalse(self.s.manual_takeover)
 
     async def test_port_dialog_persists_without_starting(self):
         cmd = dict(cmd="settings", portOnly=True, port=9321, portMode="fixed", startupMode="local")

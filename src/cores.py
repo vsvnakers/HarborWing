@@ -411,6 +411,12 @@ class RustCore:
         if not self._sync("select",index=index):
             raise ValueError("无效节点")
 
+    async def probe_delay(self,index,target):
+        result=await self.request("delay",index=index,url=target,detail=True)
+        if type(result) is int and result>0: return result,""
+        # Older binaries return null on any failure.
+        return None,result.get("issue","failed") if isinstance(result,dict) else "failed"
+
     async def delay(self,index,target):
         try:
             return await self.request("delay",index=index,url=target)

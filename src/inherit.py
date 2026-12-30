@@ -298,7 +298,7 @@ def normalize_bypass_list(items):
     return out
 
 
-PORT_MODES = {"auto": "自动避让", "inherit": "继承系统端口", "fixed": "固定端口"}
+PORT_MODES = {"auto": "自动避让", "inherit": "复用上次本地端口", "fixed": "固定端口"}
 
 
 def local_ports(servers):
@@ -345,10 +345,11 @@ class PortHistory:
         except OSError:
             pass  # Keep the session usable with a read-only profile.
 
-    def choose(self, policy, configured, blocked, owned=(), original=None):
+    def choose(self, policy, configured, blocked, owned=()):
         if policy not in PORT_MODES or not 1 <= configured <= 65535:
             raise ValueError("请选择有效的端口策略，端口范围 1–65535")
-        target = (original or self.original or configured) if policy == "inherit" else configured
+        # The observed system port may belong to another application.
+        target = (self.last or configured) if policy == "inherit" else configured
         for candidate in dict.fromkeys((target, self.last, configured)):
             if candidate and candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
                 return target, candidate
