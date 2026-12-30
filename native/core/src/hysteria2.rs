@@ -108,6 +108,15 @@ fn random_ascii_padding(min_len: usize, max_len: usize) -> Vec<u8> {
 // Bandwidth string parser ("100 Mbps", "50 mbps", integer Mbps -> bytes/sec)
 // ---------------------------------------------------------------------------
 
+// Allow two bandwidth-delay products after authentication. Without a rate
+// hint reserve for at least 1 Gbit/s, capped by the original 64 MiB ceiling.
+fn send_budget(rtt: Duration, bytes_per_sec: u64) -> u64 {
+    let rate = bytes_per_sec.max(125_000_000) as u128;
+    let flight = rate * rtt.as_micros().min(1_000_000) * 2 / 1_000_000;
+    let (floor, ceiling) = if crate::LOW_MEMORY { (2, 16) } else { (4, 64) };
+    flight.clamp(floor << 20, ceiling << 20) as u64
+}
+
 pub fn parse_bandwidth_bps(v: &Value) -> u64 {
     if let Some(n) = v.as_u64() {
         return n.saturating_mul(125_000); // integer Mbps -> bytes/sec
@@ -447,23 +456,33 @@ fn salamander_decode_prehashed(base: &Blake2b256, packet: &[u8], out: &mut [u8])
 struct SaltStream {
     key: [u8; 32],
     counter: u64,
+    block: [u8; 64],
+    offset: usize,
 }
 
 impl SaltStream {
     fn new() -> io::Result<Self> {
         let mut key = [0u8; 32];
         SystemRandom::new().fill(&mut key).map_err(|_| bad())?;
-        Ok(Self { key, counter: 0 })
+        Ok(Self { key, counter: 0, block: [0; 64], offset: 64 })
     }
 
-    fn fill(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(64) {
-            let mut h = Blake2b512::new();
-            h.update(self.key);
-            h.update(self.counter.to_le_bytes());
-            self.counter = self.counter.wrapping_add(1);
-            let digest = h.finalize();
-            chunk.copy_from_slice(&digest[..chunk.len()]);
+    fn fill(&mut self, mut out: &mut [u8]) {
+        // Non-GSO platforms often need a single 8-byte salt. Consume all
+        // eight disjoint salts in each counter block before deriving the next.
+        while !out.is_empty() {
+            if self.offset == self.block.len() {
+                let mut h = Blake2b512::new();
+                h.update(self.key);
+                h.update(self.counter.to_le_bytes());
+                self.counter = self.counter.wrapping_add(1);
+                self.block = h.finalize().into();
+                self.offset = 0;
+            }
+            let n = out.len().min(self.block.len() - self.offset);
+            out[..n].copy_from_slice(&self.block[self.offset..self.offset + n]);
+            self.offset += n;
+            out = &mut out[n..];
         }
     }
 }
@@ -547,7 +566,7 @@ impl AsyncUdpSocket for BatchSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> { self.inner.local_addr() }
-    fn max_transmit_segments(&self) -> usize { self.inner.max_transmit_segments() }
+    fn max_transmit_segments(&self) -> usize { self.inner.max_transmit_segments().min(32) }
     fn max_receive_segments(&self) -> usize { self.inner.max_receive_segments() }
     fn may_fragment(&self) -> bool { self.inner.may_fragment() }
 }
@@ -1148,7 +1167,7 @@ async fn connect_address(n: &Value, host: &str, if_index: u32, server_addr: Sock
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
     transport.receive_window(VarInt::from_u32(64 * 1024 * 1024));
     transport.stream_receive_window(VarInt::from_u32(32 * 1024 * 1024));
-    transport.send_window(64 * 1024 * 1024);
+    transport.send_window(64 << 20);
     transport.initial_mtu(1350);
     transport.initial_rtt(Duration::from_millis(100));
     transport.mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
@@ -1280,6 +1299,8 @@ async fn connect_address(n: &Value, host: &str, if_index: u32, server_addr: Sock
         };
         brutal_bps.store(effective, Ordering::Relaxed);
     }
+
+    conn.set_send_window(send_budget(conn.rtt(), brutal_bps.load(Ordering::Relaxed)));
 
     let udp_enabled = resp
         .headers()
@@ -1689,6 +1710,30 @@ pub async fn dial_udp(c: &Config, node_idx: usize, n: &Value, d: &Endpoint) -> i
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn send_budget_has_a_floor_and_tracks_long_paths() {
+        let floor = if crate::LOW_MEMORY { 2 } else { 4 } << 20;
+        let ceiling = if crate::LOW_MEMORY { 16 } else { 64 } << 20;
+        assert_eq!(send_budget(Duration::ZERO, 0), floor);
+        assert_eq!(send_budget(Duration::from_millis(40), 0), 10_000_000);
+        assert_eq!(send_budget(Duration::from_millis(10), 500_000_000), 10_000_000);
+        assert_eq!(send_budget(Duration::MAX, u64::MAX), ceiling);
+    }
+
+    #[test]
+    fn single_sends_consume_distinct_salt_slices_across_blocks() {
+        let mut stream = SaltStream::new().unwrap();
+        let mut batch = SaltStream { key: stream.key, counter: 0, block: [0; 64], offset: 64 };
+        let mut actual = [0; 136];
+        for salt in actual.chunks_mut(8) {
+            stream.fill(salt);
+        }
+        assert_eq!((stream.counter, stream.offset), (3, 8));
+        let mut expected = [0; 136];
+        batch.fill(&mut expected);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn varint_roundtrip() {
