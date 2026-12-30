@@ -505,7 +505,7 @@ where
                 }
                 Err(e) => {
                     if let Some(idx) = active_idx {
-                        c.failover.mark_bad(&d.host, idx);
+                        c.failed_node(&d.host, idx);
                     }
                     return Err(e);
                 }
@@ -541,9 +541,11 @@ where
         let res =
             tokio::io::copy_bidirectional_with_sizes(client, remote, COPY_BUF_SIZE, COPY_BUF_SIZE)
                 .await;
-        if remote.t.down.load(Relaxed) == 0 && remote.t.up.load(Relaxed) > 0 {
-            if let Some(idx) = active_idx {
-                c.failover.mark_bad(&d.host, idx);
+        if let Some(idx) = active_idx {
+            if remote.t.down.load(Relaxed) > 0 {
+                c.failover.mark_good(&d.host, idx);
+            } else if remote.t.up.load(Relaxed) > 0 {
+                c.failed_node(&d.host, idx);
             }
         }
         res?;
@@ -617,7 +619,7 @@ where
                 if let Some(idx) = active_idx {
                     c.failover
                         .observe(idx, attempt_started.elapsed(), false);
-                    c.failover.mark_bad(&d.host, idx);
+                    c.failed_node(&d.host, idx);
                 }
                 let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let can_retry = if active_idx.is_none() {
@@ -725,7 +727,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         Ok(pair) => pair,
         Err(err) => {
             let exit_lbl = match exit {
-                Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) => format!("N{i}"),
+                Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => format!("N{i}"),
                 _ => "DIRECT".into(),
             };
             stats.record_incident(
@@ -786,7 +788,9 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
             let res = tokio::io::copy(&mut remote, &mut client).await;
             if let Exit::Node(idx) = used_exit {
                 if remote.t.down.load(Relaxed) == 0 {
-                    c.failover.mark_bad(&d.host, idx);
+                    c.failed_node(&d.host, idx);
+                } else {
+                    c.failover.mark_good(&d.host, idx);
                 }
             }
             res?;
@@ -799,7 +803,9 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
             let res = tokio::io::copy(&mut remote, &mut client).await;
             if let Exit::Node(idx) = used_exit {
                 if remote.t.down.load(Relaxed) == 0 {
-                    c.failover.mark_bad(&d.host, idx);
+                    c.failed_node(&d.host, idx);
+                } else {
+                    c.failover.mark_good(&d.host, idx);
                 }
             }
             res?;

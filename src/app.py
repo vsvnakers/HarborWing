@@ -409,10 +409,12 @@ class Desk:
                 if mode=="跟随系统":
                     cfg,summary=inherit.follow(port,snap,planned=True)
                 else:
-                    cfg=b.config(self.nodes,self.selected,port,self.default.get(),self.profile()["lines"],mode=="TUN")
+                    cfg=b.config(self.nodes,self.selected,port,self.default.get(),self.profile()["lines"],mode=="TUN",
+                                 strict_exits=self.engine.get()=="rust",
+                                 dynamic_group=health.GROUP if self.automatic.get() else None)
                     summary=self.default.get()
                     if self.automatic.get():
-                        health.enable(cfg,self.selected,self.target.get().strip())
+                        health.enable(cfg,self.selected,self.target.get().strip(),explicit_group=True)
                         if not any("HarborWing" in rule for rule in cfg["rules"]):
                             raise ValueError("智能切换需要默认 PROXY 或至少一条代理规则")
             except ValueError as e: return self.log(str(e))

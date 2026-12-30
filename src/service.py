@@ -327,6 +327,12 @@ class Service:
         target,listen=self.ports.choose(d["portMode"],int(d["port"]),blocked,owned,original)
         return target,listen,original
 
+    @staticmethod
+    def policy_nodes(d):
+        if d["engine"]!="rust":
+            return d["nodes"]
+        return [dict(n,type="disabled") if cores.node_issue(n) else n for n in d["nodes"]]
+
     def config(self,mode,d,port=None,snapshot=None):
         port=int(d["port"]) if port is None else int(port)
         if not 1<=port<=65535: raise ValueError("端口范围为 1–65535")
@@ -340,14 +346,18 @@ class Service:
                 raise ValueError("系统代理指向本工作台，已阻止转发回环")
             label=" · ".join(("" if k=="all" else k.upper()+" ")+f'{v["server"]}:{v["port"]}' for k,v in servers.items())
             return cfg,snap,label or "系统直连"
-        cfg=b.config(d["nodes"],d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()))
+        pool=self.policy_nodes(d)
+        usable_cnt=sum(n.get("type")!="disabled" for n in pool)
+        dynamic=health.GROUP if (d["automatic"] or d.get("autoFast")) and usable_cnt>=2 else None
+        cfg=b.config(pool,d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()),dynamic_group=dynamic)
         if d["engine"]=="rust" and cfg["proxies"]:
-            bad_idx={i for i,n in enumerate(d["nodes"]) if cores.node_issue(n)}
+            bad_idx={i for i,n in enumerate(pool) if n.get("type")=="disabled"}
             if bad_idx:
                 referenced=set()
                 for rule in cfg["rules"]:
                     parts=rule.split(",")
                     act=parts[-2] if parts[-1]=="no-resolve" else parts[-1]
+                    act=act.rsplit(":",1)[-1]
                     if len(act)>1 and act[0]=="N" and act[1:].isdigit():
                         referenced.add(int(act[1:]))
                 for ri in sorted(referenced):
@@ -357,9 +367,8 @@ class Service:
                     raise ValueError(cores.node_issue(d["nodes"][d["selected"]]))
                 for bi in bad_idx:
                     cfg["proxies"][bi]={"name":f"N{bi}","type":"disabled"}
-        usable_cnt=sum(1 for n in cfg["proxies"] if n.get("type")!="disabled")
-        if (d["automatic"] or d.get("autoFast")) and usable_cnt>=2 and any("N"+str(d["selected"]) in rule.split(",") for rule in cfg["rules"]):
-            health.enable(cfg,d["selected"],d["target"])
+        if dynamic and any(rule.removesuffix(",no-resolve").endswith(","+dynamic) for rule in cfg["rules"]):
+            health.enable(cfg,d["selected"],d["target"],explicit_group=True)
         return cfg,None,""
 
     async def _relay(self,reader,writer):
@@ -520,7 +529,6 @@ class Service:
             cfg["dns"]["nameserver"]=[d["doh"]]
         if d["engine"]=="rust" and mode!="follow":
             cfg["fallback"]=bool(d.get("fallback",True))
-            cfg["node-regions"]=["" if cfg["proxies"][i].get("type")=="disabled" else (filters.node_region(n.get("name","")) or ("",))[0] for i,n in enumerate(d["nodes"])]
         # TUN has an internal resolver even with the standalone DNS listener off.
         fake_dns=d["engine"]=="rust" and cfg.get("dns",{}).get("enhanced-mode")=="fake-ip"
         if fake_dns and time.monotonic()-self.lease_time<300:
@@ -635,7 +643,8 @@ class Service:
         if not isinstance(indices,list) or any(type(i)!=int or not 0<=i<len(pool) for i in indices):
             raise ValueError("节点列表已更新，请重新筛选")
         return [i for i in dict.fromkeys(indices)
-                if not region or (filters.node_region(pool[i]["name"]) or ("",))[0]==region]
+                if not region or (filters.ai_eligible(pool[i]) if region=="AI" else
+                                  (filters.node_region(pool[i]["name"]) or ("",))[0]==region)]
 
     async def speed(self, indices=None, region=""):
         if self.testing or not self.data["nodes"]: return
@@ -1313,10 +1322,16 @@ class Service:
                 cur_ex=str(ch.get("exit","PROXY"))
                 if filters.is_node_action(cur_ex): cur_i=int(cur_ex[1:])
                 elif filters.is_region_action(cur_ex):
-                    cur_i=filters.resolve_region(cur_ex[7:],d["nodes"],self.delays,self.node_stats)
+                    cur_i=filters.resolve_region(cur_ex[7:],self.policy_nodes(d),self.delays,self.node_stats)
                     if cur_i is None: cur_i=d["selected"]
                 else: cur_i=self.guard.active if self.guard else d["selected"]
-                nxt,same_reg=diagnose.pick_next_node(d["nodes"],cur_i,self.delays,self.node_stats)
+                if cur_ex=="REGION:AI":
+                    pool=list(self.policy_nodes(d))
+                    pool[cur_i]=dict(pool[cur_i],type="disabled")
+                    nxt=filters.resolve_region("AI",pool,self.delays,self.node_stats)
+                    same_reg=False
+                else:
+                    nxt,same_reg=diagnose.pick_next_node(d["nodes"],cur_i,self.delays,self.node_stats)
                 if nxt is None: raise ValueError("暂无可轮换的备用节点")
                 ch["exit"]=f"N{nxt}"
                 ch["enabled"]=True
@@ -1451,7 +1466,25 @@ class Service:
         elif op=="channel":
             act=msg.get("action","update")
             chs=d["channels"]
-            if act=="add":
+            if act=="aiSmart":
+                if not any(map(filters.ai_eligible,self.policy_nodes(d))):
+                    raise ValueError("暂无可用的 AI 优选节点，请先导入非香港、非澳门的支持地区节点")
+                cid=msg.get("id") or "ai"
+                ch=next((c for c in chs if c["id"]==cid),None)
+                if not ch: raise ValueError("未找到频道")
+                ch.update(enabled=True,exit="REGION:AI")
+                if cid=="ai":
+                    # Specific presets precede the umbrella. Preserve explicit
+                    # direct, blocked and safe pinned routes.
+                    for item in chs:
+                        if not item.get("enabled") or item.get("preset") not in ("openai","gemini","claude","copilot"):
+                            continue
+                        ex=item.get("exit","PROXY")
+                        if ex in ("PROXY","REGION:HK","REGION:MO") or (filters.is_node_action(ex)
+                                and int(ex[1:])<len(d["nodes"])
+                                and (filters.node_region(d["nodes"][int(ex[1:])]["name"]) or ("",))[0] in ("HK","MO")):
+                            item["exit"]="REGION:AI"
+            elif act=="add":
                 name=str(msg.get("name","")).strip()[:40]
                 doms=str(msg.get("domains","")).strip()
                 if not name: raise ValueError("频道名称不能为空")

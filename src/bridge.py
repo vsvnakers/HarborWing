@@ -300,7 +300,7 @@ def freeport():
             return addr[1]
     raise OSError("无法分配本机 TCP / UDP 端口")
 
-def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False,bypass=()):
+def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False,bypass=(),dynamic_group=None):
     import geodata, inherit
     if default not in ("PROXY","DIRECT","BLOCK"): raise ValueError("未知默认出口")
     needs_node = default=="PROXY" or any(a not in ("DIRECT","BLOCK") for _,a,_ in parse_rules(lines)) or any(
@@ -313,7 +313,7 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
     if not nodes and needs_node:
         raise ValueError("请先选择节点")
     proxies=[dict(node,name=f"N{i}") for i,node in enumerate(nodes)]
-    actions={"BLOCK":"REJECT","DIRECT":"DIRECT","PROXY":f"N{selected}"}
+    actions={"BLOCK":"REJECT","DIRECT":"DIRECT","PROXY":dynamic_group or f"N{selected}"}
     if strict_exits: actions["strict_exits"]=True
     if nodes and not 0<=selected<len(nodes): raise ValueError("请选择节点")
     if any(n["port"]==port and n["server"] in ("localhost","127.0.0.1") for n in nodes):
@@ -325,6 +325,12 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
     data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":bool(tun),
           "log-level":"warning","proxies":proxies,"rules":rules+["MATCH,"+actions[default]],
           "profile":{"store-selected":False,"store-fake-ip":False}}
+    data.update({"keep-alive-idle":15, "keep-alive-interval":15})
+    if strict_exits:
+        import filters
+        data["node-regions"]=[(filters.node_region(n.get("name")) or ("",))[0]
+                              if n.get("type")!="disabled" else "" for n in nodes]
+        data["ai-eligible"]=[filters.ai_eligible(n) for n in nodes]
     if port: data["mixed-port"]=port
     if tun:
         data["tun"]={"enable":True,"device":"HarborWing","stack":"mixed","auto-route":True,

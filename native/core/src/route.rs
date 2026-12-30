@@ -26,6 +26,7 @@ const FAILOVER_MAX_ENTRIES: usize = 2048;
 /// immediately route around it for 5 minutes without stalling other hosts.
 #[derive(Default)]
 pub struct FailoverMemory {
+    failures: Mutex<HashMap<usize, (u8, Instant)>>,
     cooling: RwLock<HashMap<(String, usize), Instant>>,
     // Bounded by the configured node count, independent of destination count.
     quality: RwLock<HashMap<usize, (u64, Instant)>>,
@@ -35,6 +36,7 @@ pub struct FailoverMemory {
 
 impl FailoverMemory {
     pub fn clear(&self) {
+        self.failures.lock().unwrap().clear();
         self.cooling.write().unwrap().clear();
         self.quality.write().unwrap().clear();
     }
@@ -54,6 +56,17 @@ impl FailoverMemory {
         let map = self.cooling.read().unwrap();
         map.get(&(host.to_owned(), idx))
             .is_some_and(|&exp| exp > now)
+    }
+
+    // Count failed requests across hosts. A TCP connect alone is not a
+    // success: a stale multiplexed stream can still reset on first read.
+    fn strike(&self, idx: usize) -> bool {
+        let now = Instant::now();
+        let mut failures = self.failures.lock().unwrap();
+        let entry = failures.entry(idx).or_insert((0, now));
+        let prev = if entry.1 > now { entry.0 } else { 0 };
+        *entry = (prev.saturating_add(1), now + Duration::from_secs(45));
+        entry.0 >= 2 && entry.0 % 2 == 0
     }
 
     pub fn mark_bad(&self, host: &str, idx: usize) {
@@ -78,6 +91,7 @@ impl FailoverMemory {
     }
 
     pub fn mark_good(&self, host: &str, idx: usize) {
+        self.failures.lock().unwrap().remove(&idx);
         let present = {
             let map = self.cooling.read().unwrap();
             map.contains_key(&(host.to_owned(), idx))
@@ -138,6 +152,8 @@ impl FailoverMemory {
             (index != primary, !ordered[..preferred].contains(&index), score)
         });
         fresh.extend(stale);
+        let failures = self.failures.lock().unwrap();
+        fresh.sort_by_key(|idx| failures.get(idx).is_some_and(|&(n, until)| n >= 2 && until > now));
         fresh.truncate(4);
         fresh
     }
@@ -175,6 +191,7 @@ pub enum Exit {
     Node(usize),
     Pinned(usize),
     Regional(usize),
+    Ai(usize),
     Group,
 }
 
@@ -206,6 +223,7 @@ pub struct Config {
     pub grpc: crate::grpc::GrpcPool,
     pub fallback: bool,
     pub failover: FailoverMemory,
+    ai_nodes: Vec<usize>,
     node_peers: Vec<Arc<[usize]>>,
     pub nodes: Vec<Value>,
     rules: RwLock<Rules>,
@@ -338,7 +356,15 @@ impl Config {
         }
         let active = AtomicUsize::new(active_idx);
 
-        let rules = Rules::compile(&data["rules"], nodes.len(), group.is_some())?;
+        // Display names are replaced with N<i> before reaching the core.
+        // Only accept explicitly eligible, region-tagged nodes, even on reload.
+        let ai_nodes: Vec<usize> = nodes.iter().enumerate().filter_map(|(i, node)| {
+            let region = data["node-regions"].get(i)?.as_str()?;
+            (node["type"] != "disabled" && matches!(region,
+                "US" | "JP" | "SG" | "TW" | "KR" | "UK" | "DE" | "CA" | "AU" | "EU"
+            ) && data["ai-eligible"].get(i)?.as_bool()?).then_some(i)
+        }).collect();
+        let rules = Rules::compile(&data["rules"], nodes.len(), group.is_some(), &ai_nodes)?;
         let fallback = data["fallback"].as_bool().unwrap_or(false);
         // One shared list per region, including the primary (deduplicated when dialing).
         let mut node_peers = vec![Arc::<[usize]>::default(); nodes.len()];
@@ -369,6 +395,7 @@ impl Config {
             fallback,
             failover: FailoverMemory::default(),
             node_peers,
+            ai_nodes,
             rules: RwLock::new(rules),
             geo_dns_cache: Mutex::new(HashMap::new()),
             has_group: group.is_some(),
@@ -385,6 +412,24 @@ impl Config {
         self.hy2.clear();
     }
 
+    pub fn failed_node(&self, host: &str, idx: usize) {
+        self.failover.mark_bad(host, idx);
+        if self.failover.strike(idx) {
+            self.grpc.evict(idx);
+            self.hy2.evict(idx);
+        }
+    }
+
+    pub fn candidates(&self, host: &str, primary: usize, exit: Exit) -> Vec<usize> {
+        let peers = match exit {
+            Exit::Ai(_) => self.ai_nodes.as_slice(),
+            Exit::Pinned(_) => return vec![primary],
+            _ => self.peers_of(primary),
+        };
+        self.failover.candidates(host, primary, self.nodes.len(), peers,
+            matches!(exit, Exit::Regional(_) | Exit::Ai(_)))
+    }
+
     pub fn peers_of(&self, i: usize) -> &[usize] {
         self.node_peers.get(i).map(|v| v.as_ref()).unwrap_or(&[])
     }
@@ -394,7 +439,7 @@ impl Config {
     }
 
     pub fn reload_rules(&self, value: &Value) -> io::Result<()> {
-        let next = Rules::compile(value, self.nodes.len(), self.has_group)?;
+        let next = Rules::compile(value, self.nodes.len(), self.has_group, &self.ai_nodes)?;
         if next.has_proc_rules {
             crate::process::check_access()?;
         }
@@ -552,7 +597,7 @@ struct Rules {
 }
 
 impl Rules {
-    fn compile(rules: &Value, count: usize, has_group: bool) -> io::Result<Self> {
+    fn compile(rules: &Value, count: usize, has_group: bool, ai_nodes: &[usize]) -> io::Result<Self> {
         let mut exact = HashMap::new();
         let mut suffix = HashMap::new();
         let mut ports = HashMap::new();
@@ -576,6 +621,13 @@ impl Rules {
                 "DIRECT" => Exit::Direct,
                 "REJECT" => Exit::Reject,
                 "HarborWing" if has_group => Exit::Group,
+                name if name.starts_with("AI:") => {
+                    let i = index(&name[3..], count)?;
+                    if ai_nodes.binary_search(&i).is_err() {
+                        return Err(bad());
+                    }
+                    Exit::Ai(i)
+                }
                 name if name.starts_with("PIN:") => Exit::Pinned(index(&name[4..], count)?),
                 name if name.starts_with("REGION:") => Exit::Regional(index(&name[7..], count)?),
                 name => Exit::Node(index(name, count)?),
@@ -801,7 +853,7 @@ impl Rules {
 
         let exit = match best.1 {
             Exit::Group => Exit::Node(active.load(Ordering::Relaxed)),
-            Exit::Pinned(i) | Exit::Regional(i) if is_udp => Exit::Node(i),
+            Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) if is_udp => Exit::Node(i),
             exit => exit,
         };
         (best.0, exit, best.2)
@@ -953,6 +1005,63 @@ mod tests {
             c.route(&Endpoint::new("www.baidu.com", 443).unwrap()).0,
             Exit::Direct
         );
+    }
+
+    #[tokio::test]
+    async fn consecutive_failures_evict_and_demote_but_keep_pins() {
+        let c = Config::read(&json!({
+            "fallback":true, "rules":["MATCH,N0"],
+            "proxies":[
+                {"name":"N0","type":"http","server":"127.0.0.1","port":1234},
+                {"name":"N1","type":"http","server":"127.0.0.1","port":1235}
+            ]
+        })).unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let opts = crate::grpc::GrpcOptions { service_name:"Gun".into(), authority:"test.example".into() };
+        let _stream = c.grpc.store_and_open(0, Box::new(client), &opts).await.unwrap();
+        c.failed_node("a.test", 0);
+        c.failover.mark_good("b.test", 0);
+        c.failed_node("c.test", 0);
+        assert!(c.grpc.cached(0));
+        assert_eq!(c.candidates("d.test", 0, Exit::Node(0)), vec![0, 1]);
+        c.failed_node("e.test", 0);
+        assert!(!c.grpc.cached(0));
+        assert_eq!(c.candidates("d.test", 0, Exit::Node(0)), vec![1, 0]);
+        assert_eq!(c.candidates("d.test", 0, Exit::Pinned(0)), vec![0]);
+        let (next, peer) = tokio::io::duplex(65536);
+        let _new = c.grpc.store_and_open(0, Box::new(next), &opts).await.unwrap();
+        drop(server);
+        tokio::task::yield_now().await;
+        assert!(c.grpc.cached(0));
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while c.grpc.cached(0) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        c.failover.mark_good("e.test", 0);
+        assert_eq!(c.candidates("d.test", 0, Exit::Node(0)), vec![0, 1]);
+    }
+
+    #[test]
+    fn ai_policy_has_no_global_fallback() {
+        let mut data = json!({
+            "fallback":true, "node-regions":["HK","JP","MO","US","SG"],
+            "ai-eligible":[true,true,true,true,false],
+            "proxies":[], "rules":["MATCH,AI:N1"]
+        });
+        for i in 0..5 {
+            data["proxies"].as_array_mut().unwrap().push(json!({
+                "name":format!("N{i}"),"type":"http","server":"127.0.0.1","port":1234
+            }));
+        }
+        let c = Config::read(&data).unwrap();
+        let (exit, _) = c.route(&Endpoint::new("ai.test", 443).unwrap());
+        assert_eq!(exit, Exit::Ai(1));
+        c.failed_node("ai.test", 1);
+        assert_eq!(c.candidates("ai.test", 1, exit), vec![3, 1]);
+        data["rules"] = json!(["MATCH,AI:N0"]);
+        assert!(Config::read(&data).is_err());
     }
 
     #[test]

@@ -44,7 +44,7 @@ class NodeStats:
     def clear(self):
         self.samples.clear()
 
-def enable(cfg,selected,target):
+def enable(cfg,selected,target,*,explicit_group=False):
     usable=[n["name"] for n in cfg["proxies"] if n.get("type")!="disabled"]
     if len(usable)<2: raise ValueError("智能切换至少需要两个可用节点")
     u=urlsplit(target)
@@ -58,7 +58,9 @@ def enable(cfg,selected,target):
     for rule in cfg["rules"]:
         fields=rule.split(",")
         index=-2 if fields[-1]=="no-resolve" else -1
-        if fields[index]==active: fields[index]=GROUP
+        # Explicit group configs already distinguish PROXY from a fixed exit
+        # that happens to be the active node (including AI policy targets).
+        if not explicit_group and fields[index]==active: fields[index]=GROUP
         rules.append(",".join(fields))
     cfg["rules"]=rules
     cfg["proxy-groups"]=[{"name":GROUP,"type":"select","proxies":[active]+names}]

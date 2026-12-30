@@ -14,7 +14,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Mutex as AsyncMutex,
 };
 
 const MAX_GRPC_MSG: usize = 4 * 1024 * 1024;
@@ -22,44 +21,42 @@ const MAX_GRPC_WRITE: usize = 64 * 1024;
 
 /// Per-node HTTP/2 connection pool for gRPC transport: multiplexes streams over one
 /// long-lived TLS + HTTP/2 connection instead of doing a fresh handshake per request.
+type Client = Arc<h2::client::SendRequest<Bytes>>;
+
 #[derive(Default)]
 pub struct GrpcPool {
-    slots: StdMutex<HashMap<usize, Arc<AsyncMutex<Option<h2::client::SendRequest<Bytes>>>>>>,
+    slots: Arc<StdMutex<HashMap<usize, Client>>>,
 }
 
 impl GrpcPool {
-    fn slot(&self, node_idx: usize) -> Arc<AsyncMutex<Option<h2::client::SendRequest<Bytes>>>> {
-        self.slots
-            .lock()
-            .unwrap()
-            .entry(node_idx)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-            .clone()
+    #[cfg(test)]
+    pub fn cached(&self, index: usize) -> bool {
+        self.slots.lock().unwrap().contains_key(&index)
     }
 
     pub fn clear(&self) {
         self.slots.lock().unwrap().clear();
     }
 
-    pub async fn try_open_cached(
-        &self,
-        node_idx: usize,
-        opts: &GrpcOptions,
-    ) -> Option<Pipe> {
-        let slot = self.slot(node_idx);
-        let cached = { slot.lock().await.clone() }?;
-        if let Ok(mut ready) = cached.ready().await {
+    pub fn evict(&self, index: usize) {
+        self.slots.lock().unwrap().remove(&index);
+    }
+
+    fn remove_current(slots: &StdMutex<HashMap<usize, Client>>, index: usize, old: &Client) {
+        let mut map = slots.lock().unwrap();
+        if map.get(&index).is_some_and(|cur| Arc::ptr_eq(cur, old)) {
+            map.remove(&index);
+        }
+    }
+
+    pub async fn try_open_cached(&self, node_idx: usize, opts: &GrpcOptions) -> Option<Pipe> {
+        let cached = self.slots.lock().unwrap().get(&node_idx)?.clone();
+        if let Ok(mut ready) = (*cached).clone().ready().await {
             if let Ok(stream) = open_stream_on(&mut ready, opts, None) {
                 return Some(stream);
             }
         }
-        // Evict stale client
-        let mut guard = slot.lock().await;
-        if let Some(cur) = guard.as_ref() {
-            if cur.clone().ready().await.is_err() {
-                *guard = None;
-            }
-        }
+        Self::remove_current(&self.slots, node_idx, &cached);
         None
     }
 
@@ -78,6 +75,10 @@ impl GrpcPool {
             .handshake::<_, Bytes>(pipe)
             .await
             .map_err(|_| bad())?;
+        let client = Arc::new(client);
+        let old = Arc::downgrade(&client);
+        let slots = Arc::downgrade(&self.slots);
+        self.slots.lock().unwrap().insert(node_idx, client.clone());
         let ping_pong = conn.ping_pong();
         tokio::spawn(async move {
             let keepalive = async {
@@ -104,12 +105,18 @@ impl GrpcPool {
                 _ = conn => {}
                 _ = keepalive => {}
             }
+            if let (Some(slots), Some(old)) = (slots.upgrade(), old.upgrade()) {
+                Self::remove_current(&slots, node_idx, &old);
+            }
         });
-        let mut ready = client.clone().ready().await.map_err(|_| bad())?;
-        let stream = open_stream_on(&mut ready, opts, None)?;
-        let slot = self.slot(node_idx);
-        *slot.lock().await = Some(client);
-        Ok(stream)
+        let result = async {
+            let mut ready = (*client).clone().ready().await.map_err(|_| bad())?;
+            open_stream_on(&mut ready, opts, None)
+        }.await;
+        if result.is_err() {
+            Self::remove_current(&self.slots, node_idx, &client);
+        }
+        result
     }
 }
 

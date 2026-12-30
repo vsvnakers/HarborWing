@@ -889,6 +889,14 @@ pub struct Hy2Session {
     udp_sessions: Arc<StdMutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
 }
 
+// Active streams hold their own Arc. Close background QUIC tasks only when
+// the last stream and the pool have both released this generation.
+impl Drop for Hy2Session {
+    fn drop(&mut self) {
+        self.conn.close(VarInt::from_u32(0), b"session retired");
+    }
+}
+
 impl Hy2Session {
     fn is_alive(&self) -> bool {
         self.conn.close_reason().is_none()
@@ -988,12 +996,28 @@ impl Hy2Pool {
             }
         }
         let sess = Arc::new(connect_session(c, n).await?);
+        let weak_slot = Arc::downgrade(&slot);
+        let old = Arc::downgrade(&sess);
+        let conn = sess.conn.clone();
+        tokio::spawn(async move {
+            conn.closed().await;
+            if let (Some(slot), Some(old)) = (weak_slot.upgrade(), old.upgrade()) {
+                let mut guard = slot.lock().await;
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &old)) {
+                    *guard = None;
+                }
+            }
+        });
         *guard = Some(sess.clone());
         Ok(sess)
     }
 
     pub fn clear(&self) {
         self.sessions.lock().unwrap().clear();
+    }
+
+    pub fn evict(&self, index: usize) {
+        self.sessions.lock().unwrap().remove(&index);
     }
 
     pub async fn invalidate(&self, node_idx: usize, old: &Arc<Hy2Session>) {

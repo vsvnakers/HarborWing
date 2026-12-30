@@ -68,6 +68,10 @@ const I18N={
   conn_col_proc:'进程',conn_col_count:'连接数',conn_col_dest:'目标地址',conn_col_proto:'协议',
   conn_col_exit:'出口',conn_col_rule:'规则',conn_col_up:'上传',conn_col_down:'下载',conn_col_act:'一键规则',
   conn_pick:'指定 ▾',conn_empty_title:'暂无匹配的活跃连接',conn_empty_note:'将应用代理设置为顶部显示的本地端口后，连接会出现在这里。',
+  ai_smart:'AI 优选（避开香港）',ai_hint:'当前主节点在香港，部分 AI 服务可能受地区限制。',ai_fix:'一键让 AI 流量避开香港',
+  ai_title:'当前出口为香港节点，Google AI / OpenAI / Claude 可能受地区限制',
+  ai_summary:'根据节点名称和分流规则判断，实际可用性取决于出口 IP 和服务支持范围。',
+  ai_policy:'按延迟和稳定性优选，排除香港和澳门。无合适节点时阻止此流量。',
   clinic_title:'访问诊所 · 网址故障一键排查',clinic_desc:'输入打不开或报错（如 ERR_CONNECTION_RESET）的网址，自动判断是本地 Wi-Fi、分流规则、DNS、当前节点 IP 还是目标站点问题',
   clinic_ph:'粘贴打不开的网址或域名，例如 https://example.com',clinic_run:'开始排查',clinic_running:'排查中…',
   clinic_quick:'常用测试：',clinic_idle:'输入任意网址点击「开始排查」，系统将依次检测本机 Wi-Fi、分流规则、DNS 解析、直连握手、当前节点及备用节点对照，并给出精确原因与一键修复建议。',
@@ -203,6 +207,10 @@ const I18N={
   conn_col_proc:'Process',conn_col_count:'Conns',conn_col_dest:'Destination',conn_col_proto:'Proto',
   conn_col_exit:'Exit',conn_col_rule:'Rule',conn_col_up:'Upload',conn_col_down:'Download',conn_col_act:'Quick Rule',
   conn_pick:'Route ▾',conn_empty_title:'No matching connections',conn_empty_note:'Point apps to the local proxy port or enable System Proxy to inspect traffic.',
+  ai_smart:'AI Smart (Non-HK)',ai_hint:'Your main node is in Hong Kong. Some AI services may be unavailable.',ai_fix:'Route AI outside Hong Kong',
+  ai_title:'Google AI, OpenAI or Claude may restrict this Hong Kong route',
+  ai_summary:'Estimated from the node name and routing rules. Availability depends on the exit IP and service coverage.',
+  ai_policy:'Rank by latency and stability. Exclude Hong Kong and Macao. Block if no eligible node exists.',
   clinic_title:'Access Clinic · URL Reachability Doctor',clinic_desc:'Paste any failing URL (e.g. ERR_CONNECTION_RESET) to pinpoint whether Wi-Fi, routing rules, DNS, node IP, or the target site caused it',
   clinic_ph:'Paste a failing URL or domain, e.g. https://example.com',clinic_run:'Diagnose',clinic_running:'Checking…',
   clinic_quick:'Quick checks:',clinic_idle:'Enter any URL and click Diagnose to run a 6-stage check across local Wi-Fi, routing rules, DNS, direct TLS, active node, and backup nodes.',
@@ -294,6 +302,8 @@ function t(key,vars){
  return val;
 }
 function regionLabel(code){
+ if(code==='AI')return t('ai_smart');
+ if(code==='MO')return getLang()==='en'?'Macao':'澳门';
  const pack=I18N[getLang()]?.regions||I18N.zh.regions;
  return pack[code]||I18N.zh.regions[code]||code;
 }

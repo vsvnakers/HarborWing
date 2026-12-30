@@ -690,6 +690,7 @@ function actionLabel(act){
  if(actions[up])return actions[up];
  if(up.startsWith('REGION:')){
    const code=up.slice(7);
+   if(code==='AI'||code==='MO')return regionLabel(code);
    return '地区 · '+(regionNames[code]||code);
  }
  if(/^N\d+$/.test(up)){
@@ -710,6 +711,7 @@ function exitOptionsHtml(selectedVal,ruleOrder=false){
  const base=ruleOrder?[['BLOCK','拦截'],['DIRECT','直连'],['PROXY','主节点代理']]:[['PROXY','跟随主节点'],['DIRECT','直连'],['BLOCK','拦截']];
  let html='<optgroup label="基础出口">'+base.map(([v,l])=>'<option value="'+v+'"'+(selectedVal===v?' selected':'')+'>'+l+'</option>').join('')+'</optgroup>';
  const regs=state.regions||[];
+ html+='<option value="REGION:AI"'+(selectedVal==='REGION:AI'?' selected':'')+'>'+esc(t('ai_smart'))+'</option>';
  if(regs.length){
    html+='<optgroup label="按地区自动选最优节点">'+regs.map(r=>{
      const v='REGION:'+r.code;
@@ -730,10 +732,21 @@ function fillActionSelect(){
  sel.innerHTML=exitOptionsHtml(prev,true);
  if(![...sel.options].some(o=>o.value===prev))sel.value='BLOCK';
 }
+function showAiHint(chs){
+ const regionOf=i=>(state.regions||[]).find(r=>r.indices.includes(i))?.code;
+ if((state.running&&state.mode==='follow')||regionOf(state.active)!=='HK')return false;
+ return !chs.some(c=>{
+  if(!c.enabled||!['ai','openai','gemini'].includes(c.preset))return false;
+  const ex=c.exit||'PROXY';
+  const code=ex.startsWith('REGION:')?ex.slice(7):/^N\d+$/.test(ex)?regionOf(Number(ex.slice(1))):'';
+  return code&&code!=='HK'&&code!=='MO';
+ });
+}
 function drawChannels(){
  const grid=$('channelGrid'),tabs=$('groupTabs'),card=$('channelsCard'),badge=$('channelBadge'),tog=$('channelToggle');
  if(!grid||!tabs)return;
  const chs=state.channels||[];
+ $('aiHint').hidden=!showAiHint(chs);
  if(activeGroup&&!chs.some(c=>c.id===activeGroup)){activeGroup='';prefSet('hw_active_grp','');}
  const enabledChs=chs.filter(c=>c.enabled);
  const enabledCount=enabledChs.length;
@@ -777,6 +790,8 @@ function drawChannels(){
  const editBtn='<button type="button" class="bare" data-do="editChDomains" data-ch="'+esc(ch.id)+'">'+esc(t('grp_edit_doms'))+'</button>';
  const removeBtn=ch.preset?'':'<button type="button" class="bare" data-do="removeChannel" data-ch="'+esc(ch.id)+'">'+esc(t('ch_del'))+'</button>';
  const liveBtn='<button type="button" class="ch-card-live" id="chLive_'+esc(ch.id)+'" data-do="inspectChannel" data-ch="'+esc(ch.id)+'" hidden></button>';
+ const aiPill=['ai','gemini','openai','claude','copilot'].includes(ch.preset)
+  ?'<button type="button" class="gp-pill ai-policy'+(on&&curExit==='REGION:AI'?' active':'')+'" data-do="setGroupPolicy" data-arg="REGION:AI" title="'+esc(t('ai_policy'))+'">'+esc(t('ai_smart'))+'</button>':'';
  const regPills=(state.regions||[]).map(r=>{
   const val='REGION:'+r.code;
   const active=on&&curExit===val;
@@ -785,7 +800,7 @@ function drawChannels(){
  const policyPills='<button type="button" class="gp-pill'+(!on?' active':'')+'" data-do="setGroupPolicy" data-arg="PROXY">'+esc(t('grp_follow'))+'</button>'
   +'<button type="button" class="gp-pill'+(on&&curExit==='DIRECT'?' active-direct':'')+'" data-do="setGroupPolicy" data-arg="DIRECT">'+esc(t('grp_direct'))+'</button>'
   +'<button type="button" class="gp-pill'+(on&&curExit==='BLOCK'?' active-block':'')+'" data-do="setGroupPolicy" data-arg="BLOCK">'+esc(t('grp_block'))+'</button>'
-  +regPills;
+  +aiPill+regPills;
  grid.innerHTML='<div class="gp-row"><span class="ch-icon" style="width:30px;height:30px">'+icon(glyph,16)+'</span><strong>'+esc(chDisplayName(ch))+'</strong><span class="tag '+(on?'green':'')+'">'+esc(routeLbl)+'</span><span class="right row">'+editBtn+rotBtn+removeBtn+'<button class="ch-toggle" role="switch" aria-checked="'+on+'" data-do="toggleChannel" data-ch="'+esc(ch.id)+'"><i></i></button></span></div>'
   +liveBtn
   +'<div class="gp-pills">'+policyPills+'</div>';
@@ -968,8 +983,9 @@ function drawClinic(){
   el.innerHTML='<p class="gp-hint">'+esc(t('clinic_idle'))+'</p>';
   return;
  }
- const r=clinicReport,v=r.verdict||{};
- const acts=(v.actions||[]).map((a,idx)=>'<button type="button" class="'+(idx===0?'primary':'')+'" data-do="clinicAct" data-arg="'+idx+'">'+esc(a.label)+'</button>').join('');
+ const r=clinicReport,v={...r.verdict};
+ if(v.code==='ai_region_hk'){v.title=t('ai_title');v.summary=t('ai_summary');}
+ const acts=(v.actions||[]).map((a,idx)=>'<button type="button" class="'+(idx===0?'primary':'')+'" data-do="clinicAct" data-arg="'+idx+'">'+esc(a.kind==='ai_smart'?t('ai_fix'):a.label)+'</button>').join('');
  const steps=(r.steps||[]).map(st=>{
   const cls=st.ok?'ok':(st.status==='warn'?'warn':'error');
   const alts=Array.isArray(st.items)?'<div class="clinic-alts">'+st.items.map(it=>'<span class="tag '+(it.ok?'green':'bad-tag')+'">'+esc(it.name)+(it.ok?' · '+it.ms+' ms':' · 超时/失败')+'</span>').join('')+'</div>':'';
@@ -1327,10 +1343,12 @@ function click(op,i){
    send('clinic',{target:raw});break;
  }
  case 'refreshIncidents':send('incidents');break;
+ case 'aiSmart':send('channel',{action:'aiSmart',id:'ai'});break;
  case 'clinicAct':{
    const act=((clinicReport&&clinicReport.verdict&&clinicReport.verdict.actions)||[])[Number(i)];
    if(!act)break;
-   if(act.kind==='switch_node'){send('select',{i:Number(act.index)});toast('已切换到节点');}
+   if(act.kind==='ai_smart'){send('channel',{action:'aiSmart',id:act.id||'ai'});}
+   else if(act.kind==='switch_node'){send('select',{i:Number(act.index)});toast('已切换到节点');}
    else if(act.kind==='bind_node'){send('quickRule',{action:'N'+act.index,target:act.host});toast('已为 '+act.host+' 绑定可用节点');}
    else if(act.kind==='rule_proxy'){send('quickRule',{action:'PROXY',target:act.host});toast('已将 '+act.host+' 设为强制走代理');}
    else if(act.kind==='rule_direct'){send('quickRule',{action:'DIRECT',target:act.host});toast('已将 '+act.host+' 设为直连');}
@@ -1460,7 +1478,8 @@ function click(op,i){
    const ch=(state.channels||[]).find(c=>c.id===activeGroup);
    if(!ch)break;
    const val=String(i||'PROXY');
-   if(val==='PROXY')send('channel',{action:'update',id:ch.id,exit:'PROXY',enabled:false});
+   if(val==='REGION:AI')send('channel',{action:'aiSmart',id:ch.id});
+   else if(val==='PROXY')send('channel',{action:'update',id:ch.id,exit:'PROXY',enabled:false});
    else send('channel',{action:'update',id:ch.id,exit:val,enabled:true});
    break;
  }
@@ -1585,6 +1604,27 @@ function checkView(){
  drawClinic();drawIncidents();
  if($('clinicResult').querySelectorAll('.clinic-step').length!==2||!$('incidentList').querySelector('.inc-row')||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('clinic layout');
  clinicReport=null;incidentsList=[];drawClinic();drawIncidents();
+ const savedAi={state,activeGroup,channelsCollapsed};
+ channelsCollapsed=false;
+ for(const lang of ['zh','en'])for(const theme of ['light','dark']){
+   state={...savedAi.state,theme,appearance:{...defaultAppearance(),lang},active:0,mode:'local',
+    nodes:[{name:'HK 01',type:'http'},{name:'JP 01',type:'http'}],
+    regions:[{code:'HK',label:'香港',indices:[0]},{code:'JP',label:'日本',indices:[1]}],
+    channels:['ai','gemini','openai','claude','copilot'].map(preset=>({preset,id:preset,name:preset,enabled:false,exit:'PROXY'}))};
+   activeGroup='ai';applyAppearance();paintTheme();go('nodes');
+   const overflow=el=>el.scrollWidth>el.clientWidth+2;
+   for(const ch of state.channels){
+    activeGroup=ch.id;drawChannels();
+    if($('aiHint').hidden||!$('channelGrid').querySelector('.ai-policy')||overflow($('scroll'))||overflow($('aiHint'))||overflow($('channelGrid')))throw Error('AI group '+lang+theme+ch.id);
+   }
+   Object.assign(state.channels[0],{enabled:true,exit:'REGION:AI'});activeGroup='ai';drawChannels();
+   if(!$('aiHint').hidden||!$('channelGrid').querySelector('.ai-policy.active')||overflow($('scroll')))throw Error('AI policy');
+   clinicReport={steps:[],verdict:{code:'ai_region_hk',actions:[{kind:'ai_smart'}]}};
+   go('clinic');drawClinic();
+   if(!$('clinicResult').textContent.includes(t('ai_fix'))||overflow($('scroll'))||overflow(document.querySelector('.clinic-samples'))||overflow($('clinicResult')))throw Error('AI clinic '+lang+theme);
+ }
+ clinicReport=null;state=savedAi.state;activeGroup=savedAi.activeGroup;channelsCollapsed=savedAi.channelsCollapsed;
+ applyAppearance();paintTheme();drawChannels();drawClinic();
  const prevRisk=state.cnDirectRisk;
  state.cnDirectRisk=true;renderPresets();
  if($('cnRiskHome').hidden||$('cnRiskRules').hidden)throw Error('cnRisk banner');

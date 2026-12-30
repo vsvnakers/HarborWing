@@ -467,9 +467,19 @@ async fn handle_tun_tcp(
         return Ok(());
     }
 
-    let Ok((pipe, used_exit)) = stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await else {
-        let _ = stream.shutdown().await;
-        return Ok(());
+    let started = tokio::time::Instant::now();
+    let (pipe, used_exit) = match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let label = match exit {
+                Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => format!("N{i}"),
+                _ => "DIRECT".into(),
+            };
+            stats.record_incident(&d.host, d.port, rule, label, "dial", crate::classify_io_err(&err),
+                false, None, started.elapsed().as_millis() as u64);
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
     };
 
     let id = stats.seq.fetch_add(1, Relaxed);

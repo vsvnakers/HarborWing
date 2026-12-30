@@ -41,7 +41,7 @@ pub type Pipe = Box<dyn Stream>;
 pub fn configure_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
+        .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(10));
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
@@ -481,16 +481,18 @@ pub async fn dial_resolved(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<(
         return Ok((p, Exit::Direct));
     }
     let primary = match exit {
-        Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) => i,
+        Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => i,
         _ => return Err(bad()),
     };
     if matches!(exit, Exit::Pinned(_)) || !c.fallback || c.nodes.len() <= 1 {
-        let p = dial_node(c, d, primary).await?;
-        return Ok((p, Exit::Node(primary)));
+        let result = tokio::time::timeout(Duration::from_millis(11900), dial_node(c, d, primary))
+            .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        if result.is_err() {
+            c.failed_node(&d.host, primary);
+        }
+        return result.map(|p| (p, Exit::Node(primary)));
     }
-    let candidates = c
-        .failover
-        .candidates(&d.host, primary, c.nodes.len(), c.peers_of(primary), matches!(exit, Exit::Regional(_)));
+    let candidates = c.candidates(&d.host, primary, exit);
     let mut last_err = bad();
     // Reserve time for each candidate within the outer 12-second deadline.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(11900);
@@ -502,7 +504,6 @@ pub async fn dial_resolved(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<(
         c.failover.observe(idx, started.elapsed(), matches!(result, Ok(Ok(_))));
         match result {
             Ok(Ok(pipe)) => {
-                c.failover.mark_good(&d.host, idx);
                 if attempt > 0 {
                     c.failover.recovered.fetch_add(1, Relaxed);
                 }
@@ -510,14 +511,14 @@ pub async fn dial_resolved(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<(
             }
             Ok(Err(e)) => {
                 last_err = e;
-                c.failover.mark_bad(&d.host, idx);
+                c.failed_node(&d.host, idx);
                 if attempt + 1 < candidates.len() {
                     c.failover.attempts.fetch_add(1, Relaxed);
                 }
             }
             Err(_) => {
                 last_err = io::ErrorKind::TimedOut.into();
-                c.failover.mark_bad(&d.host, idx);
+                c.failed_node(&d.host, idx);
                 if attempt + 1 < candidates.len() {
                     c.failover.attempts.fetch_add(1, Relaxed);
                 }
@@ -535,21 +536,13 @@ pub async fn dial_failover_retry(
     remaining: Duration,
 ) -> io::Result<(Pipe, usize)> {
     let primary = match exit {
-        Exit::Node(i) | Exit::Regional(i) => i,
+        Exit::Node(i) | Exit::Regional(i) | Exit::Ai(i) => i,
         _ => return Err(bad()),
     };
     if !c.fallback || c.nodes.len() <= 1 || remaining.is_zero() {
         return Err(bad());
     }
-    let candidates: Vec<usize> = c
-        .failover
-        .candidates(
-            &d.host,
-            primary,
-            c.nodes.len(),
-            c.peers_of(primary),
-            matches!(exit, Exit::Regional(_)),
-        )
+    let candidates: Vec<usize> = c.candidates(&d.host, primary, exit)
         .into_iter()
         .filter(|idx| !tried.contains(idx))
         .collect();
@@ -573,11 +566,11 @@ pub async fn dial_failover_retry(
             Ok(Ok(pipe)) => return Ok((pipe, idx)),
             Ok(Err(e)) => {
                 last_err = e;
-                c.failover.mark_bad(&d.host, idx);
+                c.failed_node(&d.host, idx);
             }
             Err(_) => {
                 last_err = io::ErrorKind::TimedOut.into();
-                c.failover.mark_bad(&d.host, idx);
+                c.failed_node(&d.host, idx);
             }
         }
     }

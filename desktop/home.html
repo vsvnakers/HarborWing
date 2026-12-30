@@ -43,6 +43,10 @@
 <section hidden id="nodes">
 <article class="channels-card" id="channelsCard">
 <div class="row wrap"><h3 data-i18n="ch_title">分流策略组</h3><span id="channelBadge" class="tag"></span><span class="small" data-i18n="ch_desc">按服务分组单独指定地区、直连或具体节点</span><button data-do="addChannel" class="right" data-i18n="ch_add">＋ 自定义分组</button><button id="channelToggle" class="bare ch-collapse" data-do="toggleChannelsBox" aria-expanded="true"></button></div>
+<div id="aiHint" class="ai-hint" hidden>
+<span data-i18n="ai_hint">当前主节点在香港，部分 AI 服务可能受地区限制。</span>
+<button type="button" class="gp-pill" data-do="aiSmart" data-i18n="ai_fix">一键让 AI 流量避开香港</button>
+</div>
 <div id="groupTabs" class="group-tabs" role="tablist" aria-label="分流策略组"></div>
 <div id="channelGrid" class="group-panel"></div>
 </article>
@@ -86,7 +90,7 @@
 <article class="clinic-card">
 <div class="row wrap"><h3 data-i18n="clinic_title">访问诊所 · 网址故障一键排查</h3><span class="small" data-i18n="clinic_desc">输入打不开或报错（如 ERR_CONNECTION_RESET）的网址，自动判断是本地 Wi-Fi、分流规则、DNS、当前节点 IP 还是目标站点问题</span></div>
 <div class="row wrap"><input id="clinicInput" data-i18n-ph="clinic_ph" placeholder="粘贴打不开的网址或域名，例如 https://example.com"><button id="clinicRunBtn" class="primary" data-do="runClinic" data-i18n="clinic_run">开始排查</button></div>
-<div class="gp-pills clinic-samples"><span class="small" data-i18n="clinic_quick">常用测试：</span><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.google.com">Google</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://github.com">GitHub</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://chatgpt.com">ChatGPT</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://gemini.google.com">Gemini</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.baidu.com">百度 (直连)</button></div>
+<div class="gp-pills clinic-samples"><span class="small" data-i18n="clinic_quick">常用测试：</span><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.google.com">Google</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://github.com">GitHub</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://chatgpt.com">ChatGPT</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://gemini.google.com">Gemini</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://claude.ai">Claude</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.baidu.com">百度 (直连)</button></div>
 <div id="clinicResult"></div>
 </article>
 <article class="clinic-radar-card">

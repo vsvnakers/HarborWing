@@ -9,6 +9,109 @@ import updater
 
 
 class TestP012Features(unittest.TestCase):
+    def test_ai_policy_candidates_and_keepalive(self):
+        import filters, health, bridge
+        pool = [dict(name=name, type="http", server="192.0.2.1", port=8080)
+                for name in ("HKG JP", "澳門 US", "US 剩余流量", "SG", "JP", "US", "unknown")]
+        pool[3]["disabled"] = True
+        delays = dict(enumerate((1, 2, 3, 4, 30, 55, 5)))
+        stats = health.NodeStats()
+        stats.record(4, -1)
+        self.assertEqual(filters.normalize_action("region:ai"), "REGION:AI")
+        self.assertEqual(filters.resolve_region("AI", pool, delays), 4)
+        self.assertEqual(filters.resolve_region("AI", pool, delays, stats), 5)
+        self.assertIn("US", filters.describe_action("REGION:AI", pool, delays=delays, stats=stats))
+        self.assertEqual(filters.resolve_exit("REGION:AI", {}, pool[:4], strict=False), "REJECT")
+        for strict, expected in ((False, "N5"), (True, "AI:N5")):
+            cfg = bridge.config(pool, 5, 7890, "PROXY", "REGION:AI ai.test", delays=delays,
+                                stats=stats, strict_exits=strict, dynamic_group=health.GROUP)
+            health.enable(cfg, 5, "https://example.org", explicit_group=True)
+            self.assertEqual(cfg["rules"], ["DOMAIN-SUFFIX,ai.test," + expected, "MATCH,HarborWing"])
+            self.assertEqual((cfg["keep-alive-idle"], cfg["keep-alive-interval"]), (15, 15))
+            if strict:
+                self.assertEqual(cfg["ai-eligible"], [False]*4 + [True, True, False])
+
+    def test_ai_loopback_with_live_selector(self):
+        import bridge, cores, health
+
+        async def exercise(engine):
+            seen = []
+            async def proxy(reader, writer):
+                try:
+                    header = await reader.readuntil(b"\r\n\r\n")
+                    if header.startswith(b"CONNECT "):
+                        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        await writer.drain()
+                        await reader.readuntil(b"\r\n\r\n")
+                    seen.append(writer.get_extra_info("sockname")[1])
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            async with await asyncio.start_server(proxy, "127.0.0.1", 0) as jp, \
+                       await asyncio.start_server(proxy, "127.0.0.1", 0) as hk:
+                pool = [dict(name=name, type="http", server="127.0.0.1", port=s.sockets[0].getsockname()[1])
+                        for name, s in (("JP", jp), ("HKG", hk))]
+                with mock.patch("service.b.load", return_value={}):
+                    svc = service.Service(lambda _: None)
+                svc.data.update(engine=engine, nodes=pool, selected=0, automatic=True, port=bridge.freeport(),
+                                default="PROXY", lines="REGION:AI ai.test")
+                cfg, _, _ = svc.config("local", svc.data)
+                if engine == "rust":
+                    cfg["fallback"] = True
+                core = cores.create(engine)
+                try:
+                    await core.start(cfg)
+                    await asyncio.to_thread(health.select, core, 1)
+                    for host in ("ai.test", "ordinary.test"):
+                        reader, writer = await asyncio.open_connection("127.0.0.1", cfg["mixed-port"])
+                        try:
+                            writer.write(f"GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                            await writer.drain()
+                            self.assertIn(b"200", await asyncio.wait_for(reader.readline(), 5))
+                        finally:
+                            writer.close()
+                            await writer.wait_closed()
+                    self.assertEqual(seen, [n["port"] for n in pool])
+                finally:
+                    await core.stop()
+
+        engines = ["rust"] if cores.rust_binary() else []
+        try:
+            bridge.binary()
+            engines.append("mihomo")
+        except RuntimeError:
+            pass
+        if not engines:
+            self.skipTest("no local engine")
+        for engine in engines:
+            with self.subTest(engine=engine):
+                asyncio.run(exercise(engine))
+
+    def test_ai_clinic_respects_effective_exit_and_repair(self):
+        import clinic
+        with mock.patch("service.b.load", return_value={}), mock.patch("service.b.save"):
+            svc = service.Service(lambda _: None)
+            svc.data.update(default="PROXY", lines="", selected=0,
+                            nodes=[dict(name=n, type="http", server="192.0.2.1", port=8080)
+                                   for n in ("HK 01", "Tokyo")])
+            svc.mode = "local"
+            svc.core = mock.Mock()
+            for host in ("chatgpt.com", "gemini.google.com", "daily-cloudcode-pa.googleapis.com", "claude.ai"):
+                report = asyncio.run(clinic.diagnose_url(svc, host))
+                self.assertEqual(report["verdict"]["code"], "ai_region_hk")
+                self.assertEqual(report["verdict"]["actions"][0]["kind"], "ai_smart")
+            target = clinic.parse_target("chatgpt.com")
+            for action in ("DIRECT", "BLOCK", "N1", "REGION:AI"):
+                self.assertIsNone(clinic._ai_verdict(svc, target, dict(action=action)))
+            self.assertIsNone(clinic._ai_verdict(svc, clinic.parse_target("notchatgpt.com"), dict(action="PROXY")))
+            svc.core = None
+            next(c for c in svc.data["channels"] if c["id"] == "gemini").update(enabled=True, exit="N0")
+            asyncio.run(svc.action(dict(cmd="channel", action="aiSmart", id="ai")))
+            for host in ("chatgpt.com", "gemini.google.com"):
+                self.assertEqual(clinic._classify_route(svc, clinic.parse_target(host))["action"], "REGION:AI")
+
     def test_userinfo_header_parsing(self):
         info = nodes.parse_userinfo("upload=1048576; download=2097152; total=10737418240; expire=1893456000")
         self.assertEqual(info["upload"], 1048576)

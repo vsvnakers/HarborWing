@@ -581,7 +581,10 @@ tbody tr:hover{background:color-mix(in srgb,var(--tint) 65%,transparent)}
 .diag-row small{display:block;color:var(--sub);font-size:12px;margin-top:2px;line-height:1.5}
 .diag-row button{padding:5px 10px;font-size:12px;flex-shrink:0}
 .clinic-card,.clinic-radar-card{display:grid;gap:12px}
-.clinic-samples{margin-top:-2px}
+.ai-hint:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;background:var(--tint);color:var(--text);font-size:13px;padding:8px 12px;border-radius:12px;min-width:0}
+.ai-hint .gp-pill{margin-left:auto;color:var(--blue)}
+.ai-hint span,.ai-hint button,.clinic-verdict button,.clinic-verdict strong,.clinic-samples .gp-pill,.gp-pills .ai-policy{max-width:100%;white-space:normal;overflow-wrap:anywhere;height:auto}
+.clinic-samples{margin-top:-2px;max-width:100%;flex-wrap:wrap}
 .clinic-verdict{display:grid;gap:8px;padding:14px 16px;border-radius:14px;border:1px solid var(--line);margin-top:4px}
 .clinic-verdict.ok{background:var(--mint);border-color:color-mix(in srgb,var(--green) 40%,transparent)}
 .clinic-verdict.warn{background:var(--amber-bg);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}

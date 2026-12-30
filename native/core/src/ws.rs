@@ -6,6 +6,8 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::{
     collections::VecDeque,
+    future::Future,
+    time::Duration,
     io,
     pin::Pin,
     task::{Context, Poll},
@@ -14,6 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+const PING_IDLE: Duration = Duration::from_secs(25);
 const MAX_WRITE_CHUNK: usize = 65520;
 
 #[derive(Clone, Debug)]
@@ -351,6 +354,9 @@ struct WsStream {
     pending_ctrl: VecDeque<Vec<u8>>,
     closing_sent: bool,
     rng_state: u64,
+    ping: Pin<Box<tokio::time::Sleep>>,
+    last_write: tokio::time::Instant,
+    flush_control: bool,
 }
 
 impl WsStream {
@@ -366,6 +372,9 @@ impl WsStream {
             pending_ctrl: VecDeque::new(),
             closing_sent: false,
             rng_state,
+            ping: Box::pin(tokio::time::sleep(PING_IDLE)),
+            last_write: tokio::time::Instant::now(),
+            flush_control: false,
         }
     }
 
@@ -489,6 +498,7 @@ impl WsStream {
                         )));
                     }
                     Poll::Ready(Ok(n)) => {
+                        self.last_write = tokio::time::Instant::now();
                         self.write_pos += n;
                         if self.write_pos >= self.write_buf.len() {
                             self.write_buf.clear();
@@ -499,12 +509,37 @@ impl WsStream {
                 }
             }
             if let Some(ctrl) = self.pending_ctrl.pop_front() {
+                self.flush_control = true;
                 self.write_buf = ctrl;
                 self.write_pos = 0;
                 continue;
             }
+            if self.flush_control {
+                std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+                self.flush_control = false;
+            }
             return Poll::Ready(Ok(()));
         }
+    }
+
+    // The relay always keeps a read pending. Share its waker and serialize all
+    // frames through one writer, including partial writes under backpressure.
+    fn heartbeat(&mut self, cx: &mut Context<'_>) {
+        if self.closing_sent || self.read_eof || self.ping.as_mut().poll(cx).is_pending() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut next = self.last_write + PING_IDLE;
+        if now >= next {
+            if self.write_buf.is_empty() && self.pending_ctrl.is_empty() && !self.flush_control {
+                let mut frame = Vec::new();
+                encode_frame(9, &[], next_mask(&mut self.rng_state), &mut frame);
+                self.pending_ctrl.push_back(frame);
+            }
+            next = now + PING_IDLE;
+        }
+        self.ping.as_mut().reset(next);
+        let _ = self.ping.as_mut().poll(cx);
     }
 }
 
@@ -516,8 +551,14 @@ impl AsyncRead for WsStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            if !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
-                let _ = this.poll_flush_writes(cx);
+            this.heartbeat(cx);
+            if this.flush_control || !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
+                if let Poll::Ready(Err(e)) = this.poll_flush_writes(cx) {
+                    // A peer may close immediately after its final data and Close.
+                    if !this.read_eof {
+                        return Poll::Ready(Err(e));
+                    }
+                }
             }
             if !this.read_ready.is_empty() {
                 let cap = buf.remaining().min(this.read_ready.len());
@@ -535,8 +576,14 @@ impl AsyncRead for WsStream {
                 return Poll::Ready(Ok(()));
             }
             this.try_parse_frames()?;
-            if !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
-                let _ = this.poll_flush_writes(cx);
+            this.heartbeat(cx);
+            if this.flush_control || !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
+                if let Poll::Ready(Err(e)) = this.poll_flush_writes(cx) {
+                    // A peer may close immediately after its final data and Close.
+                    if !this.read_eof {
+                        return Poll::Ready(Err(e));
+                    }
+                }
             }
             if !this.read_ready.is_empty() || this.read_eof {
                 continue;
@@ -641,6 +688,24 @@ mod tests {
         assert_eq!(parse_path_ed("no-slash").unwrap(), ("/no-slash".into(), 0));
         assert_eq!(parse_path_ed("").unwrap(), ("/".into(), 0));
         assert!(parse_path_ed("/bad space").is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_ping_is_masked_and_pong_is_transparent() {
+        let (io, mut peer) = tokio::io::duplex(32);
+        let mut ws = WsStream::new(Box::new(io), vec![], 42);
+        ws.last_write -= PING_IDLE;
+        ws.ping.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(10));
+        let server = async {
+            let mut frame = [0; 6];
+            peer.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame[..2], &[0x89, 0x80]);
+            peer.write_all(&[0x8a, 0, 0x82, 1, 42]).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (_, result) = tokio::join!(server, ws.read_u8());
+            assert_eq!(result.unwrap(), 42);
+        }).await.unwrap();
     }
 
     #[tokio::test]

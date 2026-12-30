@@ -3,9 +3,11 @@ from ipaddress import ip_address, ip_network
 import re
 from urllib.parse import urlsplit
 from engine import domain
+import nodes as node_mod
 
 REGIONS = (
-    ("HK", "香港", ("香港", "🇭🇰", "hong kong", "hongkong", "hk")),
+    ("HK", "香港", ("香港", "🇭🇰", "hong kong", "hongkong", "hong-kong", "hk", "hkg")),
+    ("MO", "澳门", ("澳门", "澳門", "🇲🇴", "macau", "macao", "mo", "mfm")),
     ("TW", "台湾", ("台湾", "台灣", "🇹🇼", "taiwan", "tw", "台北", "taipei")),
     ("JP", "日本", ("日本", "🇯🇵", "japan", "jp", "东京", "tokyo", "大阪", "osaka")),
     ("SG", "新加坡", ("新加坡", "狮城", "🇸🇬", "singapore", "sg")),
@@ -18,6 +20,8 @@ REGIONS = (
     ("EU", "欧洲", ("欧洲", "歐洲", "🇪🇺", "europe", "eu", "荷兰", "法国", "瑞士", "芬兰", "瑞典")),
 )
 REGION_LABELS = {code: label for code, label, _ in REGIONS}
+AI_REGIONS = frozenset(("US", "JP", "SG", "TW", "KR", "UK", "DE", "CA", "AU", "EU"))
+REGION_LABELS["AI"] = "AI 优选（避开香港）"
 _REGION_RES = []
 for _code, _label, _kws in REGIONS:
     _parts = [rf"(?<![a-z]){re.escape(k)}(?![a-z])" if k.isascii() and k.isalpha() and len(k) <= 3 else re.escape(k) for k in _kws]
@@ -42,11 +46,19 @@ def available_regions(nodes):
     return [buckets[code] for code, _, _ in REGIONS if code in buckets]
 
 
+def ai_eligible(node):
+    return (not node.get("disabled") and node.get("enabled") is not False
+            and node.get("type") != "disabled" and not node_mod.is_info_node(node)
+            and (node_region(node.get("name")) or ("",))[0] in AI_REGIONS)
+
+
 def resolve_region(code, nodes, delays=None, stats=None):
     code = str(code or "").upper()
     if code not in REGION_LABELS:
         return None
-    matches = [i for i, n in enumerate(nodes or ()) if (node_region(n.get("name", "")) or ("",))[0] == code]
+    matches = [i for i, n in enumerate(nodes or ())
+               if (ai_eligible(n) if code == "AI" else
+                   n.get("type") != "disabled" and (node_region(n.get("name")) or ("",))[0] == code)]
     if not matches:
         return None
     def rank(i):
@@ -54,7 +66,7 @@ def resolve_region(code, nodes, delays=None, stats=None):
         if d and d > 0:
             score = stats.score(i, d) if stats is not None else int(d)
             return (0, score, i)
-        return (1, 0, i)
+        return (2 if code == "AI" and i in (delays or {}) else 1, 0, i)
     return min(matches, key=rank)
 
 
@@ -93,6 +105,11 @@ def resolve_exit(ex, actions, nodes=(), delays=None, stats=None, strict=True):
         code = act[7:]
         node_list = () if isinstance(nodes, int) else (nodes or ())
         idx = resolve_region(code, node_list, delays=delays, stats=stats)
+        if code == "AI":
+            # Never silently drop an unmatched AI rule into the default route.
+            if idx is None:
+                return "REJECT"
+            return f"AI:N{idx}" if actions.get("strict_exits") else f"N{idx}"
         if idx is not None:
             return f"REGION:N{idx}" if actions.get("strict_exits") else f"N{idx}"
         if strict:

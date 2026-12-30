@@ -252,15 +252,18 @@ def _classify_route(svc, target):
     detail_text = filters.preview_detail(
         d.get("lines", ""), target["url"], d.get("default", "DIRECT"),
         channels=channels, nodes=d.get("nodes", ()),
+        selected=svc.guard.active if svc.guard else d.get("selected", 0),
         delays=svc.delays, stats=svc.node_stats,
     )
     act = ""
+    channel_id = ""
     for ch in channels or ():
         if not isinstance(ch, dict) or not ch.get("enabled"):
             continue
         doms = list(filters.CHANNEL_DOMAINS.get(ch.get("preset") or "", ())) + filters.parse_domain_list(ch.get("domains") or "")
         if any(host == dom or host.endswith("." + dom) for dom in doms):
             act = str(ch.get("exit") or "PROXY").upper()
+            channel_id = ch.get("id", "")
             break
     if not act:
         _, act, _ = filters.preview(d.get("lines", ""), target["url"], d.get("default", "DIRECT"))
@@ -273,9 +276,30 @@ def _classify_route(svc, target):
         return dict(id="routing", ok=False, status="warn", action="BLOCK", bypassHit="",
                     title="分流规则与排除项",
                     detail=f"当前规则将该网址设为「拦截」（{detail_text}）")
-    return dict(id="routing", ok=True, status="ok", action=act, bypassHit="",
+    return dict(id="routing", ok=True, status="ok", action=act, channel=channel_id, bypassHit="",
                 title="分流规则与排除项",
                 detail=detail_text)
+
+
+def _ai_verdict(svc, target, routing):
+    host, action = target["host"], routing["action"]
+    if action in ("DIRECT", "BLOCK") or (svc.mode == "follow" and svc.core) or routing.get("bypassHit"):
+        return None
+    if not any(host == d or host.endswith("." + d) for d in filters.CHANNEL_DOMAINS["ai"]):
+        return None
+    nodes = svc.data.get("nodes", [])
+    idx = svc.guard.active if svc.guard else svc.data.get("selected", 0)
+    if filters.is_node_action(action):
+        idx = int(action[1:])
+    elif filters.is_region_action(action):
+        idx = filters.resolve_region(action[7:], nodes, svc.delays, svc.node_stats)
+    if idx is None or not 0 <= idx < len(nodes) or (filters.node_region(nodes[idx]["name"]) or ("",))[0] != "HK":
+        return None
+    return dict(level="warn", code="ai_region_hk",
+                title="当前出口为香港节点，Google AI / OpenAI / Claude 可能受地区限制",
+                summary="根据节点名称和分流规则判断，实际可用性取决于出口 IP 和服务支持范围。",
+                actions=[dict(kind="ai_smart", id=routing.get("channel") or "ai",
+                              label="将 AI 流量切换为非香港优选（REGION:AI）")])
 
 
 def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy_step, alts):
@@ -294,6 +318,9 @@ def _build_verdict(svc, target, local_net, routing, dns_step, direct_step, proxy
             summary="本机目前无法连通基础公网，请先检查 Wi-Fi、网线、路由器或系统代理/虚拟网卡冲突。",
             actions=[dict(kind="resume", label="刷新网络与重置连接池")],
         )
+
+    if verdict := _ai_verdict(svc, target, routing):
+        return verdict
 
     if routing["action"] == "BLOCK":
         return dict(
@@ -415,6 +442,9 @@ async def diagnose_url(svc, raw_target):
     host, port = target["host"], target["port"]
     use_tls = target["scheme"] == "https"
     routing = _classify_route(svc, target)
+
+    if svc.core and (verdict := _ai_verdict(svc, target, routing)):
+        return dict(target=target, steps=[routing], verdict=verdict, at=int(time.time()))
 
     # Run independent local/DNS/direct probes concurrently
     local_net, dns_step, direct_step = await aio.gather(
