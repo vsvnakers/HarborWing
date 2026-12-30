@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: ${{ github.ref_name == 'develop' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: 55
     outputs:
       version: ${{ steps.channel.outputs.version }}
