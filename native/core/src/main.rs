@@ -72,6 +72,8 @@ fn run() -> io::Result<()> {
         }
         result => result?,
     };
+    // Config owns the compiled tables. Release the startup JSON before serving.
+    drop(data);
     reply(0, core.ready());
     for line in lines {
         let msg: Value = serde_json::from_str(&line?)?;

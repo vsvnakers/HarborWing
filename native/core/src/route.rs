@@ -6,7 +6,7 @@ use crate::{
     geo::{self, GeoIpTag, GeoSiteTag},
     Endpoint,
 };
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -758,12 +758,43 @@ impl Config {
     }
 }
 
+// A rule is chosen by configuration order, not longest-prefix match.
+// Store only populated masks, and binary-search their sorted network addresses.
+type PrefixRows<T> = Vec<(T, usize, Exit)>;
+struct PrefixIndex<T>(Vec<(T, PrefixRows<T>)>);
+
+impl<T: Copy + Ord + std::ops::BitAnd<Output = T>> PrefixIndex<T> {
+    fn compile(mut groups: HashMap<T, PrefixRows<T>>) -> Self {
+        for entries in groups.values_mut() {
+            entries.sort_unstable_by_key(|&(net, order, _)| (net, order));
+            entries.dedup_by_key(|entry| entry.0);
+            entries.shrink_to_fit();
+        }
+        Self(groups.into_iter().collect())
+    }
+
+    fn find(&self, address: T, mut best: usize) -> Option<(usize, Exit)> {
+        let mut result = None;
+        for (mask, rows) in &self.0 {
+            let key = address & *mask;
+            if let Ok(i) = rows.binary_search_by_key(&key, |row| row.0) {
+                let (_, order, exit) = rows[i];
+                if order < best {
+                    best = order;
+                    result = Some((order, exit));
+                }
+            }
+        }
+        result
+    }
+}
+
 struct Rules {
-    exact: HashMap<String, (usize, Exit, &'static str)>,
-    suffix: HashMap<String, (usize, Exit, &'static str)>,
-    ports: HashMap<u16, (usize, Exit, &'static str)>,
-    v4_nets: Vec<(Ipv4Net, usize, Exit, &'static str)>,
-    v6_nets: Vec<(Ipv6Net, usize, Exit, &'static str)>,
+    exact: HashMap<Box<str>, (usize, Exit)>,
+    suffix: HashMap<Box<str>, (usize, Exit)>,
+    ports: HashMap<u16, (usize, Exit)>,
+    v4_nets: PrefixIndex<u32>,
+    v6_nets: PrefixIndex<u128>,
     special: Vec<SpecialRule>,
     has_proc_rules: bool,
     first_resolve_geoip: Option<usize>,
@@ -774,8 +805,8 @@ impl Rules {
         let mut exact = HashMap::new();
         let mut suffix = HashMap::new();
         let mut ports = HashMap::new();
-        let mut v4_nets = Vec::new();
-        let mut v6_nets = Vec::new();
+        let mut v4_nets = HashMap::<_, PrefixRows<u32>>::new();
+        let mut v6_nets = HashMap::<_, PrefixRows<u128>>::new();
         let mut special = Vec::new();
         let mut has_proc_rules = false;
         let mut first_resolve_geoip: Option<usize> = None;
@@ -783,14 +814,16 @@ impl Rules {
         let raw_rules = rules.as_array().ok_or_else(bad)?;
         let mut last_is_match = false;
         for (prio, rule) in raw_rules.iter().enumerate() {
-            let mut fields: Vec<_> = rule.as_str().ok_or_else(bad)?.split(',').collect();
-            let no_resolve = if fields.last() == Some(&"no-resolve") {
-                fields.pop();
-                true
-            } else {
-                false
-            };
-            let exit = match fields.pop().ok_or_else(bad)? {
+            let raw = rule.as_str().ok_or_else(bad)?;
+            let stripped = raw.strip_suffix(",no-resolve");
+            let no_resolve = stripped.is_some();
+            let (condition, action) = stripped.unwrap_or(raw).rsplit_once(',').ok_or_else(bad)?;
+            let (kind, arg) = condition.split_once(',').unwrap_or((condition, ""));
+            if arg.contains(',') || (kind == "MATCH" && condition != "MATCH")
+                || (kind != "MATCH" && !condition.contains(',')) {
+                return Err(bad());
+            }
+            let exit = match action {
                 "DIRECT" => Exit::Direct,
                 "REJECT" => Exit::Reject,
                 "HarborWing" if has_group => Exit::Group,
@@ -806,8 +839,8 @@ impl Rules {
                 name => Exit::Node(index(name, count)?),
             };
             last_is_match = false;
-            match fields.as_slice() {
-                ["MATCH"] => {
+            match [kind, arg] {
+                ["MATCH", ""] => {
                     last_is_match = true;
                     special.push(SpecialRule {
                         prio,
@@ -826,13 +859,13 @@ impl Rules {
                 }
                 ["DOMAIN", v] => {
                     exact
-                        .entry(v.to_ascii_lowercase())
-                        .or_insert((prio, exit, "DOMAIN"));
+                        .entry(v.to_ascii_lowercase().into_boxed_str())
+                        .or_insert((prio, exit));
                 }
                 ["DOMAIN-SUFFIX", v] => {
                     suffix
-                        .entry(v.to_ascii_lowercase())
-                        .or_insert((prio, exit, "DOMAIN-SUFFIX"));
+                        .entry(v.to_ascii_lowercase().into_boxed_str())
+                        .or_insert((prio, exit));
                 }
                 ["DOMAIN-KEYWORD", v] if !v.is_empty() => {
                     special.push(SpecialRule {
@@ -844,7 +877,7 @@ impl Rules {
                 }
                 ["DST-PORT", v] => {
                     let p: u16 = v.parse().map_err(|_| bad())?;
-                    ports.entry(p).or_insert((prio, exit, "DST-PORT"));
+                    ports.entry(p).or_insert((prio, exit));
                 }
                 ["NETWORK", v] => {
                     let is_udp = match v.to_ascii_lowercase().as_str() {
@@ -859,13 +892,11 @@ impl Rules {
                         kind: "NETWORK",
                     });
                 }
-                ["IP-CIDR", v] => match v.parse::<IpNet>().map_err(|_| bad())? {
-                    IpNet::V4(net) => v4_nets.push((net, prio, exit, "IP-CIDR")),
-                    IpNet::V6(net) => v6_nets.push((net, prio, exit, "IP-CIDR6")),
-                },
-                ["IP-CIDR6", v] => match v.parse::<IpNet>().map_err(|_| bad())? {
-                    IpNet::V6(net) => v6_nets.push((net, prio, exit, "IP-CIDR6")),
-                    IpNet::V4(net) => v4_nets.push((net, prio, exit, "IP-CIDR")),
+                ["IP-CIDR" | "IP-CIDR6", v] => match v.parse::<IpNet>().map_err(|_| bad())? {
+                    IpNet::V4(net) => v4_nets.entry(u32::from(net.netmask())).or_default()
+                        .push((u32::from(net.network()), prio, exit)),
+                    IpNet::V6(net) => v6_nets.entry(u128::from(net.netmask())).or_default()
+                        .push((u128::from(net.network()), prio, exit)),
                 },
                 ["PROCESS-NAME", v] if !v.trim().is_empty() => {
                     has_proc_rules = true;
@@ -908,8 +939,8 @@ impl Rules {
             exact,
             suffix,
             ports,
-            v4_nets,
-            v6_nets,
+            v4_nets: PrefixIndex::compile(v4_nets),
+            v6_nets: PrefixIndex::compile(v6_nets),
             special,
             has_proc_rules,
             first_resolve_geoip,
@@ -926,9 +957,9 @@ impl Rules {
     ) -> (usize, Exit, &'static str) {
         let mut best: (usize, Exit, &'static str) = (usize::MAX, Exit::Reject, "REJECT");
 
-        if let Some(&hit) = self.exact.get(&d.host) {
+        if let Some(&hit) = self.exact.get(d.host.as_str()) {
             if hit.0 < best.0 {
-                best = hit;
+                best = (hit.0, hit.1, "DOMAIN");
             }
         }
 
@@ -937,7 +968,7 @@ impl Rules {
             loop {
                 if let Some(&hit) = self.suffix.get(rem) {
                     if hit.0 < best.0 {
-                        best = hit;
+                        best = (hit.0, hit.1, "DOMAIN-SUFFIX");
                     }
                 }
                 match rem.find('.') {
@@ -949,7 +980,7 @@ impl Rules {
 
         if let Some(&hit) = self.ports.get(&d.port) {
             if hit.0 < best.0 {
-                best = hit;
+                best = (hit.0, hit.1, "DST-PORT");
             }
         }
 
@@ -964,31 +995,14 @@ impl Rules {
             })
         };
 
-        if !self.v4_nets.is_empty() || !self.v6_nets.is_empty() {
+        if !self.v4_nets.0.is_empty() || !self.v6_nets.0.is_empty() {
             if let Some(ip) = get_ip(&mut parsed_ip) {
-                match ip {
-                    IpAddr::V4(v4) => {
-                        for &(net, prio, exit, kind) in &self.v4_nets {
-                            if prio >= best.0 {
-                                break;
-                            }
-                            if net.contains(&v4) {
-                                best = (prio, exit, kind);
-                                break;
-                            }
-                        }
-                    }
-                    IpAddr::V6(v6) => {
-                        for &(net, prio, exit, kind) in &self.v6_nets {
-                            if prio >= best.0 {
-                                break;
-                            }
-                            if net.contains(&v6) {
-                                best = (prio, exit, kind);
-                                break;
-                            }
-                        }
-                    }
+                let (hit, kind) = match ip {
+                    IpAddr::V4(v4) => (self.v4_nets.find(v4.into(), best.0), "IP-CIDR"),
+                    IpAddr::V6(v6) => (self.v6_nets.find(v6.into(), best.0), "IP-CIDR6"),
+                };
+                if let Some((prio, exit)) = hit {
+                    best = (prio, exit, kind);
                 }
             }
         }
@@ -1036,6 +1050,37 @@ impl Rules {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cidr_priority_is_by_order_even_across_masks_and_reload() {
+        let c = Config::read(&json!({"proxies": [], "rules": [
+            "DST-PORT,8443,DIRECT",
+            "IP-CIDR,10.9.8.7/8,REJECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT",
+            "IP-CIDR,10.1.1.1/32,DIRECT",
+            "IP-CIDR6,2001:db8::1234/32,REJECT",
+            "IP-CIDR6,2001:db8::1/128,DIRECT",
+            "IP-CIDR,0.0.0.0/0,DIRECT",
+            "IP-CIDR6,::/0,DIRECT",
+            "MATCH,REJECT"
+        ]})).unwrap();
+        for (host, kind) in [("10.1.1.1", "IP-CIDR"), ("2001:db8::1", "IP-CIDR6")] {
+            let ep = Endpoint::new(host, 443).unwrap();
+            assert_eq!(c.route(&ep), (Exit::Reject, kind));
+            let ep = Endpoint::new(host, 8443).unwrap();
+            assert_eq!(c.route(&ep), (Exit::Direct, "DST-PORT"));
+        }
+        for host in ["192.0.2.1", "2001:db9::1"] {
+            assert_eq!(c.route(&Endpoint::new(host, 443).unwrap()).0, Exit::Direct);
+        }
+        let ep = Endpoint::new("10.1.1.1", 443).unwrap();
+        for invalid in ["IP-CIDR,127.0.0.1/33,DIRECT", "MATCH,,REJECT", "DOMAIN,DIRECT"] {
+            assert!(c.reload_rules(&json!([invalid, "MATCH,DIRECT"])).is_err());
+            assert_eq!(c.route(&ep).0, Exit::Reject);
+        }
+        c.reload_rules(&json!(["IP-CIDR,10.1.1.1/32,DIRECT", "MATCH,REJECT"])).unwrap();
+        assert_eq!(c.route(&ep).0, Exit::Direct);
+    }
 
     #[test]
     fn ordered() {
