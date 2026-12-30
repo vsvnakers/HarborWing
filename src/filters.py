@@ -353,6 +353,17 @@ def normalize(value):
                 raise ValueError("未知 GEOSITE 标签，请检查 geosite.dat")
         return f"geosite:{tag}"
     if low.startswith(("keyword:","network:","port:")): raise ValueError("关键词、协议或端口格式无效")
+    if "*" in low and "://" not in low:
+        if low.startswith("*") and low.endswith("*") and len(low) > 2 and "*" not in low[1:-1]:
+            kw = low[1:-1].strip(".")
+            if re.fullmatch(r"[a-z0-9._-]{1,128}", kw):
+                return f"keyword:{kw}"
+        elif low.startswith("*") and not low.startswith("*.") and len(low) > 1 and "*" not in low[1:]:
+            body = low[1:].lstrip(".")
+            if body and "." not in body and re.fullmatch(r"[a-z0-9_-]{1,128}", body):
+                return f"keyword:{body}"
+            if body and "." in body:
+                return host_of(body)
     if "/" in value and "://" not in value:
         try: return str(ip_network(value,strict=False))
         except ValueError: raise ValueError("请检查 CIDR，网址需带 http:// 或 https://")
@@ -540,20 +551,29 @@ _PRIVATE_CIDRS = (
 )
 _PRIVATE_DOMAINS = ("localhost", "local", "lan", "home.arpa", "internal")
 _BUILTIN_CN_DOMAINS = (
-    "cn", "baidu.com", "bdstatic.com", "qq.com", "weixin.qq.com", "wechat.com",
+    "cn", "baidu.com", "bdstatic.com", "qq.com", "weixin.qq.com", "wechat.com", "wework.qq.com", "wx.qq.com",
     "tencent.com", "tencent-cloud.net", "tencent-cloud.com", "gtimg.com", "myqcloud.com", "qcloud.com",
     "wegame.com", "wegame.com.cn", "gcloudsdk.com", "gcloudcs.com", "anticheatexpert.com", "igamecj.com",
     "mihoyo.com", "wmsjsteam.com", "steamcontent.com", "steamserver.net", "battlenet.com.cn", "blizzard.cn",
-    "taobao.com", "tmall.com", "alicdn.com", "alipay.com", "jd.com", "360buyimg.com",
-    "bilibili.com", "hdslb.com", "zhihu.com", "zhimg.com", "douyin.com", "bytedance.com",
-    "toutiao.com", "163.com", "126.com", "weibo.com", "sina.com.cn", "xiaomi.com",
+    "taobao.com", "tmall.com", "alicdn.com", "alipay.com", "alipayobjects.com", "antgroup.com",
+    "alibaba.com", "alibaba-inc.com", "aliyun.com", "aliyuncs.com", "1688.com", "amap.com", "autonavi.com",
+    "dingtalk.com", "dingtalkapps.com", "dingding.xin", "laiwang.com", "ddurl.to",
+    "youku.com", "ykimg.com", "ele.me", "fliggy.com",
+    "feishu.cn", "feishu.net", "feishucdn.com", "larkoffice.com", "larksuite.com",
+    "volcengine.com", "volccdn.com", "bytetos.com", "byteimg.com", "snssdk.com", "pstatp.com",
+    "wps.cn", "wps.com", "kdocs.cn", "wpscdn.cn", "shimo.im", "teambition.com", "sapsf.cn", "sap.cn",
+    "jd.com", "360buyimg.com", "bilibili.com", "hdslb.com", "zhihu.com", "zhimg.com", "douyin.com", "bytedance.com",
+    "toutiao.com", "163.com", "126.com", "126.net", "netease.com", "weibo.com", "sina.com.cn", "xiaomi.com",
     "mi.com", "huawei.com", "huaweicloud.com", "meituan.com", "pinduoduo.com", "ctrip.com",
     "csdn.net", "gitee.com", "xiaohongshu.com", "xhscdn.com", "kuaishou.com",
+    "ximalaya.com", "xmcdn.com", "kugou.com", "kuwo.cn",
     "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "delivery.mp.microsoft.com",
     "icloud.com.cn", "cdn-apple.com", "mzstatic.com", "aaplimg.com",
     "kunluncan.com", "alikunlun.com", "qiniucdn.com", "clouddn.com", "upyun.com",
     "ksyun.com", "cdngslb.com", "chinanetcenter.com", "bytedns.net", "volcglb.com",
     "cdntips.net", "myhuaweicloud.com", "geetest.com", "unionpay.com", "95516.com",
+    "cmbchina.com", "abchina.com", "ccb.com", "bankcomm.com", "pingan.com",
+    "citicbank.com", "cebbank.com", "psbc.com", "10010.com",
     "deepseek.com", "moonshot.cn", "kimi.ai", "doubao.com", "zhipuai.cn", "bigmodel.cn",
     "qianwen.com", "modelscope.cn", "npmmirror.com", "aliyundrive.com", "alipan.com",
     "quark.cn", "baidupcs.com", "gaode.com", "didi.cn", "sf-express.com", "cainiao.com",
@@ -569,10 +589,11 @@ _BUILTIN_ADS_DOMAINS = (
 )
 _BUILTIN_CN_CIDRS = (
     "1.0.1.0/24", "1.0.2.0/23", "1.0.8.0/21", "1.2.0.0/16", "14.0.0.0/8", "27.0.0.0/8",
-    "36.0.0.0/8", "39.0.0.0/8", "42.0.0.0/8", "49.0.0.0/8", "58.0.0.0/8", "59.0.0.0/8",
+    "36.0.0.0/8", "39.0.0.0/8", "42.0.0.0/8", "47.92.0.0/14", "47.96.0.0/12",
+    "47.112.0.0/14", "47.116.0.0/14", "47.120.0.0/15", "49.0.0.0/8", "58.0.0.0/8", "59.0.0.0/8",
     "60.0.0.0/8", "61.0.0.0/8", "101.0.0.0/8", "106.0.0.0/8", "110.0.0.0/7", "112.0.0.0/6",
     "116.0.0.0/6", "120.0.0.0/6", "124.0.0.0/7", "139.128.0.0/9", "140.205.0.0/16",
-    "171.0.0.0/8", "175.0.0.0/8", "180.0.0.0/8", "182.0.0.0/7", "202.96.0.0/11",
+    "171.0.0.0/8", "175.0.0.0/8", "180.0.0.0/8", "182.0.0.0/7", "202.96.0.0/11", "203.119.0.0/16",
     "218.0.0.0/7", "220.160.0.0/11", "221.0.0.0/8", "222.0.0.0/7",
     "2001:250::/32", "2001:da8::/32", "2400:3200::/32", "2400:da00::/32", "2400:dd00::/32",
     "2402:4e00::/32", "2402:f000::/32", "2408:8000::/20", "2409:8000::/20",

@@ -232,12 +232,15 @@ DEFAULT_BYPASS = [
 
 COMMON_CN_BYPASS = [
     "*zhihu.com", "*zhimg.com", "*jd.com", "*360buyimg.com",
-    "*taobao.com", "*tmall.com", "*alicdn.com", "*alipay.com",
+    "*taobao.com", "*tmall.com", "*alicdn.com", "*alipay.com", "*aliyun.com", "*alibaba.com",
+    "*dingtalk.com", "*dingtalkapps.com", "*laiwang.com",
+    "*feishu.cn", "*larkoffice.com", "*wps.cn", "*wps.com", "*kdocs.cn", "*sapsf.cn",
     "*qq.com", "*weixin.qq.com", "*wechat.com", "*tencent.com",
     "*wegame.com", "*wegame.com.cn", "*gtimg.com", "*myqcloud.com",
     "*qcloud.com", "*gcloudsdk.com", "*gcloudcs.com", "*anticheatexpert.com",
     "*bilibili.com", "*hdslb.com", "*baidu.com", "*bdstatic.com",
-    "*163.com", "*126.net", "*douyin.com", "*mi.com", "*huawei.com", "*.cn",
+    "*163.com", "*126.net", "*douyin.com", "*mi.com", "*huawei.com",
+    "*cmbchina.com", "*pingan.com", "*ccb.com", "*abchina.com", "*bankcomm.com", "*.cn",
 ]
 
 GAME_CN_BYPASS = [

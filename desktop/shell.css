@@ -540,6 +540,12 @@ tbody tr:hover{background:color-mix(in srgb,var(--tint) 65%,transparent)}
 .tag.route-node{background:var(--tint);color:var(--blue)}
 .tag.route-region{background:var(--mint);color:var(--green)}
 .preset-card{display:grid;gap:12px}
+.cn-risk-banner[hidden]{display:none}
+.cn-risk-banner{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:13px 16px;border-radius:var(--r-card);border:1px solid color-mix(in srgb,var(--amber) 48%,var(--line));background:color-mix(in srgb,var(--amber-bg) 82%,var(--card));margin-bottom:14px}
+.cn-risk-copy{display:grid;gap:3px;flex:1 1 260px;min-width:0}
+.cn-risk-copy strong{font-size:13.5px;color:var(--amber)}
+.cn-risk-copy span{font-size:12.5px;color:var(--text);opacity:.9;line-height:1.45}
+.cn-risk-acts{flex:none;gap:8px}
 .bypass-card{display:grid;gap:10px}
 .bypass-filter{flex:0 1 210px;min-width:140px}
 .bypass-list{margin-top:4px;border:1px solid var(--line);border-radius:14px;background:var(--bg);max-height:280px;overflow:auto}

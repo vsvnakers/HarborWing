@@ -661,6 +661,49 @@ class TestP012Features(unittest.TestCase):
             self.assertEqual(formatted[0]["recoveredBy"], "日本 02")
             self.assertIn("直连握手被重置", formatted[0]["reasonText"])
 
+    def test_cn_office_protection_wildcard_rules_and_non_destructive_guard(self):
+        import clinic, diagnose, filters, inherit
+
+        # 1. DingTalk / Feishu / SAP CN / WPS / CN banking covered in Mihomo offline fallback & CN bypass preset
+        for dom in ("dingtalk.com", "dingtalkapps.com", "feishu.cn", "larkoffice.com", "wps.cn", "sapsf.cn", "cmbchina.com"):
+            self.assertIn(dom, filters._BUILTIN_CN_DOMAINS)
+        self.assertIn("*dingtalk.com", inherit.COMMON_CN_BYPASS)
+        self.assertIn("*sapsf.cn", inherit.COMMON_CN_BYPASS)
+
+        # 2. Wildcard *foo* normalized cleanly in Address Routing and matched in Clinic bypass
+        self.assertEqual(filters.normalize("*performancemanage*"), "keyword:performancemanage")
+        self.assertEqual(filters.normalize("*dingtalk"), "keyword:dingtalk")
+        self.assertEqual(filters.normalize("*dingtalk.com"), "dingtalk.com")
+        self.assertEqual(clinic._matches_bypass("performancemanager15.sapsf.cn", ["*performancemanage*"]), "*performancemanage*")
+        self.assertEqual(clinic._matches_bypass("login.dingtalk.com", ["*dingtalk*"]), "*dingtalk*")
+
+        # 3. Legacy profile (default=PROXY without geosite:cn/geoip:cn) triggers cnDirectRisk and fixes non-destructively
+        events = []
+        with mock.patch("service.b.load", return_value={}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False):
+            svc = service.Service(events.append)
+            svc.data["nodes"] = [{"name": "US-01", "type": "http", "server": "198.51.100.1", "port": 8080}]
+            svc.data["default"] = "PROXY"
+            svc.data["lines"] = "DIRECT zhihu.com\nDIRECT =100ime-iat-api.xfyun.cn"
+            svc.state()
+            st1 = [e for e in events if e.get("event") == "state"][-1]
+            self.assertTrue(st1["cnDirectRisk"])
+
+            asyncio.run(svc.execute({"cmd": "rulePreset", "preset": "ensure_cn"}))
+            st2 = [e for e in events if e.get("event") == "state"][-1]
+            self.assertFalse(st2["cnDirectRisk"])
+            self.assertIn("DIRECT zhihu.com", svc.data["lines"])
+            self.assertIn("DIRECT =100ime-iat-api.xfyun.cn", svc.data["lines"])
+            self.assertIn("DIRECT geosite:cn", svc.data["lines"])
+            self.assertIn("DIRECT geoip:cn", svc.data["lines"])
+
+            # Intentional global_clean does not nag
+            asyncio.run(svc.execute({"cmd": "rulePreset", "preset": "global_clean"}))
+            st3 = [e for e in events if e.get("event") == "state"][-1]
+            self.assertEqual(st3["activePreset"], "global_clean")
+            self.assertFalse(st3["cnDirectRisk"])
+
 
 if __name__ == "__main__":
     unittest.main()

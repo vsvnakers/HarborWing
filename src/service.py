@@ -306,7 +306,8 @@ class Service:
             count=len(s["names"]),auto=s["auto"],usage=s.get("usage")) for s in d["sources"]],
             channels=d["channels"],
             bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
-            activePreset=diagnose.detect_rule_preset(d["lines"],d["default"],bool(d["nodes"])),
+            activePreset=(ap:=diagnose.detect_rule_preset(d["lines"],d["default"],bool(d["nodes"]))),
+            cnDirectRisk=bool(d["nodes"]) and d.get("default")=="PROXY" and ap!="global_clean" and not diagnose.has_cn_direct(d["lines"],d["default"]),
             **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",True)),preferredPort=d["port"]))
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
@@ -1387,6 +1388,11 @@ class Service:
             return
         if op=="rulePreset":
             key=str(msg.get("preset",""))
+            if key=="ensure_cn":
+                d["lines"]=diagnose.merge_cn_direct_lines(d.get("lines",""))
+                await self.commit(d)
+                self.log("已补齐「国内直连」保护（保留原有自定义规则），钉钉与国内办公/网银将自动直连")
+                return
             tpl=diagnose.RULE_PRESETS.get(key)
             if not tpl: raise ValueError("未知推荐分流方案")
             d["lines"]=tpl["lines"]

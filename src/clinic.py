@@ -194,10 +194,27 @@ def _matches_bypass(host, bypass_list):
         item = str(raw or "").strip().lower()
         if not item or item == "<local>":
             continue
-        pat = item.removeprefix("*.").removeprefix("*").lstrip(".")
-        if not pat:
+        if item.startswith("*") and item.endswith("*") and len(item) > 2:
+            kw = item[1:-1].strip(".")
+            if kw and kw in h:
+                return raw
             continue
-        if h == pat or h.endswith("." + pat):
+        if item.startswith("*."):
+            pat = item[2:].lstrip(".")
+            if pat and (h == pat or h.endswith("." + pat)):
+                return raw
+            continue
+        if item.startswith("*"):
+            pat = item[1:].lstrip(".")
+            if not pat:
+                continue
+            if "." not in pat:
+                if pat in h:
+                    return raw
+            elif h == pat or h.endswith("." + pat):
+                return raw
+            continue
+        if h == item:
             return raw
     return ""
 

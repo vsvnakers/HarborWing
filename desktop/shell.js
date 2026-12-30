@@ -1137,6 +1137,9 @@ function renderPresets(){
   b.classList.toggle('active',on);
   b.setAttribute('aria-pressed',on?'true':'false');
  }
+ const risk=!!(state&&state.cnDirectRisk);
+ if($('cnRiskHome'))$('cnRiskHome').hidden=!risk;
+ if($('cnRiskRules'))$('cnRiskRules').hidden=!risk;
 }
 function rules(){return {lines:$('raw').value,default:$('default').value}}
 function updateRules(lines){
@@ -1337,6 +1340,8 @@ function click(op,i){
    else if(act.kind==='resume'){send('resume');}
    break;
  }
+ case 'ensureCnDirect':
+   ruleDirty=false;send('rulePreset',{preset:'ensure_cn'});break;
  case 'applyPreset':
    modal('套用推荐分流方案','<p>将用所选推荐方案替换当前分流规则并自动保存生效（你随时可以手动修改）。继续吗？</p>',()=>{ruleDirty=false;send('rulePreset',{preset:i})});
    break;
@@ -1579,6 +1584,10 @@ function checkView(){
  drawClinic();drawIncidents();
  if($('clinicResult').querySelectorAll('.clinic-step').length!==2||!$('incidentList').querySelector('.inc-row')||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('clinic layout');
  clinicReport=null;incidentsList=[];drawClinic();drawIncidents();
+ const prevRisk=state.cnDirectRisk;
+ state.cnDirectRisk=true;renderPresets();
+ if($('cnRiskHome').hidden||$('cnRiskRules').hidden)throw Error('cnRisk banner');
+ state.cnDirectRisk=prevRisk;renderPresets();
  state.theme='dark';paintTheme();go('home');
  click('mode');if(document.querySelectorAll('.option').length!==4)throw Error('mode');click('dismiss');
  if(history.some((v,i)=>i&&history[i-1].at>v.at))throw Error('chart order');

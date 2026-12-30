@@ -18,6 +18,7 @@
 <header><h1 id="title">概览</h1><span id="status">正在读取</span><div class="right" id="tools"></div></header>
 <div id="scroll"><article id="offline" hidden role="alert" data-i18n="offline">后台连接中断，正在重连。请确认服务仍在运行，未确认的修改请重新检查。</article>
 <section id="home">
+<article id="cnRiskHome" class="cn-risk-banner" hidden role="status"><div class="cn-risk-copy"><strong data-i18n="cn_risk_title">当前未启用「国内直连」保护</strong><span data-i18n="cn_risk_desc">钉钉、飞书、企业办公与网银可能走海外节点触发异地登录风控</span></div><div class="row wrap cn-risk-acts"><button type="button" class="primary" data-do="ensureCnDirect" data-i18n="cn_risk_fix">一键补齐国内直连（保留原规则）</button><button type="button" class="bare" data-page="rules" data-i18n="cn_risk_view">查看规则 ↗</button></div></article>
 <div class="split">
 <article class="hero">
 <svg class="waves" viewBox="0 0 600 220" preserveAspectRatio="none" aria-hidden="true" id="waves"></svg>
@@ -94,6 +95,7 @@
 </article>
 </section>
 <section hidden id="rules">
+<article id="cnRiskRules" class="cn-risk-banner" hidden role="status"><div class="cn-risk-copy"><strong data-i18n="cn_risk_title">当前未启用「国内直连」保护</strong><span data-i18n="cn_risk_desc">钉钉、飞书、企业办公与网银可能走海外节点触发异地登录风控</span></div><div class="row wrap cn-risk-acts"><button type="button" class="primary" data-do="ensureCnDirect" data-i18n="cn_risk_fix">一键补齐国内直连（保留原规则）</button></div></article>
 <article class="bypass-card" id="bypassCard">
 <div class="row wrap"><h3 data-i18n="bypass_title">排除域名（绕过代理）</h3><span id="bypassCount" class="tag"></span><button class="right" data-do="bypassPresetGame" data-i18n="bypass_game">＋ 常见游戏与平台直连</button><button data-do="bypassPresetCn" data-i18n="bypass_cn">＋ 常用国内/局域网</button><button data-do="bypassImportSys" data-i18n="bypass_sys">从系统读取</button><button data-do="bypassBulk" data-i18n="bypass_bulk">批量编辑</button><button class="bare" data-do="bypassReset" data-i18n="bypass_reset">恢复默认</button></div>
 <p data-i18n="bypass_desc">列表内的域名、通配符或局域网 IP 将直接绕过系统代理与代理转发（支持 *zhihu.com、*.local、127.*、172.16.* 等格式）。</p>

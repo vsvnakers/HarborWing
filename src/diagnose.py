@@ -58,6 +58,43 @@ def detect_rule_preset(lines, default, has_nodes=True):
     return ""
 
 
+def has_cn_direct(lines, default):
+    if str(default or "").strip().upper() != "PROXY":
+        return True
+    try:
+        parsed = filters.parse_rules(lines or "")
+    except ValueError:
+        return False
+    return any(
+        act == "DIRECT" and pat in ("geosite:cn", "geoip:cn", "cn")
+        for _, act, pat in parsed
+    )
+
+
+def merge_cn_direct_lines(lines):
+    """Preserve user custom rules while ensuring mainland CN & LAN direct protection."""
+    existing_raw = [ln for ln in str(lines or "").splitlines() if ln.strip()]
+    try:
+        parsed = filters.parse_rules(lines or "")
+    except ValueError:
+        parsed = []
+    if not parsed:
+        return RULE_PRESETS["cn_smart"]["lines"]
+    present = {(act, pat.lower()) for _, act, pat in parsed}
+    additions = [
+        ("DIRECT", "geoip:private"),
+        ("DIRECT", "geosite:private"),
+        ("DIRECT", "geosite:cn"),
+        ("PROXY", "geosite:gfw"),
+        ("DIRECT", "geoip:cn"),
+    ]
+    out = list(existing_raw)
+    for act, pat in additions:
+        if (act, pat) not in present:
+            out.append(f"{act} {pat}")
+    return "\n".join(out)
+
+
 def _tcp_open(port, timeout=1.2):
     if not port:
         return False
