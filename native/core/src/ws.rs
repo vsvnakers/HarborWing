@@ -1,6 +1,7 @@
 //! RFC 6455 async WebSocket client stream for VMess, VLESS, and Trojan transports.
 use crate::{bad, upstream::Pipe};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::BufMut;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -120,14 +121,22 @@ fn mask_bytes(data: &mut [u8], mask: [u8; 4]) {
     }
 }
 
-fn next_mask(state: &mut u64) -> [u8; 4] {
-    // SplitMix64 seeded from OS CSPRNG once per connection: avoids per-frame OS RNG syscalls.
-    *state = state.wrapping_add(0x9e3779b97f4a7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    z ^= z >> 31;
-    (z as u32).to_ne_bytes()
+// RFC 6455 requires a fresh unpredictable mask on every client frame.
+// Batch OS randomness to amortize small writes, including control frames.
+struct Masks {
+    bytes: [u8; 256],
+    pos: usize,
+}
+
+impl Masks {
+    fn next(&mut self) -> io::Result<[u8; 4]> {
+        if self.pos == self.bytes.len() {
+            SystemRandom::new().fill(&mut self.bytes).map_err(|_| bad())?;
+            self.pos = 0;
+        }
+        self.pos += 4;
+        Ok(self.bytes[self.pos - 4..self.pos].try_into().unwrap())
+    }
 }
 
 fn encode_frame(opcode: u8, payload: &[u8], mask: [u8; 4], out: &mut Vec<u8>) {
@@ -332,46 +341,38 @@ pub async fn connect(pipe: Pipe, opts: &WsOptions) -> io::Result<Pipe> {
 
     let leftover = reader.buffer().to_vec();
     let inner = reader.into_inner();
-    let mut seed_bytes = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut seed_bytes)
-        .map_err(|_| bad())?;
-    Ok(Box::new(WsStream::new(
-        inner,
-        leftover,
-        u64::from_ne_bytes(seed_bytes),
-    )))
+    Ok(Box::new(WsStream::new(inner, leftover)))
 }
 
 struct WsStream {
     inner: Pipe,
     read_raw: Vec<u8>,
     read_pos: usize,
-    read_ready: VecDeque<u8>,
+    read_ready: std::ops::Range<usize>,
     read_eof: bool,
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_ctrl: VecDeque<Vec<u8>>,
     closing_sent: bool,
-    rng_state: u64,
+    masks: Masks,
     ping: Pin<Box<tokio::time::Sleep>>,
     last_write: tokio::time::Instant,
     flush_control: bool,
 }
 
 impl WsStream {
-    fn new(inner: Pipe, leftover: Vec<u8>, rng_state: u64) -> Self {
+    fn new(inner: Pipe, leftover: Vec<u8>) -> Self {
         Self {
             inner,
             read_raw: leftover,
             read_pos: 0,
-            read_ready: VecDeque::new(),
+            read_ready: 0..0,
             read_eof: false,
             write_buf: Vec::new(),
             write_pos: 0,
             pending_ctrl: VecDeque::new(),
             closing_sent: false,
-            rng_state,
+            masks: Masks { bytes: [0; 256], pos: 256 },
             ping: Box::pin(tokio::time::sleep(PING_IDLE)),
             last_write: tokio::time::Instant::now(),
             flush_control: false,
@@ -420,7 +421,7 @@ impl WsStream {
                 }
                 n as usize
             };
-            if payload_len > MAX_FRAME_LEN {
+            if payload_len > MAX_FRAME_LEN || (opcode >= 8 && (payload_len > 125 || slice[0] & 0x80 == 0)) {
                 return Err(bad());
             }
             let mask_key = if masked {
@@ -446,20 +447,21 @@ impl WsStream {
             self.read_pos = end;
             match opcode {
                 0x0 | 0x1 | 0x2 => {
-                    if let Some(mask) = mask_key {
-                        let mut payload = self.read_raw[start..end].to_vec();
-                        mask_bytes(&mut payload, mask);
-                        self.read_ready.extend(payload);
-                    } else {
-                        // Server-to-client RFC 6455 frames are unmasked: zero intermediate allocation.
-                        self.read_ready.extend(&self.read_raw[start..end]);
+                    if start != end {
+                        if let Some(mask) = mask_key {
+                            mask_bytes(&mut self.read_raw[start..end], mask);
+                        }
+                        // Keep a range in the input buffer until consumed. Never
+                        // compact it or poll the socket while the range is live.
+                        self.read_ready = start..end;
+                        return Ok(());
                     }
                 }
                 0x8 => {
                     self.read_eof = true;
                     if !self.closing_sent {
                         let mut close = Vec::new();
-                        let m = next_mask(&mut self.rng_state);
+                        let m = self.masks.next()?;
                         encode_frame(0x8, &[], m, &mut close);
                         self.pending_ctrl.push_back(close);
                         self.closing_sent = true;
@@ -473,8 +475,13 @@ impl WsStream {
                         mask_bytes(&mut ping_data, mask);
                     }
                     let mut pong = Vec::new();
-                    let m = next_mask(&mut self.rng_state);
+                    let m = self.masks.next()?;
                     encode_frame(0xA, &ping_data, m, &mut pong);
+                    // Under write backpressure only the last unsent Pong is
+                    // needed (RFC 6455 §5.5.3). Never replace a partial frame.
+                    if self.pending_ctrl.back().is_some_and(|frame| frame[0] == 0x8a) {
+                        self.pending_ctrl.pop_back();
+                    }
                     self.pending_ctrl.push_back(pong);
                 }
                 0xA => {}
@@ -524,22 +531,23 @@ impl WsStream {
 
     // The relay always keeps a read pending. Share its waker and serialize all
     // frames through one writer, including partial writes under backpressure.
-    fn heartbeat(&mut self, cx: &mut Context<'_>) {
+    fn heartbeat(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if self.closing_sent || self.read_eof || self.ping.as_mut().poll(cx).is_pending() {
-            return;
+            return Ok(());
         }
         let now = tokio::time::Instant::now();
         let mut next = self.last_write + PING_IDLE;
         if now >= next {
             if self.write_buf.is_empty() && self.pending_ctrl.is_empty() && !self.flush_control {
                 let mut frame = Vec::new();
-                encode_frame(9, &[], next_mask(&mut self.rng_state), &mut frame);
+                encode_frame(9, &[], self.masks.next()?, &mut frame);
                 self.pending_ctrl.push_back(frame);
             }
             next = now + PING_IDLE;
         }
         self.ping.as_mut().reset(next);
         let _ = self.ping.as_mut().poll(cx);
+        Ok(())
     }
 }
 
@@ -550,57 +558,43 @@ impl AsyncRead for WsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        this.heartbeat(cx)?;
         loop {
-            this.heartbeat(cx);
+            if this.read_ready.is_empty() && !this.read_eof {
+                this.try_parse_frames()?;
+            }
             if this.flush_control || !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
                 if let Poll::Ready(Err(e)) = this.poll_flush_writes(cx) {
-                    // A peer may close immediately after its final data and Close.
                     if !this.read_eof {
                         return Poll::Ready(Err(e));
                     }
                 }
             }
             if !this.read_ready.is_empty() {
-                let cap = buf.remaining().min(this.read_ready.len());
-                let (a, b) = this.read_ready.as_slices();
-                let take_a = cap.min(a.len());
-                buf.put_slice(&a[..take_a]);
-                let rem = cap - take_a;
-                if rem > 0 {
-                    buf.put_slice(&b[..rem]);
-                }
-                this.read_ready.drain(..cap);
+                let end = this.read_ready.end.min(this.read_ready.start + buf.remaining());
+                buf.put_slice(&this.read_raw[this.read_ready.start..end]);
+                this.read_ready.start = end;
                 return Poll::Ready(Ok(()));
             }
             if this.read_eof {
                 return Poll::Ready(Ok(()));
             }
-            this.try_parse_frames()?;
-            this.heartbeat(cx);
-            if this.flush_control || !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
-                if let Poll::Ready(Err(e)) = this.poll_flush_writes(cx) {
-                    // A peer may close immediately after its final data and Close.
-                    if !this.read_eof {
-                        return Poll::Ready(Err(e));
-                    }
-                }
+            let block = if crate::LOW_MEMORY { 8192 } else { 65536 };
+            if this.read_raw.capacity() == this.read_raw.len() {
+                this.read_raw.reserve(block);
             }
-            if !this.read_ready.is_empty() || this.read_eof {
-                continue;
-            }
-            let mut tmp = [0u8; 65536];
-            let mut rb = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let filled = rb.filled();
-                    if filled.is_empty() {
-                        this.read_eof = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.read_raw.extend_from_slice(filled);
+            let n = std::task::ready!(tokio_util::io::poll_read_buf(
+                Pin::new(&mut this.inner), cx, &mut (&mut this.read_raw).limit(block),
+            ))?;
+            if n == 0 {
+                if this.read_raw.len() != this.read_pos {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                 }
+                this.read_eof = true;
+                return Poll::Ready(Ok(()));
             }
         }
     }
@@ -622,7 +616,7 @@ impl AsyncWrite for WsStream {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(MAX_WRITE_CHUNK);
-        let m = next_mask(&mut this.rng_state);
+        let m = this.masks.next()?;
         encode_frame(0x2, &buf[..n], m, &mut this.write_buf);
         this.write_pos = 0;
         match this.poll_flush_writes(cx) {
@@ -650,7 +644,7 @@ impl AsyncWrite for WsStream {
         }
         if !this.closing_sent {
             let mut close = Vec::new();
-            let m = next_mask(&mut this.rng_state);
+            let m = this.masks.next()?;
             encode_frame(0x8, &[], m, &mut close);
             this.write_buf = close;
             this.write_pos = 0;
@@ -669,6 +663,46 @@ impl AsyncWrite for WsStream {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn ws_frames_survive_partial_reads_and_reject_truncation() {
+        let (io, mut peer) = tokio::io::duplex(37);
+        let mut ws = WsStream::new(Box::new(io), vec![]);
+        let data: Vec<u8> = (0..70000).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        encode_frame(2, &data, [1, 2, 3, 4], &mut wire);
+        wire.extend_from_slice(&[0x82, 1, 42, 0x82, 2, 5]);
+        let send = async {
+            peer.write_all(&wire).await.unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        let receive = async {
+            for chunk in data.chunks(117) {
+                let mut output = vec![0; chunk.len()];
+                ws.read_exact(&mut output).await.unwrap();
+                assert_eq!(output, chunk);
+            }
+            assert_eq!(ws.read_u8().await.unwrap(), 42);
+            assert_eq!(ws.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        };
+        tokio::join!(send, receive);
+    }
+
+    #[tokio::test]
+    async fn ws_control_queue_keeps_last_unsent_pong() {
+        let (io, _peer) = tokio::io::duplex(16);
+        let mut ws = WsStream::new(Box::new(io), vec![]);
+        for n in 0..=255 {
+            ws.read_raw.extend_from_slice(&[0x89, 1, n]);
+        }
+        ws.try_parse_frames().unwrap();
+        assert_eq!(ws.pending_ctrl.len(), 1);
+        let pong = &ws.pending_ctrl[0];
+        assert_eq!(&pong[..2], &[0x8a, 0x81]);
+        assert_eq!(pong[6] ^ pong[2], 255);
+        ws.read_raw.extend_from_slice(&[0x09, 0]);
+        assert!(ws.try_parse_frames().is_err());
+    }
 
     #[test]
     fn accept_key_rfc_vector() {
@@ -693,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn idle_ping_is_masked_and_pong_is_transparent() {
         let (io, mut peer) = tokio::io::duplex(32);
-        let mut ws = WsStream::new(Box::new(io), vec![], 42);
+        let mut ws = WsStream::new(Box::new(io), vec![]);
         ws.last_write -= PING_IDLE;
         ws.ping.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(10));
         let server = async {

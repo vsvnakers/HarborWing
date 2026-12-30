@@ -274,15 +274,18 @@ fn decode_varint(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+fn gun_size(n: usize) -> usize {
+    // Five-byte gRPC header, tag 1 and a varint length. n <= MAX_GRPC_WRITE.
+    n + 6 + if n < 128 { 1 } else if n < 16384 { 2 } else { 3 }
+}
+
 fn encode_gun_frame(payload: &[u8]) -> Bytes {
-    let mut proto = BytesMut::with_capacity(16 + payload.len());
-    proto.put_u8(0x0a); // field 1, length-delimited
-    encode_varint(payload.len(), &mut proto);
-    let msg_len = proto.len() + payload.len();
-    let mut frame = BytesMut::with_capacity(5 + msg_len);
-    frame.put_u8(0x00); // uncompressed gRPC frame
-    frame.put_u32(msg_len as u32);
-    frame.extend_from_slice(&proto);
+    let size = gun_size(payload.len());
+    let mut frame = BytesMut::with_capacity(size);
+    frame.put_u8(0x00);
+    frame.put_u32((size - 5) as u32);
+    frame.put_u8(0x0a);
+    encode_varint(payload.len(), &mut frame);
     frame.extend_from_slice(payload);
     frame.freeze()
 }
@@ -392,7 +395,7 @@ impl GrpcStream {
                     2 => {
                         let (len, ln) = decode_varint(&msg[mp..]).ok_or_else(bad)?;
                         mp += ln;
-                        if mp + len > msg.len() {
+                        if len > msg.len() - mp {
                             return Err(bad());
                         }
                         if field == 1 {
@@ -473,14 +476,30 @@ impl AsyncRead for GrpcStream {
             match recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
+                    if this.raw.len() != this.raw_pos {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
                     this.eof = true;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Some(Err(_))) => return Poll::Ready(Err(bad())),
                 Poll::Ready(Some(Ok(chunk))) => {
                     let len = chunk.len();
+                    recv.flow_control().release_capacity(len).map_err(|_| bad())?;
+                    // Common case: one complete Gun message in one DATA frame.
+                    // Fragmented/coalesced messages and unknown fields use the parser.
+                    if this.raw.is_empty() && len >= 7 && chunk[0] == 0 && chunk[5] == 0x0a
+                        && len - 5 <= MAX_GRPC_MSG
+                        && u32::from_be_bytes(chunk[1..5].try_into().unwrap()) as usize == len - 5
+                    {
+                        if let Some((size, n)) = decode_varint(&chunk[6..]) {
+                            if size > 0 && size == len - 6 - n && size <= buf.remaining() {
+                                buf.put_slice(&chunk[6 + n..]);
+                                return Poll::Ready(Ok(()));
+                            }
+                        }
+                    }
                     this.raw.extend_from_slice(&chunk);
-                    let _ = recv.flow_control().release_capacity(len);
                 }
             }
         }
@@ -498,29 +517,30 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(MAX_GRPC_WRITE);
-        let frame = encode_gun_frame(&buf[..n]);
-        this.send.reserve_capacity(frame.len());
-        match this.send.poll_capacity(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "grpc send closed",
-                )));
-            }
-            Poll::Ready(Some(Err(_))) => return Poll::Ready(Err(bad())),
-            Poll::Ready(Some(Ok(avail))) => {
-                if avail >= frame.len() {
-                    this.send.send_data(frame, false).map_err(|_| bad())?;
-                    return Poll::Ready(Ok(n));
+        let needed = gun_size(n);
+        this.send.reserve_capacity(needed);
+        // A wake-up can still leave a partial HTTP/2 window. Encode only
+        // after capacity is available, never on every Pending poll.
+        let available = if this.send.capacity() > 0 {
+            this.send.capacity()
+        } else {
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "grpc send closed",
+                    )));
                 }
-                // Send smaller slice that fits available HTTP/2 window
-                let max_payload = avail.saturating_sub(16).max(1).min(n);
-                let small = encode_gun_frame(&buf[..max_payload]);
-                this.send.send_data(small, false).map_err(|_| bad())?;
-                Poll::Ready(Ok(max_payload))
+                Poll::Ready(Some(Err(_))) => return Poll::Ready(Err(bad())),
+                Poll::Ready(Some(Ok(avail))) => avail,
             }
-        }
+        };
+        // When only 1..7 bytes are granted the smallest complete Gun frame
+        // spans DATA frames. h2 retains at most seven extra bytes in that case.
+        let accepted = if available >= needed { n } else { available.saturating_sub(9).max(1).min(n) };
+        this.send.send_data(encode_gun_frame(&buf[..accepted]), false).map_err(|_| bad())?;
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -546,6 +566,52 @@ mod tests {
             service_name: "Test".into(),
             authority: "service.test".into(),
         }
+    }
+
+    #[test]
+    fn gun_sizes_cover_varint_boundaries() {
+        for n in [0, 1, 127, 128, 16383, 16384, MAX_GRPC_WRITE] {
+            let frame = encode_gun_frame(&vec![4; n]);
+            assert_eq!(frame.len(), gun_size(n));
+            assert_eq!(decode_varint(&frame[6..]).unwrap().0, n);
+        }
+    }
+
+    #[tokio::test]
+    async fn small_h2_windows_and_truncated_gun_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(256);
+        let task = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .initial_window_size(31)
+                .handshake::<_, Bytes>(server).await.unwrap();
+            let (req, mut reply) = h2.accept().await.unwrap().unwrap();
+            let mut body = req.into_body();
+            let mut tx = reply.send_response(http::Response::new(()), false).unwrap();
+            let exchange = async {
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                    tx.send_data(chunk, false).unwrap();
+                }
+                tx.send_data(Bytes::from_static(&[0, 0, 0, 0, 8, 10]), true).unwrap();
+            };
+            tokio::select! {
+                _ = exchange => { let _ = h2.accept().await; }
+                _ = h2.accept() => panic!("lost stream"),
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut pipe = connect(Box::new(client), &opts()).await.unwrap();
+            let data = vec![123; 8192];
+            pipe.write_all(&data).await.unwrap();
+            pipe.shutdown().await.unwrap();
+            let mut reply = vec![0; data.len()];
+            pipe.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, data);
+            assert_eq!(pipe.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        }).await.unwrap();
+        task.abort();
     }
 
     #[tokio::test]

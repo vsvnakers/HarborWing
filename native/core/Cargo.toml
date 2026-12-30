@@ -10,7 +10,7 @@ low-memory = []
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["io"] }
 regex-syntax = "0.8"
 regex-automata = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
