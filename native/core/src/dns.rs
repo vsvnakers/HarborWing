@@ -11,7 +11,7 @@ use simple_dns::{
     rdata::RData, Packet, PacketFlag, ResourceRecord, CLASS, QCLASS, QTYPE, RCODE, TYPE,
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -62,8 +62,10 @@ struct LeaseEntry {
     tick: u64,
 }
 
+type WireKey = (String, u16, u64);
+
 struct WireCacheEntry {
-    packet: Vec<u8>,
+    packet: bytes::Bytes,
     expires: Instant,
     tick: u64,
 }
@@ -75,7 +77,26 @@ struct Pool {
     hosts: HashMap<String, LeaseEntry>,
     reverse: HashMap<u32, String>,
     generation: u64,
-    wire_cache: HashMap<(String, u16, u64), WireCacheEntry>,
+    wire_cache: HashMap<WireKey, WireCacheEntry>,
+    expiry: BTreeMap<(Instant, u64), WireKey>,
+}
+
+impl Pool {
+    fn cache_packet(&mut self, key: WireKey, packet: bytes::Bytes, expires: Instant) {
+        // One index entry per live key. Evict the first expiry, including stale
+        // entries, without scanning every cached response while holding a write lock.
+        if let Some(old) = self.wire_cache.remove(&key) {
+            self.expiry.remove(&(old.expires, old.tick));
+        } else if self.wire_cache.len() >= MAX_CACHE {
+            if let Some((_, first)) = self.expiry.pop_first() {
+                self.wire_cache.remove(&first);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.expiry.insert((expires, tick), key.clone());
+        self.wire_cache.insert(key, WireCacheEntry { packet, expires, tick });
+    }
 }
 
 pub struct Resolver {
@@ -88,7 +109,7 @@ pub struct Resolver {
     pub(crate) outbound_if: Arc<std::sync::atomic::AtomicU32>,
     upstreams: Vec<Upstream>,
     pool: RwLock<Pool>,
-    inflight: Mutex<HashMap<(String, u16, u64), watch::Receiver<Option<Vec<u8>>>>>,
+    inflight: Mutex<HashMap<WireKey, watch::Receiver<Option<bytes::Bytes>>>>,
     doh_pool: Arc<DohPool>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -342,19 +363,13 @@ impl Resolver {
         }
         if p.hosts.len() >= MAX_LEASES.min(self.span as usize) {
             // Never reassign an address while a client may still hold its DNS answer.
-            if !p.hosts.values().any(|e| e.at.elapsed().as_secs() >= 300) {
-                return Err(bad());
-            }
-            if let Some(oldest) = p
-                .hosts
-                .iter()
-                .filter(|(_, e)| e.at.elapsed().as_secs() >= 300)
+            let oldest = p.hosts.iter()
+                .filter(|(_, e)| now.duration_since(e.at).as_secs() >= 300)
                 .min_by_key(|(_, e)| e.tick)
                 .map(|(k, _)| k.clone())
-            {
-                if let Some(removed) = p.hosts.remove(&oldest) {
-                    p.reverse.remove(&removed.ip);
-                }
+                .ok_or_else(bad)?;
+            if let Some(removed) = p.hosts.remove(&oldest) {
+                p.reverse.remove(&removed.ip);
             }
         }
         let mut attempts = 0u32;
@@ -423,6 +438,7 @@ impl Resolver {
         let mut pool = self.pool.write().unwrap();
         pool.generation = pool.generation.wrapping_add(1);
         pool.wire_cache.clear();
+        pool.expiry.clear();
         self.doh_pool.slots.lock().unwrap().clear();
     }
 
@@ -434,40 +450,38 @@ impl Resolver {
         Ok((ips, ttl))
     }
 
+    fn cached_reply(&self, key: &WireKey, tx_id: [u8; 2]) -> io::Result<Option<Vec<u8>>> {
+        let (packet, remaining) = {
+            let p = self.pool.read().unwrap();
+            let now = Instant::now();
+            let Some(entry) = p.wire_cache.get(key).filter(|e| e.expires > now) else {
+                return Ok(None);
+            };
+            (entry.packet.clone(), (entry.expires - now).as_secs() as u32)
+        };
+        let mut cached = Packet::parse(&packet).map_err(|_| bad())?;
+        cached.set_id(u16::from_be_bytes(tx_id));
+        for rr in cached.answers.iter_mut()
+            .chain(&mut cached.name_servers)
+            .chain(&mut cached.additional_records)
+        {
+            rr.ttl = rr.ttl.min(remaining);
+        }
+        self.hits.fetch_add(1, Relaxed);
+        cached.build_bytes_vec_compressed().map(Some).map_err(|_| bad())
+    }
+
     async fn exchange_wire(&self, host: &str, qtype: u16, raw_query: &[u8]) -> io::Result<Vec<u8>> {
         let key = (host.to_owned(), qtype, self.pool.read().unwrap().generation);
         let tx_id = [raw_query[0], raw_query[1]];
         {
-            let now = Instant::now();
-            {
-                let p = self.pool.read().unwrap();
-                if let Some(entry) = p.wire_cache.get(&key) {
-                    if entry.expires > now {
-                        let mut out = entry.packet.clone();
-                        if out.len() >= 2 {
-                            out[0] = tx_id[0];
-                            out[1] = tx_id[1];
-                        }
-                        let remaining = (entry.expires - now).as_secs() as u32;
-                        drop(p);
-                        self.hits.fetch_add(1, Relaxed);
-                        let mut cached = Packet::parse(&out).map_err(|_| bad())?;
-                        for rr in cached
-                            .answers
-                            .iter_mut()
-                            .chain(&mut cached.name_servers)
-                            .chain(&mut cached.additional_records)
-                        {
-                            rr.ttl = rr.ttl.min(remaining);
-                        }
-                        return cached.build_bytes_vec_compressed().map_err(|_| bad());
-                    }
-                }
+            if let Some(reply) = self.cached_reply(&key, tx_id)? {
+                return Ok(reply);
             }
             // Singleflight: coalesce concurrent identical upstream queries.
             // Publish after inserting the cache entry. Dropping a cancelled leader
             // closes its channel so waiters never wait for an abandoned query.
-            struct Flight<'a>(&'a Resolver, (String, u16, u64));
+            struct Flight<'a>(&'a Resolver, WireKey);
             impl Drop for Flight<'_> {
                 fn drop(&mut self) {
                     self.0.inflight.lock().unwrap().remove(&self.1);
@@ -487,12 +501,19 @@ impl Resolver {
                 timeout(Duration::from_secs(3), rx.changed())
                     .await?
                     .map_err(|_| bad())?;
-                let mut packet = rx.borrow().clone().ok_or_else(bad)?;
+                let mut packet = rx.borrow().as_ref().ok_or_else(bad)?.to_vec();
                 packet[..2].copy_from_slice(&tx_id);
                 self.hits.fetch_add(1, Relaxed);
                 return Ok(packet);
             }
             let _flight = Flight(self, key.clone());
+            // Another leader may have finished between the miss and registration.
+            if let Some(reply) = self.cached_reply(&key, tx_id)? {
+                if let Some(tx) = sender {
+                    tx.send_replace(Some(bytes::Bytes::copy_from_slice(&reply)));
+                }
+                return Ok(reply);
+            }
             self.misses.fetch_add(1, Relaxed);
             let result = self.race_upstreams(raw_query).await;
             let resp = match result {
@@ -502,6 +523,7 @@ impl Resolver {
                     return Err(e);
                 }
             };
+            let shared = bytes::Bytes::copy_from_slice(&resp);
             if let Ok(parsed) = Packet::parse(&resp) {
                 let ttl = if parsed.rcode() == RCODE::NameError {
                     NEG_TTL
@@ -524,33 +546,11 @@ impl Resolver {
                     if p.generation != key.2 {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    if p.wire_cache.len() >= MAX_CACHE {
-                        p.wire_cache.retain(|_, e| e.expires > now);
-                        if p.wire_cache.len() >= MAX_CACHE {
-                            if let Some(oldest) = p
-                                .wire_cache
-                                .iter()
-                                .min_by_key(|(_, e)| e.tick)
-                                .map(|(k, _)| k.clone())
-                            {
-                                p.wire_cache.remove(&oldest);
-                            }
-                        }
-                    }
-                    p.tick = p.tick.wrapping_add(1);
-                    let tick = p.tick;
-                    p.wire_cache.insert(
-                        key,
-                        WireCacheEntry {
-                            packet: resp.clone(),
-                            expires: now + Duration::from_secs(ttl as u64),
-                            tick,
-                        },
-                    );
+                    p.cache_packet(key, shared.clone(), now + Duration::from_secs(ttl as u64));
                 }
             }
             if let Some(tx) = sender {
-                let _ = tx.send(Some(resp.clone()));
+                tx.send_replace(Some(shared));
             }
             return Ok(resp);
         }
@@ -651,6 +651,23 @@ impl DohPool {
         upstream::tls_alpn(tcp, host, Some(&[b"h2".to_vec()])).await
     }
 
+    fn drive(
+        slot: &Arc<tokio::sync::Mutex<Option<PooledConn>>>,
+        id: u64,
+        conn: h2::client::Connection<upstream::Pipe, bytes::Bytes>,
+    ) {
+        let slot = Arc::downgrade(slot);
+        tokio::spawn(async move {
+            let _ = conn.await;
+            if let Some(slot) = slot.upgrade() {
+                let mut guard = slot.lock().await;
+                if guard.as_ref().is_some_and(|current| current.id == id) {
+                    *guard = None;
+                }
+            }
+        });
+    }
+
     async fn exchange_pooled(
         &self,
         uri: &http::Uri,
@@ -698,11 +715,9 @@ impl DohPool {
                 .handshake::<_, bytes::Bytes>(tls)
                 .await
                 .map_err(|_| bad())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
             let id = self.next_id.fetch_add(1, Relaxed);
             *guard = Some(PooledConn { id, sender: client.clone() });
+            Self::drive(&slot, id, conn);
             drop(guard);
             let mut ready = client.ready().await.map_err(|_| bad())?;
             return doh_send_on(&mut ready, uri.clone(), query).await;
@@ -722,11 +737,9 @@ impl DohPool {
             .handshake::<_, bytes::Bytes>(stream)
             .await
             .map_err(|_| bad())?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
         let id = self.next_id.fetch_add(1, Relaxed);
         *slot.lock().await = Some(PooledConn { id, sender: client.clone() });
+        Self::drive(slot, id, conn);
         let mut ready = client.ready().await.map_err(|_| bad())?;
         doh_send_on(&mut ready, uri, query).await
     }
@@ -942,7 +955,7 @@ async fn answer(c: &Config, input: &[u8]) -> io::Result<Vec<u8>> {
 
 /// Common UDP case only: a single uncompressed IN A query with no EDNS,
 /// flags other than RD, or extra sections. All other packets use the full codec.
-fn fast_fake(c: &Config, buf: &mut [u8], len: usize) -> Option<usize> {
+fn fast_fake(c: &Config, buf: &mut [u8], len: usize, endpoint: &mut Endpoint) -> Option<usize> {
     if !c.dns.fake
         || len < 19
         || len > 271
@@ -953,7 +966,8 @@ fn fast_fake(c: &Config, buf: &mut [u8], len: usize) -> Option<usize> {
     {
         return None;
     }
-    let mut name = String::with_capacity(len - 17);
+    let name = &mut endpoint.host;
+    name.clear();
     let mut pos = 12;
     let mut all_numeric = true;
     while pos < len - 5 {
@@ -987,8 +1001,7 @@ fn fast_fake(c: &Config, buf: &mut [u8], len: usize) -> Option<usize> {
     if name.is_empty() || name.len() > 253 || all_numeric {
         return None;
     }
-    let endpoint = Endpoint { host: name, port: 53 };
-    if c.route(&endpoint).0 == Exit::Reject || c.dns.is_filtered(&endpoint.host) {
+    if c.route(endpoint).0 == Exit::Reject || c.dns.is_filtered(&endpoint.host) {
         return None;
     }
     let IpAddr::V4(ip) = c.dns.allocate(&endpoint.host).ok()? else {
@@ -1042,6 +1055,7 @@ pub async fn listen(c: Arc<Config>) -> io::Result<()> {
     });
     tokio::spawn(async move {
         let mut buf = [0; 4096];
+        let mut endpoint = Endpoint { host: String::with_capacity(253), port: 53 };
         loop {
             if udp.readable().await.is_err() {
                 break;
@@ -1053,7 +1067,7 @@ pub async fn listen(c: Arc<Config>) -> io::Result<()> {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => continue,
                 };
-                if let Some(size) = fast_fake(&c, &mut buf, n) {
+                if let Some(size) = fast_fake(&c, &mut buf, n, &mut endpoint) {
                     if let Err(e) = udp.try_send_to(&buf[..size], peer) {
                         if e.kind() == io::ErrorKind::WouldBlock {
                             let _ = udp.send_to(&buf[..size], peer).await;
@@ -1081,6 +1095,46 @@ pub async fn listen(c: Arc<Config>) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wire_expiry_index_stays_bounded_when_keys_refresh() {
+        let mut pool = Pool::default();
+        let now = Instant::now();
+        let key = |n| (format!("host{n}.test"), 1, 0);
+        for n in 0..MAX_CACHE {
+            pool.cache_packet(key(n), bytes::Bytes::new(), now);
+        }
+        for _ in 0..16 {
+            pool.cache_packet(key(0), bytes::Bytes::new(), now + Duration::from_secs(10));
+        }
+        pool.cache_packet(key(MAX_CACHE), bytes::Bytes::new(), now);
+        assert_eq!(pool.expiry.len(), MAX_CACHE);
+        assert_eq!(pool.wire_cache.len(), MAX_CACHE);
+        assert!(!pool.wire_cache.contains_key(&key(1)));
+        assert!(pool.wire_cache.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn cached_packet_rewrites_id_and_ttl_and_respects_network_change() {
+        let c = Config::read(&json!({"proxies": [], "rules": ["MATCH,DIRECT"]})).unwrap();
+        let key = ("a.test".to_owned(), 1, 0);
+        let mut packet = Packet::new_reply(123);
+        packet.answers.push(ResourceRecord::new(
+            "a.test".try_into().unwrap(), CLASS::IN, 300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        ));
+        let raw = bytes::Bytes::from(packet.build_bytes_vec_compressed().unwrap());
+        c.dns.pool.write().unwrap().cache_packet(
+            key.clone(), raw, Instant::now() + Duration::from_secs(15),
+        );
+        let reply = c.dns.cached_reply(&key, [0x12, 0x34]).unwrap().unwrap();
+        let parsed = Packet::parse(&reply).unwrap();
+        assert_eq!(parsed.id(), 0x1234);
+        assert!(parsed.answers[0].ttl <= 15);
+        c.dns.clear_cache();
+        assert!(c.dns.cached_reply(&key, [0, 0]).unwrap().is_none());
+        assert!(c.dns.pool.read().unwrap().expiry.is_empty());
+    }
+
     #[tokio::test]
     async fn fake_fast_path_matches_codec() {
         let c = Config::read(
@@ -1088,6 +1142,7 @@ mod tests {
             "dns":{"enable":true,"enhanced-mode":"fake-ip"}}),
         )
         .unwrap();
+        let mut endpoint = Endpoint { host: String::new(), port: 53 };
         let mut msg = [0u8; 512];
         let query =
             b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04Host\x04test\x00\x00\x01\x00\x01";
@@ -1095,17 +1150,17 @@ mod tests {
             msg[..query.len()].copy_from_slice(query);
             msg[2] = rd;
             let reference = answer(&c, &msg[..query.len()]).await.unwrap();
-            let n = fast_fake(&c, &mut msg, query.len()).unwrap();
+            let n = fast_fake(&c, &mut msg, query.len(), &mut endpoint).unwrap();
             assert_eq!(&msg[..n], reference);
         }
         for i in [2, 3, 5, 7, 11, 12, 16, query.len() - 3, query.len() - 1] {
             msg[..query.len()].copy_from_slice(query);
             msg[i] = 0xff;
-            assert!(fast_fake(&c, &mut msg, query.len()).is_none());
+            assert!(fast_fake(&c, &mut msg, query.len(), &mut endpoint).is_none());
         }
         msg[..query.len()].copy_from_slice(query);
         msg[13..17].copy_from_slice(b"deny");
-        assert!(fast_fake(&c, &mut msg, query.len()).is_none());
+        assert!(fast_fake(&c, &mut msg, query.len(), &mut endpoint).is_none());
         assert_eq!(answer(&c, &msg[..query.len()]).await.unwrap()[3] & 15, 5);
     }
 
@@ -1319,6 +1374,7 @@ mod tests {
                     break;
                 }
             }
+            h2_srv.graceful_shutdown();
             let _ = h2_srv.accept().await;
             served
         });
@@ -1349,8 +1405,12 @@ mod tests {
         let (r4, r5) = tokio::join!(send(4), send(5));
         assert_eq!(r4, vec![4u8; 20]);
         assert_eq!(r5, vec![5u8; 20]);
-        drop(slot);
-        drop(pool);
-        assert_eq!(srv.await.unwrap(), 5);
+        // A GOAWAY must evict the cached sender without a subsequent lookup.
+        timeout(Duration::from_secs(3), async {
+            while slot.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(srv.await.unwrap(), 5);
+        }).await.unwrap();
     }
 }
