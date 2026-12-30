@@ -678,16 +678,26 @@ impl Config {
         dst_port: Option<u16>,
     ) -> ((Exit, &'static str), Option<String>) {
         let has_proc = self.rules.read().unwrap().has_proc_rules;
-        let name = if has_proc {
+        // Only shared AI endpoints need optional app attribution. Never queue a
+        // monitoring lookup behind a mandatory process rule.
+        let shared = d.host.ends_with("cloudcode-pa.googleapis.com")
+            || d.host.ends_with("cloudcode-pa.sandbox.googleapis.com")
+            || d.host == "generativelanguage.googleapis.com"
+            || d.host == "api.openai.com";
+        let name = if has_proc || shared {
             #[cfg(target_os = "macos")]
             {
                 // Avoid blocking the reactor or starting unbounded process scans.
                 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-                let permit = SLOTS.acquire().await.unwrap();
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    crate::process::find_process_name(src, dst_port, udp)
-                }).await.ok().flatten()
+                let slot = if has_proc { SLOTS.acquire().await.ok() } else { SLOTS.try_acquire().ok() };
+                if let Some(permit) = slot {
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::process::find_process_name(src, dst_port, udp)
+                    }).await.ok().flatten()
+                } else {
+                    None
+                }
             }
             #[cfg(not(target_os = "macos"))]
             crate::process::find_process_name(src, dst_port, udp)

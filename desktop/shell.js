@@ -81,6 +81,10 @@ function clock(){$('clock').textContent=state.running?duration(Math.max(0,Date.n
 // The service owns counters and time buckets. Each view owns its query and presentation.
 let usageData=null,usagePage=0,usageNode='',usageRequest=0,usageNext=0,usageWindow={hours:24};
 const usageSize=6;
+let usageBy='service',usageExit='',usageDebounce;
+function resetUsage(){
+ usageNode='';usagePage=0;requestUsage();
+}
 function usageStamp(minute,input=false){
  const d=new Date(minute*60000);
  const iso=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
@@ -95,10 +99,19 @@ function initUsage(){
  }
  $('usageGraph').checked=prefGet('hw_usage_graph','1')==='1';
  $('usageOnly').checked=prefGet('hw_usage_nodes','0')==='1';
+ const by=prefGet('hw_usage_by','service');
+ if(['service','address','node'].includes(by))usageBy=by;
+ $('usageSearch').oninput=()=>{clearTimeout(usageDebounce);usageDebounce=setTimeout(resetUsage,200)};
+ $('usageExit').onchange=()=>{usageExit=$('usageExit').value;resetUsage()};
+ $('usageSave').onchange=()=>{
+  const remember=$('usageSave').checked;
+  $('usageSave').checked=!remember;
+  modal(t('usage_save'),'<p>'+esc(t(remember?'usage_optin':'usage_optout'))+'</p>',()=>requestUsage({remember}));
+ };
  $('usageRange').onchange=()=>usageEditor(true);
- $('usageSort').onchange=()=>{usagePage=0;drawUsage()};
+ $('usageSort').onchange=()=>{usagePage=0;if(usageData?.truncated)requestUsage();else drawUsage()};
  $('usageGraph').onchange=()=>{prefSet('hw_usage_graph',$('usageGraph').checked?'1':'0');drawUsage()};
- $('usageOnly').onchange=()=>{prefSet('hw_usage_nodes',$('usageOnly').checked?'1':'0');usageNode='';usagePage=0;requestUsage()};
+ $('usageOnly').onchange=()=>{prefSet('hw_usage_nodes',$('usageOnly').checked?'1':'0');usageExit='';resetUsage()};
  $('usageEditor').onkeydown=e=>{if(e.key==='Enter')applyUsage()};
  usageEditor(false);
 }
@@ -127,11 +140,16 @@ function applyUsage(){
  }
  usageNode='';usagePage=0;requestUsage();
 }
-function requestUsage(){
+function requestUsage(options={}){
  usageNext=Date.now()+10000;
- send('usage',{...usageWindow,node:usageNode,nodesOnly:$('usageOnly').checked,request:++usageRequest});
+ send('usage',{...usageWindow,...options,by:usageBy,sort:$('usageSort').value,pick:usageNode,exit:usageExit,search:$('usageSearch').value.trim(),nodesOnly:$('usageOnly').checked,request:++usageRequest});
 }
-function usageName(row){
+function usageName(row,by=usageBy){
+ if(by==='address')return row.name||t('usage_hidden');
+ if(by==='service'){
+  if(['cloudcode','other','unassigned'].includes(row.id))return t('usage_'+row.id);
+  return row.name||t('usage_past');
+ }
  return row.name||(['system','direct','unassigned'].includes(row.id)?t('usage_'+row.id):t('usage_old')+' · '+row.id.slice(0,6));
 }
 function usagePlot(d){
@@ -149,16 +167,42 @@ function usagePlot(d){
  }).join('');
  el.innerHTML='<div class="usage-peak">'+t('usage_peak',{step:d.step,amount:fmt(max)})+'</div><svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 720 100" preserveAspectRatio="none"><path d="M0 8H720M0 54H720M0 99H720" stroke="var(--line)" stroke-dasharray="4 4"/>'+bars+'</svg><div class="usage-axis"><span>'+usageStamp(d.start)+'</span><span>'+usageStamp(d.end)+'</span></div>';
 }
+function usageFilters(d){
+ const kind={node:'nodes',service:'services',address:'addresses'}[usageBy];
+ for(const b of $('usageBy').children)b.setAttribute('aria-pressed',String(b.dataset.arg===usageBy));
+ $('usageSearch').placeholder=t('usage_search',{kind:t('usage_'+kind)});
+ $('usageSearch').setAttribute('aria-label',$('usageSearch').placeholder);
+ const select=$('usageExit');
+ select.hidden=usageBy==='node';
+ select.setAttribute('aria-label',t('usage_all'));
+ const options='<option value="">'+t('usage_all')+'</option>'+(d?.exits||[]).map(r=>'<option value="'+esc(r.id)+'">'+esc(usageName(r,'node'))+'</option>').join('');
+ if(select.innerHTML!==options)select.innerHTML=options;
+ select.value=usageExit;
+ $('usageSave').checked=!!d?.remember;
+ $('usageSave').disabled=!d||!!d.error;
+ $('usageSave').parentElement.title=t(d?.remember?'usage_public':'usage_private');
+}
+function usageDetails(d,selected){
+ const el=$('usageDetails'),rows=d?.details||[];
+ el.hidden=!selected||!rows.length;
+ if(el.hidden){el.replaceChildren();return}
+ el.innerHTML='<div class="row wrap"><strong>'+esc(t('usage_breakdown'))+'</strong><small class="right">'+esc(t(d.more?'usage_top':'usage_shared'))+'</small></div><div class="usage-breakdown">'+rows.map(r=>{
+  const host=r.host||t('usage_hidden'),node=usageName({id:r.exit,name:r.node},'node');
+  const label=usageName({id:r.service,name:r.label},'service');
+  return '<div><span title="'+esc(host)+'">'+esc(host)+'<small>'+esc(label)+'</small></span><span title="'+esc(node)+'">→ '+esc(node)+'</span><strong title="'+(r.up+r.down).toLocaleString()+' B">'+fmt(r.up+r.down)+'<small>↓ '+fmt(r.down)+' · ↑ '+fmt(r.up)+'</small></strong></div>';
+ }).join('')+'</div>';
+}
 function drawUsage(){
  const d=usageData,metric=$('usageSort').value,graph=$('usageGraph').checked;
  const val=r=>metric==='total'?r.up+r.down:r[metric];
  const list=(d?.rows||[]).slice().sort((a,b)=>val(b)-val(a));
  const selected=list.find(r=>r.id===usageNode);
- const totals=list.reduce((a,r)=>({up:a.up+r.up,down:a.down+r.down}),{up:0,down:0});
+ usageFilters(d);usageDetails(d,selected);
+ const totals=d?.totals?{up:d.totals[0],down:d.totals[1]}:list.reduce((a,r)=>({up:a.up+r.up,down:a.down+r.down}),{up:0,down:0});
  const shown=selected||totals;
  $('usageRange').setAttribute('aria-label',t('usage_range'));
  $('usageSort').setAttribute('aria-label',t('usage_sort'));
- $('usageCaption').textContent=d?.error?t(d.error==='range'?'usage_invalid':'usage_error'):d?usageStamp(d.start)+' – '+usageStamp(d.end)+' · '+t('usage_count',{n:list.length}):t('usage_loading');
+ $('usageCaption').textContent=d?.error?t(d.error==='range'?'usage_invalid':'usage_error'):d?usageStamp(d.start)+' – '+usageStamp(d.end)+' · '+(d.truncated?t('usage_limit'):t('usage_count',{n:list.length})):t('usage_loading');
  $('usageClear').hidden=!selected;
  $('usageClear').textContent=selected?usageName(selected)+' ×':'';
  $('usageClear').title=t('usage_reset');
@@ -170,7 +214,7 @@ function drawUsage(){
  const pages=Math.max(1,Math.ceil(list.length/usageSize));
  usagePage=Math.max(0,Math.min(usagePage,pages-1));
  const offset=usagePage*usageSize,rows=$('usageRows');
- const label=['usage_node','usage_down','usage_up','usage_total','usage_share'];
+ const label=['usage_'+usageBy,'usage_down','usage_up','usage_total','usage_share'];
  rows.innerHTML=list.length?'<div class="usage-line usage-cols">'+label.map(k=>'<span>'+t(k)+'</span>').join('')+'</div>'+
   list.slice(offset,offset+usageSize).map((r,i)=>{
    const pct=val(totals)?100*val(r)/val(totals):0;
@@ -186,6 +230,7 @@ function drawUsage(){
 }
 function acceptUsage(m){
  if(m.request!==usageRequest)return;
+ if(usageExit&&!m.error&&!m.exits?.some(r=>r.id===usageExit)){usageExit='';resetUsage();return}
  if(usageNode&&!m.error&&!m.rows.some(r=>r.id===usageNode)){usageNode='';requestUsage();return}
  usageData=m;drawUsage();
 }
@@ -451,7 +496,7 @@ function drawChannelMonitor(){
  const statOf=id=>chLatest[id]||{up:0,down:0,upRate:0,downRate:0,count:0,exits:[]};
  const isLive=st=>st.downRate>0||st.upRate>0||st.count>0;
  const hasData=st=>isLive(st)||st.down>0||st.up>0;
- const coreIds=new Set(['chatgpt','gemini','claude','ai']);
+ const coreIds=new Set(['chatgpt','gemini','antigravity','claude','ai']);
  const shownChs=chs.filter(c=>coreIds.has(c.id)||c.enabled||hasData(statOf(c.id))||c.id===selectedMonCh||!c.preset);
  if(!shownChs.some(c=>c.id===selectedMonCh)){
    const hot=shownChs.find(c=>isLive(statOf(c.id)))||shownChs.find(c=>c.enabled)||shownChs[0];
@@ -794,7 +839,7 @@ function render(){
  if(page==='connections'){drawChannelMonitor();drawConnections();drawUsage();}
 }
 const channelGlyphs={
- gemini:'spark',openai:'chat',claude:'brain',copilot:'spark',ai:'layers',
+ antigravity:'spark',gemini:'spark',openai:'chat',claude:'brain',copilot:'spark',ai:'layers',
  youtube:'pulse',netflix:'pulse',tiktok:'pulse',bilibili:'pulse',douyin:'pulse',
  telegram:'chat',twitter:'chat',whatsapp:'chat',
  steam:'bolt',github:'rules',microsoft:'pc',apple:'shield',google:'globe',download:'down'
@@ -909,7 +954,7 @@ function drawChannels(){
  const editBtn='<button type="button" class="bare" data-do="editChDomains" data-ch="'+esc(ch.id)+'">'+esc(t('grp_edit_doms'))+'</button>';
  const removeBtn=ch.preset?'':'<button type="button" class="bare" data-do="removeChannel" data-ch="'+esc(ch.id)+'">'+esc(t('ch_del'))+'</button>';
  const liveBtn='<button type="button" class="ch-card-live" id="chLive_'+esc(ch.id)+'" data-do="inspectChannel" data-ch="'+esc(ch.id)+'" hidden></button>';
- const aiPill=['ai','gemini','openai','claude','copilot'].includes(ch.preset)
+ const aiPill=['ai','gemini','antigravity','openai','claude','copilot'].includes(ch.preset)
   ?'<button type="button" class="gp-pill ai-policy'+(on&&curExit==='REGION:AI'?' active':'')+'" data-do="setGroupPolicy" data-arg="REGION:AI" title="'+esc(t('ai_policy'))+'">'+esc(t('ai_smart'))+'</button>':'';
  const regPills=(state.regions||[]).map(r=>{
   const val='REGION:'+r.code;
@@ -922,6 +967,7 @@ function drawChannels(){
   +aiPill+regPills;
  grid.innerHTML='<div class="gp-row"><span class="ch-icon" style="width:30px;height:30px">'+icon(glyph,16)+'</span><strong>'+esc(chDisplayName(ch))+'</strong><span class="tag '+(on?'green':'')+'">'+esc(routeLbl)+'</span><span class="right row">'+editBtn+rotBtn+removeBtn+'<button class="ch-toggle" role="switch" aria-checked="'+on+'" data-do="toggleChannel" data-ch="'+esc(ch.id)+'"><i></i></button></span></div>'
   +liveBtn
+  +(ch.preset==='antigravity'?'<p class="gp-hint">'+esc(t('usage_policy'))+'</p>':'')
   +'<div class="gp-pills">'+policyPills+'</div>';
  updateChannelCardBadges();
 }
@@ -1343,6 +1389,9 @@ function click(op,i){
  case 'toggle':if(!state.busy)state.running?send('stop'):choose(state.mode);break;
  case 'mode':
    modal(t('hero_mode'),Object.entries(modes).map(([k,[,,glyph]])=>btn('choose',icon(glyph)+'<span>'+modeTitle(k)+'<small>'+modeDesc(k)+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
+ case 'usageBy':
+   if(i!==usageBy){usageBy=i;prefSet('hw_usage_by',i);$('usageSearch').value='';if(i==='node')usageExit='';resetUsage()}
+   break;
  case 'usageApply':applyUsage();break;
  case 'usageClear':case 'usagePick':usageNode=op==='usageClear'||usageNode===i?'':i;requestUsage();break;
  case 'usageNext':case 'usagePrev':usagePage+=op==='usageNext'?1:-1;drawUsage();break;
@@ -1803,13 +1852,18 @@ function checkView(){
    if(rate(0).textContent!=='70%')throw Error('probe rate update');
    if(!$('heroDelay').classList.contains('ok')||state.probeIssues[0]||$('nodeDelay0').title!==t('probe_ok'))throw Error('probe recovery');
    go('connections');
-   const oldUsage=usageData,graph=$('usageGraph').checked;
+   const oldUsage=usageData,oldPick=usageNode,oldBy=usageBy,graph=$('usageGraph').checked;
    usageData={rows:[{id:'test',name:'Long node '.repeat(12),up:12000,down:6800000}],points:[[0,0],[12000,6800000]],step:30,start:0,end:60};
-   $('usageGraph').checked=true;drawUsage();
+   usageNode='test';
+   usageData.details=[{host:'subdomain.'.repeat(22)+'example',service:'cloudcode',node:'Long exit '.repeat(12),exit:'test',up:12000,down:6800000}];
+   for(usageBy of ['service','address','node']){
+    $('usageGraph').checked=true;drawUsage();
+    if($('usageDetails').hidden||overflow($('usageDetails'))||overflow($('usageCard')))throw Error('destination details '+lang+theme+usageBy);
+   }
    if(!$('usageChart').querySelector('svg')||overflow($('usageCard'))||overflow($('usageRows')))throw Error('traffic chart '+lang+theme);
    $('usageGraph').checked=false;drawUsage();
    if(!$('usageChart').hidden||!$('usageRows').querySelector('button'))throw Error('traffic list');
-   $('usageGraph').checked=graph;usageData=oldUsage;drawUsage();
+   $('usageGraph').checked=graph;usageNode=oldPick;usageBy=oldBy;usageData=oldUsage;drawUsage();
    state.platform={...state.platform,windows:true};state.manualTakeover=false;
    go('home');render();openPortDialog();
    if(!$('manualTakeover')||$('manualTakeover').checked)throw Error('manual takeover default');

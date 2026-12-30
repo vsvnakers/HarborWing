@@ -156,14 +156,20 @@ _GEMINI_DOMAINS = (
     "robinfrontend-pa.googleapis.com", "aisandbox-pa.googleapis.com",
     "aiplatform.googleapis.com", "cloudaicompanion.googleapis.com",
     "content-cloudaicompanion.googleapis.com",
+)
+CLOUD_CODE_DOMAINS = (
     "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
     "autopush-cloudcode-pa.googleapis.com", "staging-cloudcode-pa.googleapis.com",
     "cloudcode-pa.sandbox.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com",
+)
+ANTIGRAVITY_DOMAINS = (
     "antigravity.google", "antigravity-unleashed.goog",
     "antigravity-pa.googleapis.com", "daily-antigravity-pa.googleapis.com",
     "autopush-antigravity-pa.googleapis.com",
     "antigravity-auto-updater-release.storage.googleapis.com",
 )
+# Keep pre-existing Gemini routes as fallback unless the dedicated policy is on.
+_GEMINI_DOMAINS += CLOUD_CODE_DOMAINS + ANTIGRAVITY_DOMAINS
 _OPENAI_DOMAINS = (
     "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
     "sora.com", "openaicom.imgix.net", "chat.com", "ai.com", "openai.org",
@@ -239,6 +245,7 @@ _DOWNLOAD_DOMAINS = (
     "1337x.to", "thepiratebay.org", "opentrackr.org", "tracker.openbittorrent.com",
 )
 CHANNEL_DOMAINS = {
+    "antigravity": ANTIGRAVITY_DOMAINS,
     "gemini": _GEMINI_DOMAINS,
     "openai": _OPENAI_DOMAINS,
     "claude": _CLAUDE_DOMAINS,
@@ -263,6 +270,7 @@ CHANNEL_DOMAINS = {
 # Ordered specific-before-broad so e.g. Gemini / YouTube / Copilot match before Google / Microsoft.
 DEFAULT_CHANNELS = (
     {"id": "chatgpt", "name": "ChatGPT", "preset": "openai", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "antigravity", "name": "Antigravity", "preset": "antigravity", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "gemini", "name": "Gemini", "preset": "gemini", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "claude", "name": "Claude", "preset": "claude", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "copilot", "name": "Copilot", "preset": "copilot", "domains": "", "exit": "PROXY", "enabled": False},
@@ -304,6 +312,19 @@ def channel_domains(ch):
         if d not in doms:
             doms.append(d)
     return tuple(doms)
+
+
+def complete_channels(channels):
+    """Preserve user order, inserting the opt-in override ahead of older catch-alls."""
+    existing = {c.get("id") for c in channels if isinstance(c, dict)}
+    for tpl in DEFAULT_CHANNELS:
+        if tpl["id"] not in existing:
+            if tpl["id"] == "antigravity":
+                i = next((i for i, c in enumerate(channels) if isinstance(c, dict)
+                          and c.get("preset") in ("gemini", "ai", "google")), len(channels))
+                channels.insert(i, dict(tpl))
+            else:
+                channels.append(dict(tpl))
 
 
 def compile_channel_matchers(channels):

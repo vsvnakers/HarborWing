@@ -127,10 +127,7 @@ class Service:
         if not isinstance(self.data.get("channels"), list) or not self.data["channels"]:
             self.data["channels"]=[dict(c) for c in filters.DEFAULT_CHANNELS]
         else:
-            existing_ids={c.get("id") for c in self.data["channels"] if isinstance(c,dict)}
-            for tpl in filters.DEFAULT_CHANNELS:
-                if tpl["id"] not in existing_ids:
-                    self.data["channels"].append(dict(tpl))
+            filters.complete_channels(self.data["channels"])
         if not isinstance(self.data.get("ruleSources"), list):
             self.data["ruleSources"]=[]
         if not self.data["nodes"] and self.data.get("server"):
@@ -397,12 +394,7 @@ class Service:
         core,session=self.core,self.usage_session
         if core and session:
             try:
-                if isinstance(core,cores.RustCore):
-                    totals=await aio.wait_for(core.request("usage"),1)
-                    raw={"exitTotals":totals or {}}
-                else:
-                    raw=await aio.wait_for(aio.to_thread(core.call,"connections"),1)
-                await aio.to_thread(session.sample,raw,True)
+                await aio.wait_for(aio.to_thread(session.poll,core,True,self.data.get("channels",())),4)
             except Exception:
                 await aio.to_thread(session.sample,{},True)
         self.core=self.usage_session=None
@@ -1238,7 +1230,8 @@ class Service:
             if isinstance(parsed.get("bypass"),list):
                 d["bypass"]=inherit.normalize_bypass_list(parsed["bypass"])
             if isinstance(parsed.get("channels"),list) and parsed["channels"]:
-                d["channels"]=parsed["channels"][:30]
+                d["channels"]=parsed["channels"][:48]
+                filters.complete_channels(d["channels"])
             if isinstance(parsed.get("pins"),list):
                 valid={self._node_key(n) for n in d["nodes"]}
                 d["pins"]=[str(p) for p in parsed["pins"] if str(p) in valid]
@@ -1458,7 +1451,7 @@ class Service:
                     # Specific presets precede the umbrella. Preserve explicit
                     # direct, blocked and safe pinned routes.
                     for item in chs:
-                        if not item.get("enabled") or item.get("preset") not in ("openai","gemini","claude","copilot"):
+                        if not item.get("enabled") or item.get("preset") not in ("openai","gemini","antigravity","claude","copilot"):
                             continue
                         ex=item.get("exit","PROXY")
                         if ex in ("PROXY","REGION:HK","REGION:MO") or (filters.is_node_action(ex)
@@ -1682,7 +1675,7 @@ class Service:
     async def usage_report(self,msg):
         reply=dict(event="usage",request=msg.get("request"))
         try:
-            reply.update(await aio.to_thread(self.history.report,msg,self.data["nodes"]))
+            reply.update(await aio.to_thread(self.history.report,msg,self.data["nodes"],channels=self.data.get("channels",())))
         except ValueError:
             reply["error"]="range"
         except Exception:

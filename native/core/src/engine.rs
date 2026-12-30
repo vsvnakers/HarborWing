@@ -230,7 +230,7 @@ impl Core {
             }
             Some("reload_rules") => respond(json!(c.reload_rules(&msg["rules"]).is_ok())),
             Some("leases") => respond(c.dns.leases()),
-            Some("connections") => respond(stats.snapshot()),
+            Some("connections") => respond(stats.snapshot(msg["details"] == true)),
             Some("usage") => respond(json!(stats.usage())),
             Some("incidents") => respond(stats.incidents_json()),
             Some("metrics") => respond(self.metrics()),

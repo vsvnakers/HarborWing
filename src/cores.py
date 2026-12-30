@@ -405,7 +405,7 @@ class RustCore:
     def call(self, path):
         if path!="connections":
             raise ValueError("未知命令")
-        return self._sync("connections")
+        return self._sync("connections", details=True)
 
     def select(self,index):
         if not self._sync("select",index=index):

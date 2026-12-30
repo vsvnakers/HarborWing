@@ -130,8 +130,7 @@ class ChannelTracker:
 
 
 def describe(core,port,names,channels=None,tracker=None,usage=None):
-    raw=core.call("connections")
-    if usage is not None: usage.sample(raw)
+    raw=usage.poll(core, channels=channels) if usage is not None else core.call("connections")
     conns=raw.get("connections") or []
     ch_stats=None
     conn_channels={}

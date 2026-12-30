@@ -147,11 +147,31 @@ struct Flow {
     meta: Arc<ConnMeta>,
     traffic: Arc<Traffic>,
     base: (u64, u64),
+    reported: (u64, u64),
 }
 
 type ExitTotals = HashMap<String, [u64; 2]>;
 
+// A single desktop sampler drains these deltas. Cumulative exit totals remain
+// authoritative if a poll is lost or a burst exceeds the destination budget.
+type Destinations = HashMap<(String, String, Option<String>), [u64; 2]>;
+const MAX_DESTINATIONS: usize = if LOW_MEMORY { 256 } else { 2048 };
+
 impl Flow {
+    fn report(&mut self, pending: &mut Destinations, now: (u64, u64)) {
+        let (up, down) = std::mem::replace(&mut self.reported, now);
+        if now == (up, down) || self.meta.host.len() > 253 {
+            return;
+        }
+        let key = (self.meta.chain.clone(), self.meta.host.clone(), self.meta.process.clone());
+        if pending.len() >= MAX_DESTINATIONS && !pending.contains_key(&key) {
+            return;
+        }
+        let sum = pending.entry(key).or_default();
+        sum[0] += now.0 - up;
+        sum[1] += now.1 - down;
+    }
+
     fn account(&self, totals: &mut ExitTotals) -> (u64, u64) {
         let up = self.traffic.up.load(Relaxed);
         let down = self.traffic.down.load(Relaxed);
@@ -179,6 +199,7 @@ struct Stats {
     started: Instant,
     active: Mutex<HashMap<u64, Flow>>,
     settled: Mutex<ExitTotals>,
+    pending: Mutex<Destinations>,
     large_relays: tokio::sync::Semaphore,
     closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
     incidents: Mutex<VecDeque<Incident>>,
@@ -198,6 +219,7 @@ impl Default for Stats {
             started: Instant::now(),
             active: Mutex::new(HashMap::new()),
             settled: Mutex::default(),
+            pending: Mutex::default(),
             large_relays: tokio::sync::Semaphore::new(LARGE_RELAYS),
             closed: Mutex::new(Vec::new()),
             incidents: Mutex::new(VecDeque::with_capacity(MAX_INCIDENTS)),
@@ -314,7 +336,7 @@ impl Stats {
         if active.len() >= MAX_ACTIVE_CONNS {
             return false;
         }
-        active.insert(id, Flow { meta: Arc::new(meta), traffic, base: (0, 0) });
+        active.insert(id, Flow { meta: Arc::new(meta), traffic, base: (0, 0), reported: (0, 0) });
         let len = active.len() as u64;
         drop(active);
         self.total_conns.fetch_add(1, Relaxed);
@@ -326,6 +348,7 @@ impl Stats {
         if let Some(flow) = self.active.lock().unwrap().get_mut(&id) {
             if flow.meta.chain != chain {
                 flow.base = flow.account(&mut self.settled.lock().unwrap());
+                flow.report(&mut self.pending.lock().unwrap(), flow.base);
                 Arc::make_mut(&mut flow.meta).chain = chain;
             }
         }
@@ -333,8 +356,9 @@ impl Stats {
 
     fn remove(&self, id: u64) {
         let mut active = self.active.lock().unwrap();
-        if let Some(flow) = active.remove(&id) {
+        if let Some(mut flow) = active.remove(&id) {
             let (up, down) = flow.account(&mut self.settled.lock().unwrap());
+            flow.report(&mut self.pending.lock().unwrap(), (up, down));
             drop(active);
             if up > 0 || down > 0 {
                 let mut closed = self.closed.lock().unwrap();
@@ -355,7 +379,7 @@ impl Stats {
         totals
     }
 
-    fn snapshot(&self) -> Value {
+    fn snapshot(&self, details: bool) -> Value {
         let closed_rows: Vec<_> = std::mem::take(&mut *self.closed.lock().unwrap())
             .into_iter()
             .map(|(id, host, chain, up, down)| {
@@ -369,13 +393,23 @@ impl Stats {
             })
             .collect();
         // Drop the registry lock before serializing thousands of rows.
-        let active = self.active.lock().unwrap();
+        let mut active = self.active.lock().unwrap();
         let mut totals = self.settled.lock().unwrap().clone();
-        let sample: Vec<_> = active.iter().map(|(&id, flow)| {
+        let mut pending = Destinations::default();
+        if details {
+            pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        }
+        let sample: Vec<_> = active.iter_mut().map(|(&id, flow)| {
             let (up, down) = flow.account(&mut totals);
+            if details {
+                flow.report(&mut pending, (up, down));
+            }
             (id, flow.meta.clone(), up, down)
         }).collect();
         drop(active);
+        let destinations: Vec<_> = pending.into_iter()
+            .map(|((chain, host, process), [up, down])| (chain, host, process, up, down))
+            .collect();
         let rows: Vec<_> = sample.into_iter().map(|(id, m, up, down)| {
                 json!({
                     "id": id.to_string(),
@@ -399,6 +433,7 @@ impl Stats {
             "downloadTotal": self.total.down.load(Relaxed),
             "connections": rows,
             "exitTotals": totals,
+            "destinationDeltas": destinations,
             "closed": closed_rows,
         })
     }
@@ -934,7 +969,7 @@ mod stats_tests {
         tr.down.fetch_add(480, Relaxed);
         stats.remove(1);
 
-        let snap1 = stats.snapshot();
+        let snap1 = stats.snapshot(true);
         assert_eq!(snap1["connections"].as_array().unwrap().len(), 0);
         let closed = snap1["closed"].as_array().unwrap();
         assert_eq!(closed.len(), 1);
@@ -942,8 +977,32 @@ mod stats_tests {
         assert_eq!(closed[0]["upload"], 120);
         assert_eq!(closed[0]["download"], 480);
 
-        let snap2 = stats.snapshot();
+        let snap2 = stats.snapshot(true);
         assert_eq!(snap2["closed"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn destination_deltas_split_active_reroute_and_close() {
+        let stats = Stats::default();
+        let tr = Arc::new(Traffic::default());
+        let meta = ConnMeta {
+            host: "daily-cloudcode-pa.googleapis.com".into(), dst_port: 443,
+            src_ip: "127.0.0.1".into(), src_port: 1, network: "tcp",
+            rule: "MATCH", chain: "N0".into(), process: Some("antigravity".into()),
+        };
+        assert!(stats.insert(1, meta, tr.clone()));
+        tr.up.fetch_add(40, Relaxed);
+        assert_eq!(stats.snapshot(false)["destinationDeltas"], json!([]));
+        assert_eq!(stats.snapshot(true)["destinationDeltas"][0][3], 40);
+        tr.up.fetch_add(7, Relaxed);
+        stats.update_chain(1, "N1".into());
+        tr.down.fetch_add(17, Relaxed);
+        stats.remove(1);
+        let result = stats.snapshot(true);
+        let rows = result["destinationDeltas"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&json!(["N0","daily-cloudcode-pa.googleapis.com","antigravity",7,0])));
+        assert!(rows.contains(&json!(["N1","daily-cloudcode-pa.googleapis.com","antigravity",0,17])));
     }
 
     #[test]
@@ -965,10 +1024,16 @@ mod stats_tests {
             assert_eq!(stats.usage()["N1"], [2 * (id + 1), 11 * (id + 1)]);
             stats.remove(id);
         }
-        let first = stats.snapshot();
+        let first = stats.snapshot(true);
         assert_eq!(first["closed"].as_array().unwrap().len(), 512);
         assert_eq!(first["exitTotals"]["N1"], json!([1600, 8800]));
-        assert_eq!(first["exitTotals"], stats.snapshot()["exitTotals"]);
+        let mut rows = first["destinationDeltas"].as_array().unwrap().clone();
+        rows.sort_by_key(|row| row[0].as_str().unwrap().to_owned());
+        assert_eq!(rows, vec![json!(["N0","traffic.example",null,5600,0]),
+                              json!(["N1","traffic.example",null,1600,8800])]);
+        let next = stats.snapshot(true);
+        assert_eq!(first["exitTotals"], next["exitTotals"]);
+        assert_eq!(next["destinationDeltas"], json!([]));
     }
 
     #[test]

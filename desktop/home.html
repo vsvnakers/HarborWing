@@ -75,7 +75,7 @@
 <div id="connStats" class="conn-stats"></div>
 <article class="usage-card" id="usageCard">
  <div class="row wrap usage-head">
-  <h3 data-i18n="usage_title">节点流量排行</h3>
+  <h3 data-i18n="usage_title">流量排行</h3>
   <div class="row wrap usage-actions">
    <select id="usageRange" data-i18n-title="usage_range" aria-label="时间范围">
     <option value="1" data-i18n="usage_h1">近 1 小时</option><option value="6" data-i18n="usage_h6">近 6 小时</option>
@@ -89,6 +89,16 @@
    <label class="check"><input type="checkbox" id="usageGraph" checked><span data-i18n="usage_graph">图表</span></label>
   </div>
  </div>
+ <div class="row wrap usage-filters">
+  <div id="usageBy" class="row" role="group">
+   <button data-do="usageBy" data-arg="service" data-i18n="usage_services" aria-pressed="true">服务</button>
+   <button data-do="usageBy" data-arg="address" data-i18n="usage_addresses" aria-pressed="false">地址</button>
+   <button data-do="usageBy" data-arg="node" data-i18n="usage_nodes" aria-pressed="false">出口</button>
+  </div>
+  <input id="usageSearch" type="search" maxlength="253" autocomplete="off" spellcheck="false">
+  <select id="usageExit"></select>
+  <label class="check"><input type="checkbox" id="usageSave"><span data-i18n="usage_save">本地保存地址</span></label>
+ </div>
  <div class="row wrap usage-editor" id="usageEditor" hidden>
   <label id="usageHourField"><span data-i18n="usage_last">最近小时数</span> <input type="number" min="1" max="720" value="12" id="usageHours"></label>
   <label id="usageStartField"><span data-i18n="usage_start">开始</span> <input type="datetime-local" id="usageStart"></label>
@@ -98,9 +108,10 @@
  <div class="row wrap usage-caption"><span class="small" id="usageCaption"></span><button id="usageClear" class="bare" data-do="usageClear" hidden></button></div>
  <div id="usageTotals" class="usage-totals"></div>
  <div id="usageChart" hidden></div>
+ <div id="usageDetails" hidden></div>
  <div id="usageRows"></div>
  <div class="row wrap usage-foot">
-  <span class="small" data-i18n="usage_note">按分钟统计，保留 30 天。点击节点查看趋势。</span>
+  <span class="small" data-i18n="usage_note">按分钟统计，保留 30 天。点击排名查看地址和实际出口。</span>
   <div id="usagePages" class="row right" hidden><button class="bare" data-do="usagePrev">‹</button><span class="small"></span><button class="bare" data-do="usageNext">›</button></div>
  </div>
 </article>
