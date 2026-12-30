@@ -355,9 +355,9 @@ class PortHistory:
                 return target, candidate
             if policy == "fixed":
                 raise ValueError(f"固定端口 {target} 已被占用或与上游冲突，请释放端口或选择自动避让")
-        # A predictable neighbour makes the first conflict easy to understand.
-        # Avoid guessing the next ephemeral port while a core is starting.
-        for offset in range(1, 17) if target < 49152 else ():
+        # Windows can allocate ephemeral ports well below 49152. The next
+        # sequential port may be taken while the child process starts.
+        for offset in range(1, 17) if not b.WINDOWS and target < 49152 else ():
             candidate = target + offset
             if candidate > 65535:
                 break

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 REPO = "vsvnakers/HarborWing"
 FEED_URL = f"https://github.com/{REPO}/releases.atom"
 RELEASES_PREFIX = f"https://github.com/{REPO}/releases"
-DEFAULT_VERSION = "0.6.6-beta.1"
+DEFAULT_VERSION = "0.6.6-beta.2"
 MAX_FEED_BYTES = 512 * 1024
 
 _VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$")

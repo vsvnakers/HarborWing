@@ -52,6 +52,17 @@ class Usability(unittest.IsolatedAsyncioTestCase):
             for i, name in enumerate(["日本 1", "香港 1", "日本 2"])
         ]
 
+    def test_windows_conflict_avoids_sequential_dynamic_ports(self):
+        history = inherit.PortHistory()
+        history.last = None
+        with patch.object(b, "WINDOWS", True), \
+             patch.object(inherit, "_port_in_use", side_effect=lambda p: p == 12000), \
+             patch.object(b, "freeport", return_value=16484):
+            self.assertEqual(history.choose("auto", 12000, set()), (12000, 16484))
+            self.assertEqual(history.choose("auto", 12000, set(), {12000}), (12000, 12000))
+            with self.assertRaises(ValueError):
+                history.choose("fixed", 12000, set())
+
     def test_port_history_only_reuses_our_listener(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as other:

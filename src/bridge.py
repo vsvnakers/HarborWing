@@ -287,9 +287,10 @@ def binary():
 def freeport():
     # DNS and mixed listeners may need the same number in both protocols.
     # Windows can allocate a long sequence of TCP ports inside a UDP
-    # exclusion range. Scatter retries instead of following that sequence.
+    # exclusion range. Scatter even the first Windows candidate so the next
+    # outbound connection is less likely to claim it before the child binds.
     for attempt in range(64):
-        candidate = 0 if attempt == 0 else 10000 + secrets.randbelow(55536)
+        candidate = 0 if attempt == 0 and not WINDOWS else 10000 + secrets.randbelow(55536)
         with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             try:
                 tcp.bind(("127.0.0.1",candidate))

@@ -547,8 +547,17 @@ class TestP012Features(unittest.TestCase):
             with mock.patch.object(bridge, "HOME", Path(tmp)), \
                  mock.patch.object(bridge, "STATE", Path(tmp) / "profile.bin"), \
                  mock.patch.object(bridge, "BACKUP", bak), \
+                 mock.patch.object(service.inherit, "read_system", return_value=("", "", False, False)) as system, \
                  mock.patch.object(bridge, "autostart_get", return_value=False):
                 svc = service.Service(events.append)
+                # Leave the backup untouched while another local proxy is listening.
+                system.return_value = ("127.0.0.1:7890", "", False, False)
+                with mock.patch.object(service.inherit, "_port_in_use", return_value=True), \
+                     mock.patch.object(bridge, "restore") as restore:
+                    svc._auto_recover_stale_backup()
+                    restore.assert_not_called()
+                    self.assertTrue(bak.exists())
+                system.return_value = ("", "", False, False)
                 # 1. Corrupt backup is cleaned up automatically
                 svc._auto_recover_stale_backup()
                 self.assertFalse(bak.exists())

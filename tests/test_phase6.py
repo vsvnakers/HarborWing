@@ -540,11 +540,12 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(inherit, "_win_port_in_table", return_value=None):
             for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
                 with self.subTest(kind=kind), socket.socket(socket.AF_INET, kind) as other:
+                    # A port allocated for UDP alone can already be in use by TCP, or vice versa.
+                    port = inherit.available_port(b.freeport())
                     other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    other.bind(("0.0.0.0", 0))
+                    other.bind(("0.0.0.0", port))
                     if kind == socket.SOCK_STREAM:
                         other.listen(1)
-                    port = other.getsockname()[1]
                     self.assertNotEqual(inherit.available_port(port), port)
                     self.assertEqual(inherit.available_port(port, owned={port}), port)
                 self.assertEqual(inherit.available_port(port), port)
