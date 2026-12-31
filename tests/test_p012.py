@@ -777,10 +777,16 @@ class TestP012Features(unittest.TestCase):
         import clinic, diagnose, filters, inherit
 
         # 1. DingTalk / Feishu / SAP CN / WPS / CN banking covered in Mihomo offline fallback & CN bypass preset
-        for dom in ("dingtalk.com", "dingtalkapps.com", "feishu.cn", "larkoffice.com", "wps.cn", "sapsf.cn", "cmbchina.com"):
+        for dom in ("dingtalk.com", "dingtalkapps.com", "feishu.cn", "larkoffice.com", "wps.cn", "sapsf.cn", "cmbchina.com",
+                    "douyinliving.com", "douyincdn.com", "amemv.com", "zijieapi.com", "bytefcdnrd.com", "zjcdn.com",
+                    "bilivideo.com", "msstatic.com", "douyucdn.cn", "wscdns.com", "ovscdns.com"):
             self.assertIn(dom, filters._BUILTIN_CN_DOMAINS)
         self.assertIn("*dingtalk.com", inherit.COMMON_CN_BYPASS)
         self.assertIn("*sapsf.cn", inherit.COMMON_CN_BYPASS)
+        self.assertIn("*douyinliving.com", inherit.COMMON_CN_BYPASS)
+        self.assertIn("*zjcdn.com", inherit.COMMON_CN_BYPASS)
+        douyin_ch = next(c for c in filters.DEFAULT_CHANNELS if c["id"] == "douyin")
+        self.assertEqual(douyin_ch["exit"], "DIRECT")
 
         # 2. Wildcard *foo* normalized cleanly in Address Routing and matched in Clinic bypass
         self.assertEqual(filters.normalize("*performancemanage*"), "keyword:performancemanage")

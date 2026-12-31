@@ -63,17 +63,27 @@
 <div class="row wrap"><p id="nodeCount"></p><small class="right" id="probeTarget"></small></div><div id="nodeGrid" class="grid"></div>
 </section>
 <section hidden id="subs">
-<article><div class="row wrap"><h3 data-i18n="subs_mig_title">从本机其他代理软件一键迁移</h3><button data-do="scanClients" class="right primary" data-i18n="subs_mig_btn">扫描本机代理配置</button></div>
-<p data-i18n="subs_mig_desc">一键读取本机已有的 FlClash、Clash Verge、Mihomo Party、Clash for Windows 节点与订阅（仅在你点击扫描时读取本地配置，不上传任何信息）。</p>
-<div id="clientScanList"><p class="small" data-i18n="subs_mig_idle">点击右上角「扫描本机代理配置」即可发现已有订阅，无需手动复制链接。</p></div>
+<article class="sub-import-bar">
+<div class="row wrap"><input type="text" id="url" autocomplete="off" data-i18n-ph="subs_url_ph" placeholder="https://  订阅文件链接"><button data-do="fetch" class="primary" data-i18n="subs_fetch">导入</button></div>
+<div class="row wrap sub-import-opts">
+<label class="check"><input id="remember" type="checkbox" checked><span data-i18n="subs_remember">保存为可切换订阅并每 6 小时自动更新</span></label>
+<label class="check"><input id="allowInsecure" type="checkbox"><span data-i18n="subs_allow_insecure">兼容模式：允许跳过证书校验（skip-cert-verify，仅受信任订阅）</span></label>
+</div>
 </article>
-<article><h3 data-i18n="subs_import_title">导入订阅</h3><p data-i18n="subs_import_desc">支持 HTTPS 订阅地址、节点链接、YAML、JSON 和 Base64。仅导入节点，不执行外部规则。</p>
-<div class="row wrap"><input type="password" id="url" autocomplete="off" data-i18n-ph="subs_url_ph" placeholder="https://  订阅地址"><button data-do="fetch" class="primary" data-i18n="subs_fetch">下载并合并</button></div>
-<label class="check"><input id="remember" type="checkbox"><span data-i18n="subs_remember">加密保存此链接，每 6 小时自动更新</span></label>
-<label class="check"><input id="allowInsecure" type="checkbox"><span data-i18n="subs_allow_insecure">兼容模式：允许导入跳过证书校验（skip-cert-verify）的中转节点（仅受信任订阅，Mihomo 模式生效）</span></label>
+<article class="sub-profiles-card">
+<div class="row wrap"><h3 data-i18n="subs_saved_title">订阅配置</h3><span id="subCountBadge" class="tag"></span><span class="small" data-i18n="subs_saved_desc">点击卡片即可像 Clash 一样切换当前生效的订阅</span></div>
+<div id="sourceList" class="sub-grid"></div>
+</article>
+<article><div class="row wrap"><h3 data-i18n="subs_mig_title">从本机其他代理软件获取订阅</h3><button data-do="scanClients" class="right primary" data-i18n="subs_mig_btn">扫描本机代理配置</button></div>
+<p data-i18n="subs_mig_desc">一键读取本机已有的 FlClash、Clash Verge、Mihomo Party、Clash for Windows 订阅地址与配置（仅在你点击扫描时读取本地配置，不上传任何信息）。</p>
+<div id="clientScanList"><p class="small" data-i18n="subs_mig_idle">点击右上角「扫描本机代理配置」即可发现已有订阅并获取原订阅链接。</p></div>
+</article>
+<article><details><summary data-i18n="subs_manual_more">手动粘贴节点文本或导入本地配置文件</summary>
+<p class="small" data-i18n="subs_import_desc">支持节点链接、YAML、JSON 和 Base64。仅导入节点，不执行外部规则。</p>
 <textarea id="text" rows="5" data-i18n-ph="subs_text_ph" placeholder="粘贴节点配置或每行一个地址，也可以从本地选择文件"></textarea>
 <div class="row"><input type="file" id="file" hidden><button data-do="file" data-i18n="subs_file">选择文件</button><span id="filename" class="small"></span><button data-do="import" class="right primary" data-i18n="subs_import_btn">导入文本</button></div>
-</article><article><h3 data-i18n="subs_saved_title">已保存的订阅</h3><p data-i18n="subs_saved_desc">自动更新会合并新增节点及同名同地址的凭据变更，已有节点不会自动移除。</p><div id="sourceList"></div></article></section>
+</details></article>
+</section>
 <section hidden id="connections">
 <div id="connStats" class="conn-stats"></div>
 <div id="trafficTabs" class="row wrap" role="group">
@@ -210,7 +220,7 @@
 <label><span data-i18n="dns_up">DoH 上游 · HTTP/2</span> <input id="dnsDoh" type="url" placeholder="https://dns.example/dns-query" style="width:100%"></label>
 <p data-i18n="dns_tip">留空使用系统解析。仅用于真实查询，Fake-IP 合成记录不访问上游。解析器域名首次连接需系统解析。</p>
 <p data-i18n="dns_help">此开关仅控制本机 TCP / UDP 监听。TUN 内部仍会处理 DNS。请在应用中单独指定此解析器。Fake-IP 需配合本内核转发，普通模式会向系统解析器查询域名。</p>
-</section></article><article><h3 data-i18n="set_net">网络与自动化</h3><p data-i18n="set_net_desc">设置保存在当前用户账户下。运行中修改网络参数可能重连。</p>
+</section></article><article><div class="row wrap"><h3 data-i18n="set_net">网络与自动化</h3><span id="settingsDirtyBadge" class="tag amber" hidden data-i18n="set_unsaved">未保存</span><button data-do="saveSettings" class="primary right" data-i18n="set_save">保存设置</button></div><p data-i18n="set_net_desc">设置保存在当前用户账户下。运行中修改网络参数可能重连。</p>
 <div class="row wrap"><button data-do="portDialog" class="bare" data-i18n="ports_title">端口与启动</button><span class="small" id="launchSummary"></span></div>
 <div class="field"><label for="portMode" data-i18n="set_port_mode">端口策略</label><select id="portMode"><option value="auto" data-i18n="pm_auto">自动避让</option><option value="inherit" data-i18n="pm_inherit">复用上次本地端口</option><option value="fixed" data-i18n="pm_fixed">固定端口</option></select></div>
 <div class="row wrap"><span class="small" id="portHint"></span><button class="bare" data-do="retryPort" id="retryPort" data-i18n="ports_retry">重新尝试</button></div>
@@ -221,6 +231,8 @@
 <label class="check"><input type="checkbox" id="automatic"><span data-i18n="set_automatic_chk">连续两次探测失败后自动切换备用节点</span></label>
 <label class="check"><input type="checkbox" id="autoFast"><span data-i18n="set_autofast_chk">定期自动优选最快最稳节点（稳定度加权，类似 url-test）</span></label>
 <label class="check"><input type="checkbox" id="fallback"><span data-i18n="set_fallback_chk">TCP 连接失败时尝试备用节点。指定节点保持固定，地区规则仅在同地区重试</span></label>
+<label class="check" id="autoTakeoverRow"><input type="checkbox" id="setAutoTakeover"><span data-i18n="proxy_allow">自动完全接管本机其他代理（覆盖原代理、清除 PAC 并收回端口）</span></label>
+<p class="small" id="autoTakeoverHint" data-i18n="proxy_guard">开启后，启动或开启系统代理时会自动关闭其他代理软件、覆盖原代理与 PAC 并收回 7890 端口；关闭则保留原代理，每次接管前先询问。</p>
 
 <p data-i18n="set_net_note">智能切换、自动优选与请求级换 IP 兜底均至少需要两个节点。系统上游与休眠唤醒网络变化会自动检测。</p><div class="row"><button data-do="saveSettings" class="primary" data-i18n="set_save">保存设置</button></div></article>
 <article id="appearanceCard"><div class="row wrap"><h3 data-i18n="set_appearance">外观、语言与自定义背景</h3><button class="right bare" data-do="resetAppearance" data-i18n="set_reset_app">恢复默认外观</button></div>

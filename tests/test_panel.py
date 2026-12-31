@@ -227,13 +227,15 @@ class BrowserUI(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(bridge.read_instance_stamp())
 
         if bridge.WINDOWS:
+            import os
+            ev_name = f"Local\\HarborWingReplaceTest_{os.getpid()}"
             p = panel.Panel(self.web.service)
-            task = asyncio.create_task(panel.reopen(p, lambda: asyncio.sleep(0)))
+            task = asyncio.create_task(panel.reopen(p, lambda: asyncio.sleep(0), replace_event=ev_name))
             try:
                 await asyncio.sleep(0.1)
                 k = bridge.ct.windll.kernel32
                 k.OpenEventW.restype = bridge.ct.c_void_p
-                ev = k.OpenEventW(2, False, "Local\\HarborWingReplace")
+                ev = k.OpenEventW(2, False, ev_name)
                 self.assertTrue(ev)
                 k.SetEvent(bridge.ct.c_void_p(ev))
                 k.CloseHandle(bridge.ct.c_void_p(ev))

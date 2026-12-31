@@ -145,15 +145,19 @@ class ProxyOccupied(RuntimeError):
     """Another application owns the user proxy or PAC."""
 
 
-def system_on(port, force=False, clean_restore=False, bypass=None, *, expected_owner=None):
+def system_on(port, force=False, clean_restore=False, bypass=None, *, expected_owner=None, clear_pac=False):
     if MAC_APP: return mac_platform.system_on(port,BACKUP,bypass)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
         if BACKUP.exists(): raise RuntimeError("请先恢复上次的系统代理")
-        if (read(k,"AutoConfigURL") or [""])[0]: raise ProxyOccupied("检测到 PAC，请先自行处理自动配置")
+        pac=str((read(k,"AutoConfigURL") or [""])[0]).strip()
+        if pac and not (force and clear_pac):
+            raise ProxyOccupied("检测到 PAC，请先自行处理自动配置")
         owner=str((read(k,"ProxyServer") or [""])[0]).strip() if (read(k,"ProxyEnable") or [0])[0] else ""
-        if owner and (not force or owner!=expected_owner):
+        if owner and (not force or (expected_owner is not None and owner!=expected_owner)):
             raise ProxyOccupied("检测到其他代理正在使用系统代理，未覆盖。请先关闭原软件的“系统代理”，或使用“跟随系统”模式。")
         new={"ProxyServer":[f"127.0.0.1:{port}",winreg.REG_SZ],"ProxyEnable":[1,winreg.REG_DWORD]}
+        if pac and force and clear_pac:
+            new["AutoConfigURL"]=None
         if bypass:
             new["ProxyOverride"]=[";".join(bypass),winreg.REG_SZ]
         old={name:read(k,name) for name in new}
@@ -161,6 +165,8 @@ def system_on(port, force=False, clean_restore=False, bypass=None, *, expected_o
             # Original local proxy core was stopped during complete takeover; restoring
             # ProxyEnable=1 to its dead port would leave the user offline on stop().
             old={**old,"ProxyEnable":[0,winreg.REG_DWORD]}
+            if "AutoConfigURL" in old:
+                old["AutoConfigURL"]=None
         with BACKUP.open("x") as f: json.dump([old,new],f)
         try:
             for name,value in new.items(): write(k,name,value)
@@ -345,7 +351,9 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
                          "+.msftconnecttest.com","+.msftncsi.com",
                          "time.*.com","ntp.*.com","time.*.gov","time.*.edu.cn",
                          "+.srv.nintendo.net","+.stun.playstation.net","xbox.*.microsoft.com",
-                         "+.battlenet.com.cn","+.wotgame.cn","+.wggames.cn","+.wegame.com"
+                         "+.battlenet.com.cn","+.wotgame.cn","+.wggames.cn","+.wegame.com",
+                         "+.douyincdn.com","+.douyinliving.com","+.zjcdn.com","+.bytefcdnrd.com",
+                         "+.bilivideo.com","+.bilivideo.cn","+.douyucdn.cn","+.msstatic.com"
                      ]}
     return data
 

@@ -576,15 +576,41 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
                 "proxies:\n  - {name: SG-Fl, type: socks5, server: sg.example.net, port: 1080}\n",
                 encoding="utf8",
             )
-            items, secret_map = migrate.scan_clients([("Clash Verge Rev", verge, "verge"), ("FlClash", fl, "flclash")])
-            self.assertEqual(len(items), 2)
+            # Synthetic FlClash SQLite database (newer FlClash format)
+            fl_db = root / "flclash_sql"
+            (fl_db / "profiles").mkdir(parents=True)
+            import sqlite3
+            con = sqlite3.connect(fl_db / "database.sqlite")
+            con.execute("CREATE TABLE profiles (id INTEGER PRIMARY KEY, label TEXT, url TEXT, last_update_date INTEGER, subscription_info TEXT)")
+            con.execute(
+                "INSERT INTO profiles VALUES (?, ?, ?, ?, ?)",
+                (386873958009409536, "SqlSub.net", "https://sql.example.org/sub?token=secret999", 1798700000,
+                 json.dumps({"upload": 100, "download": 400, "total": 1000, "expire": 1893456000})),
+            )
+            con.commit()
+            con.close()
+            (fl_db / "profiles" / "386873958009409536.yaml").write_text(
+                "proxies:\n  - {name: US-Sql, type: http, server: us.example.net, port: 8080}\n",
+                encoding="utf8",
+            )
+            items, secret_map = migrate.scan_clients([
+                ("Clash Verge Rev", verge, "verge"),
+                ("FlClash", fl, "flclash"),
+                ("FlClash", fl_db, "flclash"),
+            ])
+            self.assertEqual(len(items), 3)
             # Zero secret URLs or local paths may appear in public scan output
             dumped = json.dumps(items, ensure_ascii=False)
             self.assertNotIn("mock-xyz", dumped)
             self.assertNotIn("hidden", dumped)
+            self.assertNotIn("secret999", dumped)
             self.assertNotIn(str(root), dumped)
             self.assertEqual({x["app"] for x in items}, {"Clash Verge Rev", "FlClash"})
-            self.assertEqual({x["domain"] for x in items}, {"sub.example.org", "fl.example.org"})
+            self.assertEqual({x["domain"] for x in items}, {"sub.example.org", "fl.example.org", "sql.example.org"})
+            sql_item = next(x for x in items if x["domain"] == "sql.example.org")
+            self.assertEqual(sql_item["name"], "SqlSub.net")
+            self.assertTrue(sql_item["hasUrl"])
+            self.assertEqual(sql_item["usage"]["total"], 1000)
 
             # End-to-end Service scanClients + importClient (offline + saveUrl)
             events = []
@@ -594,7 +620,7 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
                 svc = service.Service(events.append)
                 await svc.action({"cmd": "scanClients"})
                 scan_evt = [e for e in events if e.get("event") == "clientScan"][-1]
-                self.assertEqual(len(scan_evt["items"]), 2)
+                self.assertEqual(len(scan_evt["items"]), 3)
                 cid = items[0]["id"]
                 await svc.action({"cmd": "importClient", "id": cid, "saveUrl": True})
                 self.assertEqual(len(svc.data["nodes"]), 1)

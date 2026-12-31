@@ -214,11 +214,10 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
             s = service.Service(lambda event: None)
             command = dict(cmd="takeover", port=7890, mode="system", importNodes=True,
                            expectedApp="Clash", expectedOwner="", expectedPids=[201])
-            with self.assertRaises(ValueError):
-                await s.action(command)
-            s.manual_takeover = True
+            # Startup takeover refused when autoTakeover is off
             with self.assertRaises(ValueError):
                 await s.action(dict(command, startup=True))
+            # Mismatched PIDs refused even on interactive takeover
             with self.assertRaises(RuntimeError):
                 await s.action(command)
             inspect.return_value = None
@@ -373,17 +372,202 @@ class TakeoverTests(unittest.IsolatedAsyncioTestCase):
              patch.object(service.apphost, "sync_active_port"), \
              patch.object(service.apphost, "on_service_stop"), \
              patch.object(takeover, "inspect_port", return_value=occ), \
-             patch.object(takeover, "stop_occupant", side_effect=RuntimeError("需要管理员权限")):
+             patch.object(takeover, "stop_occupant", side_effect=RuntimeError("端口 7890 在 3.5 秒内仍未释放")):
             s = service.Service(events.append)
             self.addAsyncCleanup(s.shutdown)
             await s.start("local", s.data)
-            with self.assertRaisesRegex(RuntimeError, "管理员权限"):
+            with self.assertRaisesRegex(RuntimeError, "仍未释放"):
                 s.manual_takeover = True
                 await s.action(dict(cmd="takeover", port=7890, mode="system", expectedOwner="",
                                     expectedApp=occ["app"], expectedPids=occ["pids"]))
             # Previous local mode must be restored instead of leaving user stopped.
             self.assertIsNotNone(s.core)
             self.assertEqual(s.mode, "local")
+
+    async def test_takeover_falls_back_to_adjacent_port_when_occupant_is_elevated_service(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        events = []
+        occ = {"port": 7890, "app": "FlClash", "names": ["FlClashCore.exe"],
+               "pids": [54672], "stoppable": True, "reason": ""}
+
+        with patch.object(b, "WINDOWS", True), \
+             patch.object(b, "HOME", temp), \
+             patch.object(b, "BACKUP", temp / "recovery.json"), \
+             patch.object(b, "load", lambda: {}), \
+             patch.object(b, "save", lambda data: None), \
+             patch.object(b, "autostart_get", lambda: False), \
+             patch.object(b, "system_on") as sys_on, \
+             patch.object(b, "restore"), \
+             patch.object(cores, "create", side_effect=lambda _: DummyCore()), \
+             patch.object(cores, "validate", lambda *a, **k: None), \
+             patch.object(inherit, "read_system", return_value=("127.0.0.1:7890", "", False, False)), \
+             patch.object(inherit, "_port_in_use", side_effect=lambda p: p == 7890), \
+             patch.object(service.apphost, "sync_active_port"), \
+             patch.object(service.apphost, "on_service_stop"), \
+             patch.object(takeover, "inspect_port", return_value=occ), \
+             patch.object(takeover, "stop_occupant", side_effect=RuntimeError("原代理进程（FlClashCore.exe）以管理员权限运行")):
+            s = service.Service(events.append)
+            self.addAsyncCleanup(s.shutdown)
+            s.data["nodes"] = [{"name": "SG-01", "type": "http", "server": "198.51.100.1", "port": 8080}]
+            s.data["default"] = "PROXY"
+            await s.action(dict(cmd="takeover", port=7890, mode="system", expectedOwner="127.0.0.1:7890",
+                                expectedApp=occ["app"], expectedPids=occ["pids"]))
+            self.assertEqual(s.mode, "system")
+            self.assertEqual(s.port, 7891)
+            self.assertTrue(sys_on.call_args.kwargs["force"])
+            self.assertFalse(sys_on.call_args.kwargs["clean_restore"])
+
+    async def test_resume_handoff_and_client_url_and_profile_switching(self):
+        import os
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        events = []
+        with patch.object(b, "WINDOWS", True), \
+             patch.object(b, "HOME", temp), \
+             patch.object(b, "BACKUP", temp / "recovery.json"), \
+             patch.object(b, "load", lambda: {}), \
+             patch.object(b, "save", lambda data: None), \
+             patch.object(b, "autostart_get", lambda: False), \
+             patch.object(inherit, "_port_in_use", return_value=False), \
+             patch.dict(os.environ, {"HARBORWING_RESUME_MODE": "system"}):
+            s = service.Service(events.append)
+            self.addAsyncCleanup(s.shutdown)
+            with patch.object(s, "execute") as exec_mock:
+                await s.startup()
+                exec_mock.assert_awaited_once_with({"cmd": "start", "mode": "system"})
+
+            # Client scanner exposes original URL via explicit getClientUrl without leaking in scanClients
+            fl = temp / "flclash"
+            (fl / "profiles").mkdir(parents=True)
+            (fl / "shared_preferences.json").write_text(
+                '{"flutter.config":"{\\"profiles\\":[{\\"id\\":\\"p1\\",\\"label\\":\\"MagicNet\\",\\"url\\":\\"https://sub.magic.example/api?t=secret123\\"}]}"}',
+                encoding="utf8",
+            )
+            (fl / "profiles" / "p1.yaml").write_text(
+                "proxies:\n  - {name: JP-01, type: http, server: 198.51.100.5, port: 8080}\n",
+                encoding="utf8",
+            )
+            pub, sec = migrate.scan_clients([("FlClash", fl, "flclash")])
+            self.assertEqual(len(pub), 1)
+            self.assertEqual(pub[0]["name"], "MagicNet")
+            self.assertTrue(pub[0]["hasUrl"])
+            self.assertNotIn("secret123", str(pub))
+            s._client_candidates = sec
+            await s.action({"cmd": "getClientUrl", "id": pub[0]["id"], "fill": True})
+            url_evt = [e for e in events if e.get("event") == "clientUrl"][-1]
+            self.assertEqual(url_evt["url"], "https://sub.magic.example/api?t=secret123")
+            self.assertTrue(url_evt["fill"])
+
+            # Importing scanned client creates a selectable profile card
+            await s.action({"cmd": "importClient", "id": pub[0]["id"], "saveUrl": True})
+            self.assertEqual(len(s.data["sources"]), 1)
+            self.assertEqual(s.data["sources"][0]["name"], "MagicNet")
+            self.assertEqual(s.data["activeSource"], s.data["sources"][0]["id"])
+            self.assertEqual(s.mode, "system")
+
+    async def test_settings_auto_takeover_overrides_pac_and_other_port_proxy(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        events = []
+        created_cores = []
+        occ_7897 = {"port": 7897, "app": "Clash Verge", "names": ["clash-verge.exe", "verge-mihomo.exe"],
+                    "pids": [600, 601], "stoppable": True, "reason": ""}
+
+        def make_core(_):
+            c = DummyCore()
+            created_cores.append(c)
+            return c
+
+        with patch.object(b, "WINDOWS", True), \
+             patch.object(b, "HOME", temp), \
+             patch.object(b, "BACKUP", temp / "recovery.json"), \
+             patch.object(b, "load", lambda: {}), \
+             patch.object(b, "save", lambda data: None), \
+             patch.object(b, "autostart_get", lambda: False), \
+             patch.object(b, "system_on") as sys_on, \
+             patch.object(b, "restore"), \
+             patch.object(cores, "create", side_effect=make_core), \
+             patch.object(cores, "validate", lambda *a, **k: None), \
+             patch.object(inherit, "read_system", return_value=("127.0.0.1:7897", "", True, False)), \
+             patch.object(inherit, "_port_in_use", return_value=False), \
+             patch.object(service.apphost, "sync_active_port"), \
+             patch.object(service.apphost, "on_service_stop"), \
+             patch.object(takeover, "inspect_port", side_effect=lambda p, **k: occ_7897 if p == 7897 else None), \
+             patch.object(takeover, "stop_occupant", return_value={"ok": True, "port": 7897, "app": "Clash Verge", "stopped": ["clash-verge.exe"]}) as stop_occ:
+            s = service.Service(events.append)
+            self.addAsyncCleanup(s.shutdown)
+            s.data["nodes"] = [{"name": "JP-01", "type": "http", "server": "198.51.100.1", "port": 8080}]
+            s.data["default"] = "PROXY"
+            # Toggle persisted autoTakeover via Settings
+            await s.action(dict(cmd="settings", port=7890, target=s.data["target"], auto=False,
+                                automatic=False, autoFast=False, fallback=True, autoTakeover=True))
+            self.assertTrue(s.data["autoTakeover"])
+            # Starting system mode automatically stops Clash Verge on 7897, clears PAC, and claims 7890
+            await s.action(dict(cmd="start", mode="system"))
+            stop_occ.assert_called_once()
+            self.assertEqual(s.port, 7890)
+            self.assertEqual(s.mode, "system")
+            self.assertTrue(sys_on.call_args.kwargs["force"])
+            self.assertTrue(sys_on.call_args.kwargs["clear_pac"])
+            self.assertTrue(sys_on.call_args.kwargs["clean_restore"])
+
+    async def test_startup_auto_heals_legacy_numeric_flclash_source_cards(self):
+        import sqlite3
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fl = temp / "flclash"
+        fl.mkdir(parents=True)
+        con = sqlite3.connect(str(fl / "database.sqlite"))
+        try:
+            con.execute(
+                'CREATE TABLE profiles (id INTEGER PRIMARY KEY, label TEXT, url TEXT, last_update_date INTEGER, subscription_info TEXT)'
+            )
+            con.execute(
+                'INSERT INTO profiles VALUES (?, ?, ?, ?, ?)',
+                (
+                    366901117264596992,
+                    "DemoAirport.yaml",
+                    "https://sub.demo-airport.example/api?token=abc",
+                    1798700000,
+                    '{"upload":1024,"download":2048,"total":1048576,"expire":0}',
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        saved = {}
+        events = []
+        legacy_node = {"name": "HK-01", "type": "http", "server": "198.51.100.8", "port": 8080}
+        legacy_data = {
+            "nodes": [legacy_node],
+            "sources": [{
+                "id": "sub-legacy01",
+                "name": "366901117264596992",
+                "url": "",
+                "nodes": [legacy_node],
+                "names": ["HK-01"],
+                "auto": False,
+                "updated": 0,
+            }],
+            "activeSource": "sub-legacy01",
+            "startupMode": "manual",
+        }
+        with patch.object(b, "HOME", temp), \
+             patch.object(b, "BACKUP", temp / "recovery.json"), \
+             patch.object(b, "load", lambda: dict(legacy_data)), \
+             patch.object(b, "save", lambda data: saved.update(data)), \
+             patch.object(b, "autostart_get", lambda: False), \
+             patch.object(migrate, "default_client_roots", return_value=[("FlClash", fl, "flclash")]):
+            s = service.Service(events.append)
+            self.addAsyncCleanup(s.shutdown)
+            await s.startup()
+            self.assertEqual(s.data["sources"][0]["name"], "DemoAirport")
+            self.assertEqual(s.data["sources"][0]["url"], "https://sub.demo-airport.example/api?token=abc")
+            self.assertTrue(s.data["sources"][0]["auto"])
+            self.assertEqual(s.data["sources"][0]["usage"]["total"], 1048576)
+            self.assertEqual(saved["sources"][0]["name"], "DemoAirport")
+            st = [e for e in events if e.get("event") == "state"][-1]
+            self.assertEqual(st["sources"][0]["name"], "DemoAirport")
+            self.assertEqual(st["sources"][0]["domain"], "sub.demo-airport.example")
+            self.assertEqual(st["sources"][0]["preview"], "HK-01")
 
 
 if __name__ == "__main__":

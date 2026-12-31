@@ -677,7 +677,7 @@ where
     let direct_rescue_eligible = used_exit == Exit::Direct
         && c.fallback
         && !c.nodes.is_empty()
-        && matches!(rule, "MATCH" | "GEOIP")
+        && rule == "MATCH"
         && is_public_domain_host(&d.host);
 
     let mut active_idx = match used_exit {

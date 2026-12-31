@@ -65,19 +65,28 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.Service(self.messages.append).data["port"], 9321)
 
     async def test_legacy_launch_never_takes_over(self):
-        bridge.save({"autoTakeover": True, "port": 9234})
+        bridge.save({"port": 9234})
         app = service.Service(self.messages.append)
         self.addAsyncCleanup(app.shutdown)
         with patch.object(bridge, "WINDOWS", True), patch.object(app, "state"), patch.object(inherit, "_port_in_use", return_value=False):
             self.assertEqual(app.data["startupMode"], "manual")
+            self.assertFalse(app.data["autoTakeover"])
             self.assertEqual(app.data["port"], 9234)
             with patch.object(app, "execute") as execute:
                 await app.startup()
                 execute.assert_not_called()
                 app.data["startupMode"] = "system"
+                # With autoTakeover off (default), PAC stays protected
                 with patch.object(inherit, "read_system", return_value=("", "", True, False)):
                     await app.startup()
                     execute.assert_not_called()
+                # With autoTakeover explicitly enabled in Settings, startup overrides PAC cleanly
+                app.data["autoTakeover"] = True
+                with patch.object(inherit, "read_system", return_value=("", "", True, False)):
+                    await app.startup()
+                    execute.assert_awaited_once_with({"cmd": "start", "mode": "system", "startup": True})
+                execute.reset_mock()
+                app.data["autoTakeover"] = False
                 with patch.object(inherit, "read_system", return_value=("", "", False, False)):
                     await app.startup()
                     execute.assert_awaited_once_with({"cmd": "start", "mode": "system"})
@@ -141,8 +150,18 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
                  f"http://user:{key}@127.0.0.1:8760#Demo" for key in ("a","b","c")]):
             for name in ("one","two"):
                 await self.s.action(dict(cmd="import",url=f"https://{name}.example.org/",remember=True))
+            # Profile two is currently active with password 'b'
+            self.assertEqual([n["password"] for n in self.s.data["nodes"]],["b"])
+            # Refreshing profile 0 updates profile 0 in isolation without clobbering active profile 1
             await self.s.action(dict(cmd="refresh",i=0))
-        self.assertEqual([n["password"] for n in self.s.data["nodes"]],["c","b"])
+            self.assertEqual([n["password"] for n in self.s.data["nodes"]],["b"])
+            # Switching to profile 0 activates its refreshed nodes ('c')
+            await self.s.action(dict(cmd="selectSource",i=0))
+            self.assertEqual([n["password"] for n in self.s.data["nodes"]],["c"])
+            # Copy source URL on explicit request (never leaked in state)
+            await self.s.action(dict(cmd="getSourceUrl",i=0))
+            url_evts=[e for e in self.messages if e.get("event")=="sourceUrl"]
+            self.assertTrue(url_evts and url_evts[-1]["url"]=="https://one.example.org/")
 
     async def test_rollback(self):
         self.s.data["port"]=bridge.freeport()

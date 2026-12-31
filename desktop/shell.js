@@ -333,7 +333,7 @@ function init(){
 
  drawPowerDial(false);
  $('waves').innerHTML=Array.from({length:18},(_,i)=>'<path d="M -10 '+(225+i*5)+' C 150 '+(148+i*3)+' 240 '+(300-i*6)+' 380 '+(136+i*4)+' S 555 '+(30-i*5)+' 630 '+(48+i*5)+'" fill="none" stroke="currentColor" stroke-width="1" opacity="'+(.06+i*.003)+'"/>').join('');
- for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback'])$(field).oninput=()=>{settingsDirty=true;portHint()};
+ for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback','setAutoTakeover'])if($(field))$(field).oninput=()=>{settingsDirty=true;if($('settingsDirtyBadge'))$('settingsDirtyBadge').hidden=false;portHint()};
  $('autostart').onchange=()=>send('autostart',{enabled:$('autostart').checked});
  $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules();renderPresets()};
  $('default').onchange=()=>{ruleDirty=true;$('matched').textContent='';renderPresets()};
@@ -886,7 +886,8 @@ function updateStatusVisuals(running,mode){
 function render(){
  applyAppearance();
  if(state.lines===$('raw').value&&state.default===$('default').value)ruleDirty=false;
- if((state.portMode||'auto')===$('portMode').value&&(state.speedRegion||'')===$('autoRegion').value&&state.target===$('target').value&&state.preferredPort===Number($('port').value)&&state.auto===$('auto').checked&&state.automatic===$('automatic').checked&&!!state.autoFast===$('autoFast').checked&&(state.fallback??true)===$('fallback').checked)settingsDirty=false;
+ if((state.portMode||'auto')===$('portMode').value&&(state.speedRegion||'')===$('autoRegion').value&&state.target===$('target').value&&state.preferredPort===Number($('port').value)&&state.auto===$('auto').checked&&state.automatic===$('automatic').checked&&!!state.autoFast===$('autoFast').checked&&(state.fallback??true)===$('fallback').checked&&(!$('setAutoTakeover')||!!state.autoTakeover===$('setAutoTakeover').checked))settingsDirty=false;
+ if($('settingsDirtyBadge'))$('settingsDirtyBadge').hidden=!settingsDirty;
  const s=state,follow=s.mode==='follow';
  const node=s.nodes[s.active];
  const rust=s.engine==='rust';
@@ -940,7 +941,7 @@ function render(){
  $('launchSummary').textContent=t('ports_start')+' · '+t('ports_'+(s.startupMode||'manual'));
  $('modeBtn').innerHTML=icon('change',16)+t('hero_mode');
  const occ=s.portOccupant;
- const showTakeover=!!(s.manualTakeover&&!(s.running&&s.mode==='system')&&occ&&occ.stoppable&&(s.portShifted||follow||(!s.running&&s.systemProxyOwner)));
+ const showTakeover=!!(!(s.running&&s.mode==='system')&&occ&&occ.stoppable&&(s.portShifted||follow||(!s.running&&s.systemProxyOwner)||s.mode==='local'));
  if($('takeoverBtn')){
   $('takeoverBtn').hidden=!showTakeover;
   $('takeoverBtn').innerHTML=icon('shield',15)+t('hero_takeover',{port:occ?occ.port:''});
@@ -963,7 +964,9 @@ function render(){
  $('systemInfo').textContent=(upstream?t('upstream')+' · '+upstream+' / ':'')+t(macDesktop?'tray_mac':tray?'tray_ready':'tray_bar')+(s.health?' / '+s.health:'');
  if(!ruleDirty){$('raw').value=s.lines||'';$('default').value=s.default;drawRules()}
  renderPresets();
- if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true}
+ if(!settingsDirty){$('portMode').value=s.portMode||'auto';$('autoRegion').value=s.speedRegion||'';$('target').value=s.target||'';$('port').value=s.preferredPort||7890;$('auto').checked=s.auto;$('automatic').checked=s.automatic;$('autoFast').checked=!!s.autoFast;$('fallback').checked=s.fallback??true;if($('setAutoTakeover'))$('setAutoTakeover').checked=!!s.autoTakeover;}
+ if($('autoTakeoverRow'))$('autoTakeoverRow').hidden=!s.platform?.windows;
+ if($('autoTakeoverHint'))$('autoTakeoverHint').hidden=!s.platform?.windows;
  $('autostart').checked=!!s.autostart;
  if(previousStart!==s.started){
     frozen=null;pause=false;$('pause').textContent=t('conn_pause');oldSample=null;history=[];chHistory={};chLatest={};previousStart=s.started;
@@ -971,6 +974,7 @@ function render(){
     history=[];chHistory={};oldSample=null;plot();
  }
  $('sourceList').innerHTML=s.sources.map((sub,i)=>drawSubCard(sub,i)).join('')||'<p class="small">'+esc(t('sub_empty'))+'</p>';
+ if($('subCountBadge'))$('subCountBadge').textContent=s.sources.length?String(s.sources.length):'0';
  if($('appVersionBadge'))$('appVersionBadge').textContent=s.appVersion?('v'+String(s.appVersion).replace(/^v/,'')):'';
  const gs=$('geoStatusList');
  if(gs)gs.innerHTML=(s.geoStatus||[]).map(g=>'<span class="tag '+(g.installed?'green':'')+'">'+esc(I18N[getLang()][g.key]||g.label)+' · '+(g.installed?(t('usage_count',{n:g.count.toLocaleString(document.documentElement.lang)})):t('geo_builtin'))+'</span>').join('');
@@ -1142,7 +1146,7 @@ function openPortDialog(){
    +'<div id="portError" role="alert" hidden></div>'
    +'<label for="editPolicy">'+t('set_port_mode')+'</label><select id="editPolicy">'+options(['auto','fixed','inherit'],'pm_')+'</select><p class="small" id="policyHelp"></p>'
    +'<label for="editStartup">'+t('ports_start')+'</label><select id="editStartup">'+options(choices,'ports_')+'</select><p class="small" id="startupHelp"></p>'
-   +(state.platform?.windows?'<label class="manual-permission"><input id="manualTakeover" type="checkbox"'+(state.manualTakeover?' checked':'')+'>'+t('proxy_allow')+'</label><p class="small">'+t('proxy_guard')+'</p>':'')
+   +(state.platform?.windows?'<label class="manual-permission"><input id="autoTakeover" type="checkbox"'+(state.autoTakeover?' checked':'')+'>'+t('proxy_allow')+'</label><p class="small">'+t('proxy_guard')+'</p>':'')
    +(state.running?'<p class="small">'+t('ports_reconnect')+'</p>':'')
    +'<div class="row wrap">'+btn('dismiss',t('ports_cancel'),'right')+btn('portSave',t('ports_apply'),'primary')+'</div></div>');
  $('editPort').value=state.preferredPort||7890;
@@ -1253,12 +1257,19 @@ function updateDelay(m){
 function progressText(){
  return t('nodes_progress',{scope:state.speedScope||'',done:state.speedDone,total:state.speedTotal});
 }
+function fmtAgo(ts){
+ if(!ts)return '';
+ const diff=Math.max(0,Math.floor(Date.now()/1000-ts));
+ if(diff<90)return t('sub_just_now');
+ if(diff<3600)return t('sub_mins_ago',{n:Math.floor(diff/60)});
+ if(diff<86400)return t('sub_hours_ago',{n:Math.floor(diff/3600)});
+ return t('sub_days_ago',{n:Math.floor(diff/86400)});
+}
 function drawSubCard(sub,i){
  const u=sub.usage;
  let usageHtml='';
  if(u&&u.total>0){
   const used=(u.upload||0)+(u.download||0);
-  const remain=Math.max(0,u.total-used);
   const pct=Math.min(100,Math.max(0,Math.round((used/u.total)*100)));
   const barCls=pct>=90?'danger':(pct>=75?'warn':'');
   let expTag='';
@@ -1268,11 +1279,21 @@ function drawSubCard(sub,i){
    const dateStr=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
    expTag='<span class="tag '+(days<=0?'bad-tag':(days<=7?'amber':'green'))+'">'+(days<=0?t('sub_expired'):(t('sub_expire',{date:dateStr})+' · '+t('sub_days_left',{days})))+'</span>';
   }
-  usageHtml='<div class="sub-usage"><div class="sub-usage-meta"><span>'+esc(t('sub_used',{used:fmt(used),total:fmt(u.total)}))+'</span><span>'+esc(t('sub_remain',{remain:fmt(remain)}))+'</span><span class="right">'+pct+'%</span>'+expTag+'</div><div class="sub-bar"><i class="'+barCls+'" style="width:'+pct+'%"></i></div></div>';
+  usageHtml='<div class="sub-usage"><div class="sub-usage-meta"><span>'+esc(fmt(used)+' / '+fmt(u.total))+'</span><span class="right">'+pct+'%</span>'+expTag+'</div><div class="sub-bar"><i class="'+barCls+'" style="width:'+pct+'%"></i></div></div>';
  }else if(u&&(u.remainText||u.expireText)){
   usageHtml='<div class="sub-usage"><div class="sub-usage-meta">'+(u.remainText?'<span class="tag green">'+esc(t('sub_remain',{remain:u.remainText}))+'</span>':'')+(u.expireText?'<span class="tag">'+esc(t('sub_expire',{date:u.expireText}))+'</span>':'')+'</div></div>';
  }
- return '<div class="sub-card"><div class="row wrap"><span><strong>'+esc(sub.domain)+'</strong><br><small>'+t('nodes_count',{n:sub.count})+' · '+new Date(sub.updated*1000).toLocaleString(document.documentElement.lang)+'</small></span>'+btn('source',sub.auto?t('sub_auto_on'):t('sub_auto_off'),'right',i)+btn('refresh',t('sub_refresh_now'),'',i)+btn('forget',t('sub_forget'),'bare',i)+'</div>'+usageHtml+'</div>';
+ const active=!!sub.active;
+ const acts=(sub.hasUrl?'<button type="button" class="bare" data-do="refresh" data-arg="'+i+'" title="'+esc(t('sub_refresh_now'))+'">↻</button><button type="button" class="bare" data-do="copySourceUrl" data-arg="'+i+'" title="'+esc(t('sub_copy_url'))+'">'+icon('copy',13)+'</button>':'')
+   +'<button type="button" class="bare" data-do="renameSource" data-arg="'+esc(sub.id||String(i))+'" title="'+esc(t('sub_rename'))+'">✎</button>'
+   +'<button type="button" class="bare" data-do="forget" data-arg="'+i+'" title="'+esc(t('sub_forget'))+'">✕</button>';
+ const ago=fmtAgo(sub.updated);
+ const dom=sub.domain||t('local_config');
+ const prevHtml=sub.preview?'<div class="sub-card-preview" title="'+esc(sub.preview)+'">'+esc(sub.preview)+'</div>':'';
+ return '<div class="sub-card'+(active?' active':'')+'" data-do="selectSource" data-arg="'+esc(sub.id||String(i))+'" role="button" tabindex="0">'
+   +'<div class="sub-card-head"><span class="sub-card-title">'+esc(sub.name||dom)+'</span>'+(active?'<span class="tag green">'+esc(t('sub_active'))+'</span>':'')+'<div class="sub-card-acts">'+acts+'</div></div>'
+   +'<div class="sub-card-meta"><span class="sub-card-domain" title="'+esc(dom)+'">'+esc(dom)+'</span><span>'+esc(t('nodes_count',{n:sub.count}))+'</span>'+(ago?'<span class="right">'+esc(ago)+'</span>':'')+(sub.hasUrl?'<button type="button" class="q-btn" data-do="source" data-arg="'+i+'">'+esc(sub.auto?t('sub_auto_on'):t('sub_auto_off'))+'</button>':'')+'</div>'
+   +prevHtml+usageHtml+'</div>';
 }
 function filtered(){
  const area=$('speedArea').value;
@@ -1584,29 +1605,33 @@ function openTakeoverDialog(mode='system'){
  const occ=state.portOccupant;
  const owner=state.systemProxyOwner||'';
  if(owner)mode='system';
- if(!state.manualTakeover||!occ?.stoppable||!occ.pids?.length)return toast(t('proxy_changed'),true);
- const importOpt=state.nodes.length?'':'<label class="check"><input type="checkbox" id="tkImport">'+t('proxy_import')+'</label>';
+ if(!occ?.stoppable||!occ.pids?.length)return toast(t('proxy_changed'),true);
+ const importOpt=state.nodes.length?'':'<label class="check"><input type="checkbox" id="tkImport" checked>'+t('proxy_import')+'</label>';
+ const remOpt='<label class="check"><input type="checkbox" id="tkRemember"'+(state.autoTakeover?' checked':'')+'>'+t('proxy_remember_takeover')+'</label>';
  modal(t('hero_takeover',{port:occ.port}),
-   '<p>'+esc(t('proxy_stop',occ))+'</p><p class="small">'+esc(occ.names.join(' · '))+'</p>'+importOpt,
-   ()=>send('takeover',{port:occ.port,expectedApp:occ.app,expectedPids:occ.pids,expectedOwner:owner,mode,importNodes:!!$('tkImport')?.checked}));
+   '<p>'+esc(t('proxy_stop',occ))+'</p><p class="small">'+esc(occ.names.join(' · '))+'</p>'+importOpt+remOpt,
+   ()=>send('takeover',{port:occ.port,expectedApp:occ.app,expectedPids:occ.pids,expectedOwner:owner,mode,importNodes:!!$('tkImport')?.checked,rememberTakeover:!!$('tkRemember')?.checked}));
 }
 function choose(mode){
  const start=(extra={})=>send('start',{mode,...extra});
  if(mode==='system'){
    const owner=state.systemProxyOwner||'';
    const occ=state.portOccupant;
+   if(state.autoTakeover&&(owner||occ?.stoppable)){
+     $('modal').close();
+     start();
+     return;
+   }
    if(owner==='PAC'){
      modal(modeTitle(mode),'<p>'+t('proxy_pac')+'</p><div class="row">'+btn('dismiss',t('ok_got'),'right primary')+'</div>');
      return;
    }
-   if(!state.manualTakeover&&(owner||occ?.stoppable)){
-     modal(modeTitle(mode),'<div class="takeover-choice"><p>'+esc(occ?t('proxy_busy',occ):owner)+'</p><p>'+t('proxy_protected')+'</p>'
-       +btn('choose',t('ports_local'),'primary','local')+btn('portDialog',t('ports_title'))+btn('dismiss',t('cancel'),'bare')+'</div>');
-     return;
-   }
    if(occ?.stoppable){
-     modal(modeTitle(mode),'<div class="takeover-choice"><p>'+esc(t('proxy_busy',occ))+'</p><p class="small">'+t('proxy_keep')+'</p>'
-       +btn('forceSystemOnly',t('proxy_keep_btn'),'primary',esc(owner))+btn('confirmTakeover',t('proxy_review'))+btn('dismiss',t('cancel'),'bare')+'</div>');
+     modal(modeTitle(mode),'<div class="takeover-choice"><p>'+esc(t('proxy_busy',occ))+'</p><p class="small">'+t('proxy_protected')+'</p>'
+       +btn('confirmTakeover',t('proxy_takeover_now',occ),'primary')
+       +btn('choose',t('ports_local'),'','local')
+       +(owner?btn('forceSystemOnly',t('proxy_keep_btn'),'bare',esc(owner)):'')
+       +btn('dismiss',t('cancel'),'bare')+'</div>');
      return;
    }
    if(owner){
@@ -1638,7 +1663,7 @@ function click(op,i){
  switch(op){
  case 'dismiss':$('modal').close();break;
  case 'ok':$('modal').close();confirmAction?.();break;
- case 'toggle':if(!state.busy)state.running?send('stop'):choose(state.mode);break;
+ case 'toggle':if(!state.busy){if(state.running)send('stop');else choose(state.nodes.length&&state.mode==='follow'?(state.platform?.windows?'system':'local'):state.mode);}break;
  case 'mode':
    modal(t('hero_mode'),Object.entries(modes).map(([k,glyph])=>btn('choose',icon(glyph)+'<span>'+modeTitle(k)+'<small>'+modeDesc(k)+'</small></span>','option '+(state.mode===k?'active':''),k)).join(''));break;
  case 'serviceCheck':
@@ -1667,13 +1692,13 @@ function click(op,i){
  case 'portReset':$('editPort').value='7890';validatePortDialog();$('editPort').select();break;
  case 'portSave':
    if(state.busy||!validatePortDialog())break;
-   send('settings',{portOnly:true,port:Number($('editPort').value),portMode:$('editPolicy').value,startupMode:$('editStartup').value,manualTakeover:!!$('manualTakeover')?.checked});
+   send('settings',{portOnly:true,port:Number($('editPort').value),portMode:$('editPolicy').value,startupMode:$('editStartup').value,autoTakeover:!!$('autoTakeover')?.checked});
    $('modal').close();break;
  case 'takeoverModal':openTakeoverDialog(state.mode==='local'?'local':'system');break;
  case 'forceSystemOnly':$('modal').close();send('start',{mode:'system',force:!!i,expectedOwner:i});break;
  case 'confirmTakeover':openTakeoverDialog('system');break;
  case 'choose':choose(i);break;
- case 'system':case 'tun':choose(state.running&&state.mode===op?'follow':op);break;
+ case 'system':case 'tun':choose(state.running&&state.mode===op?'local':op);break;
  case 'automatic':
    if(!state.automatic&&state.nodes.length<2)return toast(t('sw_need_nodes'),true);
    if(settingsDirty)return toast(t('ports_busy'),true);
@@ -1734,8 +1759,16 @@ function click(op,i){
    break;
  case 'geoDat':send('geoUpdate',{format:'dat'});break;
  case 'scanClients':$('clientScanList').innerHTML='<p class="small">'+t('sub_scan')+'</p>';send('scanClients');break;
+ case 'getClientUrl':send('getClientUrl',{id:i,fill:true});break;
  case 'importClientNodes':send('importClient',{id:i,saveUrl:false});break;
  case 'importClientSub':send('importClient',{id:i,saveUrl:true});break;
+ case 'selectSource':send('selectSource',{id:i});break;
+ case 'renameSource':{
+   const sub=(state.sources||[]).find(s=>s.id===i);
+   if(sub)modal(t('sub_rename'),'<input id="entry" maxlength="48" value="'+esc(sub.name||sub.domain||'')+'">',()=>send('renameSource',{id:sub.id,name:$('entry').value}));
+   break;
+ }
+ case 'copySourceUrl':send('getSourceUrl',{i:Number(i)});break;
  case 'testOne':send('speed',{indices:[Number(i)]});break;
  case 'pickRegion':$('speedArea').value=String(i||'');drawNodes();break;
  case 'density':compactNodes=!compactNodes;prefSet('hw_compact_nodes',compactNodes?'1':'0');drawNodes();break;
@@ -1955,7 +1988,7 @@ function click(op,i){
  case 'delete':lines.splice(i,1);updateRules(lines);break;
  case 'ruleSet':send('ruleSet',{text:$('ruleSetInput').value,action:$('action').value});break;
  case 'saveRules':send('rules',rules());break;
- case 'retryPort':case 'saveSettings':send('settings',{retryPort:op==='retryPort',portMode:$('portMode').value,speedRegion:$('autoRegion').value,port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked});break;
+ case 'retryPort':case 'saveSettings':send('settings',{retryPort:op==='retryPort',portMode:$('portMode').value,speedRegion:$('autoRegion').value,port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked,autoTakeover:!!$('setAutoTakeover')?.checked});break;
  case 'quickRule':
    if(i&&i.action&&i.target)send('quickRule',{action:i.action,target:i.target});break;
  case 'pickRuleExit':
@@ -2167,9 +2200,9 @@ function checkView(){
    $('usageGraph').checked=false;drawUsage();
    if(!$('usageChart').hidden||!$('usageRows').querySelector('button'))throw Error('traffic list');
    $('usageGraph').checked=graph;usageNode=oldPick;usageBy=oldBy;usageData=oldUsage;drawUsage();
-   state.platform={...state.platform,windows:true};state.manualTakeover=false;
+   state.platform={...state.platform,windows:true};state.autoTakeover=false;
    go('home');render();openPortDialog();
-   if(!$('manualTakeover')||$('manualTakeover').checked)throw Error('manual takeover default');
+   if(!$('autoTakeover')||$('autoTakeover').checked)throw Error('auto takeover default');
    if(!$('modal').open||overflow($('modal'))||overflow($('modalBody'))||overflow($('scroll')))throw Error('port layout '+lang+theme);
    $('editPort').value='65536';
    if(validatePortDialog())throw Error('port validation');
@@ -2179,12 +2212,14 @@ function checkView(){
    state.portOccupant={app:'Proxy',port:7890,stoppable:true,names:['Proxy'],pids:[123]};
    state.systemProxyOwner='127.0.0.1:7890';
    choose('system');
-   if($('modalBody').querySelector('[data-do=forceSystemOnly],[data-do=confirmTakeover]')||!$('modalBody').querySelector('[data-do=portDialog]')||overflow($('modalBody')))throw Error('protected proxy');
-   state.manualTakeover=true;choose('system');
-   if(!$('modalBody').querySelector('[data-do=forceSystemOnly]')||overflow($('modalBody')))throw Error('system choices');
+   if(!$('modalBody').querySelector('[data-do=confirmTakeover]')||overflow($('modalBody')))throw Error('system choices');
    click('confirmTakeover');
-   if(!$('modalBody').querySelector('[data-do=ok]')||overflow($('modalBody')))throw Error('takeover confirmation');
-   $('modal').close();go('nodes');
+   if(!$('modalBody').querySelector('[data-do=ok]')||!$('tkRemember')||overflow($('modalBody')))throw Error('takeover confirmation');
+   $('modal').close();
+   state.sources=[{id:'s1',name:'DemoSub.net',domain:'sub.example.org',hasUrl:true,updated:Math.floor(Date.now()/1000)-600,count:24,preview:'HK-01 · SG-02 · JP-03',auto:true,active:true,usage:{upload:100*1073741824,download:512*1073741824,total:1650*1073741824,expire:0}}];
+   go('subs');render();
+   if(!$('sourceList').querySelector('.sub-card.active')||overflow($('scroll'))||overflow($('sourceList')))throw Error('sub cards '+lang+theme);
+   state.sources=[];go('nodes');
    for(const ch of state.channels){
     activeGroup=ch.id;drawChannels();
     if($('aiHint').hidden||!$('channelGrid').querySelector('.ai-policy')||overflow($('scroll'))||overflow($('aiHint'))||overflow($('channelGrid')))throw Error('AI group '+lang+theme+ch.id);
@@ -2234,7 +2269,20 @@ host?.addEventListener('message',({data:m})=>{
    if(!testing&&(m.kind==='error'||logs.length>1))toast(m.translations?.[getLang()]??m.message,m.kind==='error');break;
  case 'imported':
    for(const k of ['text','url','file'])$(k).value='';
-   $('filename').textContent='';$('remember').checked=false;go('nodes');break;
+   $('filename').textContent='';go('nodes');break;
+ case 'clientUrl':
+   if(m.url){
+     if(m.fill&&$('url'))$('url').value=m.url;
+     navigator.clipboard?.writeText(m.url).catch(()=>{});
+     toast(t('sub_url_copied'));
+   }
+   break;
+ case 'sourceUrl':
+   if(m.url){
+     navigator.clipboard?.writeText(m.url).catch(()=>{});
+     toast(t('sub_url_copied'));
+   }
+   break;
  case 'ruleSet':{
    const existing=$('raw').value.trimEnd().split('\n').filter(Boolean);
    updateRules([...new Set([...existing,...m.lines])]);
@@ -2288,9 +2336,10 @@ function drawClientScan(items){
    return;
  }
  box.innerHTML=items.map(it=>{
-   const subBtn=it.hasUrl?'<button class="primary" data-do="importClientSub" data-arg="'+esc(it.id)+'">'+t('sub_auto')+'</button>':'';
+   const urlBtn=it.hasUrl?'<button data-do="getClientUrl" data-arg="'+esc(it.id)+'">'+esc(t('sub_get_url'))+'</button>':'';
+   const subBtn='<button class="primary" data-do="'+(it.hasUrl?'importClientSub':'importClientNodes')+'" data-arg="'+esc(it.id)+'">'+esc(t('sub_import_profile'))+'</button>';
    const meta=t('nodes_count',{n:it.count})+' · '+(it.domain||t('local_config'));
-   return '<div class="item wrap"><span class="tag green">'+esc(it.app)+'</span><span><strong>'+esc(it.name)+'</strong><br><small>'+esc(meta)+'</small></span><button class="right" data-do="importClientNodes" data-arg="'+esc(it.id)+'">'+t('nodes_only')+'</button>'+subBtn+'</div>';
+   return '<div class="item wrap"><span class="tag green">'+esc(it.app)+'</span><span><strong>'+esc(it.name)+'</strong><br><small>'+esc(meta)+'</small></span><div class="row wrap right">'+urlBtn+subBtn+'</div></div>';
  }).join('');
 }
 function showDiagnose(r){

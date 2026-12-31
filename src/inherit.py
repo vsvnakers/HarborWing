@@ -238,8 +238,14 @@ COMMON_CN_BYPASS = [
     "*qq.com", "*weixin.qq.com", "*wechat.com", "*tencent.com",
     "*wegame.com", "*wegame.com.cn", "*gtimg.com", "*myqcloud.com",
     "*qcloud.com", "*gcloudsdk.com", "*gcloudcs.com", "*anticheatexpert.com",
-    "*bilibili.com", "*hdslb.com", "*baidu.com", "*bdstatic.com",
-    "*163.com", "*126.net", "*douyin.com", "*mi.com", "*huawei.com",
+    "*bilibili.com", "*bilivideo.com", "*bilivideo.cn", "*hdslb.com", "*baidu.com", "*bdstatic.com",
+    "*163.com", "*126.net",
+    "*douyin.com", "*douyinliving.com", "*douyincdn.com", "*douyinvod.com", "*douyinstatic.com",
+    "*iesdouyin.com", "*amemv.com", "*zijieapi.com", "*bytegecko.com", "*bytefcdnrd.com",
+    "*zjcdn.com", "*zjbyte.net", "*snssdk.com", "*volcglb.com", "*volccdn.com",
+    "*huya.com", "*msstatic.com", "*douyu.com", "*douyucdn.cn", "*kuaishou.com", "*kwimgs.com",
+    "*wscdns.com", "*bdydns.com", "*ovscdns.com", "*trpcdn.net",
+    "*mi.com", "*huawei.com",
     "*cmbchina.com", "*pingan.com", "*ccb.com", "*abchina.com", "*bankcomm.com", "*.cn",
 ]
 
@@ -350,19 +356,27 @@ class PortHistory:
             raise ValueError("请选择有效的端口策略，端口范围 1–65535")
         # The observed system port may belong to another application.
         target = (self.last or configured) if policy == "inherit" else configured
-        for candidate in dict.fromkeys((target, self.last, configured)):
-            if candidate and candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
-                return target, candidate
-            if policy == "fixed":
-                raise ValueError(f"固定端口 {target} 已被占用或与上游冲突，请释放端口或选择自动避让")
-        # Windows can allocate ephemeral ports well below 49152. The next
-        # sequential port may be taken while the child process starts.
-        for offset in range(1, 17) if not b.WINDOWS and target < 49152 else ():
+        if policy == "fixed":
+            if target and target not in blocked and (target in owned or not _port_in_use(target)):
+                return target, target
+            raise ValueError(f"固定端口 {target} 已被占用或与上游冲突，请释放端口或选择自动避让")
+        if policy == "inherit":
+            for candidate in dict.fromkeys((target, self.last, configured)):
+                if candidate and candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
+                    return target, candidate
+        else:
+            # Always prefer the user's configured port (e.g. 7890) first, then predictable
+            # adjacent ports (7891..7906), instead of jumping to a random ephemeral port like 27710.
+            if target and target not in blocked and (target in owned or not _port_in_use(target)):
+                return target, target
+        for offset in range(1, 17) if target < 10000 else ():
             candidate = target + offset
             if candidate > 65535:
                 break
             if candidate not in blocked and (candidate in owned or not _port_in_use(candidate)):
                 return target, candidate
+        if self.last and self.last not in blocked and (self.last in owned or not _port_in_use(self.last)):
+            return target, self.last
         return target, available_port(b.freeport(), blocked, owned)
 
 

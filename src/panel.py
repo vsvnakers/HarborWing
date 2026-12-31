@@ -18,7 +18,7 @@ FILES["/"] = ROOT/"desktop/home.html"
 FILES["/harbor.png"] = ROOT/"docs/harbor.png"
 TYPES = {".html":"text/html; charset=utf-8", ".css":"text/css",
          ".js":"text/javascript; charset=utf-8", ".png":"image/png"}
-COMMANDS = set("undoSelection trafficLive trafficIdle scanClients importClient importSystem geoUpdate ruleSource appHost diagnose clinic incidents rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove rules settings bypass resume takeover backup checkUpdate".split())
+COMMANDS = set("undoSelection trafficLive trafficIdle scanClients importClient getClientUrl selectSource getSourceUrl renameSource importSystem geoUpdate ruleSource appHost diagnose clinic incidents rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove rules settings bypass resume takeover backup checkUpdate serviceCheck usageReport".split())
 
 
 class Panel:
@@ -197,14 +197,14 @@ class Panel:
             self.service.management_port = None
 
 
-async def reopen(panel, enabled, on_desktop=None, on_replace=None):
+async def reopen(panel, enabled, on_desktop=None, on_replace=None, *, replace_event="Local\\HarborWingReplace"):
     """A second Windows launch can open a new authenticated tab, hand off to Desktop, or replace an older build."""
     kernel = bridge.ct.windll.kernel32
     kernel.CreateEventW.restype = bridge.ct.c_void_p
     handle = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingWeb"))
     desk = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingOpenDesktop")) if on_desktop else None
     replace_cb = on_replace if on_replace is not None else panel.closed.set
-    repl = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,"Local\\HarborWingReplace"))
+    repl = bridge.ct.c_void_p(kernel.CreateEventW(None,False,False,replace_event))
     if not handle and not desk and not repl: return
     try:
         while not panel.closed.is_set():

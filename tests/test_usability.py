@@ -54,14 +54,15 @@ class Usability(unittest.IsolatedAsyncioTestCase):
 
     def test_windows_conflict_avoids_sequential_dynamic_ports(self):
         history = inherit.PortHistory()
-        history.last = None
+        history.last = 27710
         with patch.object(b, "WINDOWS", True), \
-             patch.object(inherit, "_port_in_use", side_effect=lambda p: p == 12000), \
+             patch.object(inherit, "_port_in_use", side_effect=lambda p: p == 7890), \
              patch.object(b, "freeport", return_value=16484):
-            self.assertEqual(history.choose("auto", 12000, set()), (12000, 16484))
-            self.assertEqual(history.choose("auto", 12000, set(), {12000}), (12000, 12000))
+            # Prefers predictable adjacent port 7891 over stale random high port 27710
+            self.assertEqual(history.choose("auto", 7890, set()), (7890, 7891))
+            self.assertEqual(history.choose("auto", 7890, set(), {7890}), (7890, 7890))
             with self.assertRaises(ValueError):
-                history.choose("fixed", 12000, set())
+                history.choose("fixed", 7890, set())
 
     def test_port_history_only_reuses_our_listener(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
@@ -250,9 +251,10 @@ class Usability(unittest.IsolatedAsyncioTestCase):
              patch.object(inherit, "read_system", return_value=("127.0.0.1:17890", "", False, False)) as read:
             try:
                 command = dict(cmd="start", mode="system", force=True, expectedOwner=read.return_value[0])
+                # Startup force refused when autoTakeover is off
                 with self.assertRaises(ValueError):
-                    await self.s.action(command)
-                self.s.manual_takeover = True
+                    await self.s.action(dict(command, startup=True))
+                # Mismatched owner refused even on interactive force
                 with self.assertRaises(ValueError):
                     await self.s.action(dict(command, expectedOwner="127.0.0.1:17891"))
                 apply.assert_not_called()

@@ -6,6 +6,7 @@ import json
 import hashlib
 import os
 import re
+import secrets
 from engine import pump
 import subprocess
 import sys
@@ -112,13 +113,12 @@ class Service:
     def __init__(self,send):
         self.send=send
         self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
-                       auto=False,automatic=False,autoFast=False,fallback=True,startupMode="manual",target=DEFAULT,sources=[],ruleSources=[],pins=[],
+                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=False,startupMode="manual",target=DEFAULT,sources=[],activeSource="",ruleSources=[],pins=[],
                        bypass=list(inherit.DEFAULT_BYPASS),
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS])
         self.data.update(b.load())
-        # Old profiles persisted the previous default even without user consent.
-        self.data.pop("autoTakeover", None)
         self.data.pop("manualTakeover", None)
+        self.data["autoTakeover"]=bool(self.data.get("autoTakeover",False))
         if self.data["startupMode"] not in startup_modes():
             self.data["startupMode"]="manual"
         if not isinstance(self.data.get("pins"), list):
@@ -135,6 +135,7 @@ class Service:
             self.data["ruleSources"]=[]
         if not self.data["nodes"] and self.data.get("server"):
             self.data["nodes"]=nodes.parse(self.data["server"])[0]
+        self._normalize_sources(self.data)
         self.data["port"]=int(self.data["port"])
         self._checked_nodes=None
         self._client_candidates={}
@@ -143,12 +144,12 @@ class Service:
         self.speed_done=self.speed_total=0
         self.speed_task=None
         self.speed_scope=""
-        self.manual_takeover=False
+        self.manual_takeover=bool(self.data["autoTakeover"])
         self.platform=cores.platform_status()
         self.management_port=None
         self.leases=[]
         self.lease_time=0
-        self.mode="follow"
+        self.mode=("system" if b.WINDOWS else "local") if self.data["nodes"] else "follow"
         self.core=self.guard=self.snapshot=None
         self.system=self.testing=self.busy=False
         self.port=0
@@ -326,13 +327,24 @@ class Service:
                               enabled=bool(r.get("enabled",True)),auto=bool(r.get("auto",True)),
                               updated=int(r.get("updated",0)),count=int(r.get("count",0)))
                          for r in d.get("ruleSources",[]) if isinstance(r,dict) and r.get("id")],
-            sources=[dict(domain=urlsplit(s["url"]).hostname,updated=s["updated"],
-            count=len(s["names"]),auto=s["auto"],usage=s.get("usage")) for s in d["sources"]],
+            sources=[dict(
+                id=s.get("id",""),
+                name=s.get("name") or (urlsplit(s.get("url","")).hostname or "本地配置"),
+                domain=urlsplit(s.get("url","")).hostname or "",
+                hasUrl=bool(s.get("url")),
+                updated=int(s.get("updated",0)),
+                count=len(s["nodes"]) if isinstance(s.get("nodes"),list) else len(s.get("names",[])),
+                preview=self._source_preview(s),
+                auto=bool(s.get("auto",False)),
+                usage=s.get("usage"),
+                active=bool(s.get("id") and s.get("id")==d.get("activeSource")),
+            ) for s in d["sources"]],
+            activeSource=d.get("activeSource",""),
             channels=d["channels"],
             bypass=d.get("bypass",list(inherit.DEFAULT_BYPASS)),
             activePreset=(ap:=diagnose.detect_rule_preset(d["lines"],d["default"],bool(d["nodes"]))),
             cnDirectRisk=bool(d["nodes"]) and d.get("default")=="PROXY" and ap!="global_clean" and not diagnose.has_cn_direct(d["lines"],d["default"]),
-            **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),startupMode=d["startupMode"],managementPort=self.management_port,preferredPort=d["port"]))
+            **{k:d[k] for k in ("auto","automatic","autoFast","lines","target","default")},fallback=bool(d.get("fallback",True)),autoTakeover=bool(d.get("autoTakeover",False)),startupMode=d["startupMode"],managementPort=self.management_port,preferredPort=d["port"]))
         if not self._wallpaper_sent and self.wallpaper_uri:
             self.send_wallpaper()
 
@@ -473,7 +485,7 @@ class Service:
         except OSError:
             pass
 
-    async def start(self,mode,d,*,expected_owner=None,claimed=None):
+    async def start(self,mode,d,*,expected_owner=None,claimed=None,clear_pac=False):
         if mode not in MODES: raise ValueError("入口不可用")
         if b.BACKUP.exists() and not self.system:
             self._auto_recover_stale_backup()
@@ -533,10 +545,9 @@ class Service:
         if mode=="system":
             self.system=True
             try:
-                # Explicit permission applies to this request only, never to a restart.
-                force=bool(self.manual_takeover and expected_owner)
+                force=bool(expected_owner is not None or clear_pac)
                 b.system_on(self.port,force=force,expected_owner=expected_owner,
-                            clean_restore=bool(claimed),bypass=d.get("bypass",()))
+                            clean_restore=bool(claimed),bypass=d.get("bypass",()),clear_pac=bool(clear_pac))
             except b.ProxyOccupied as exc:
                 self.system=False
                 self.mode="local"
@@ -737,13 +748,47 @@ class Service:
     def _node_key(node):
         return f"{node.get('type','')}|{node.get('server','')}|{node.get('port','')}|{node.get('name','')}"
 
+    @staticmethod
+    def _node_fp(node):
+        return hashlib.sha256(json.dumps(node,sort_keys=True).encode()).hexdigest()
+
+    @classmethod
+    def _normalize_sources(cls,d):
+        if not isinstance(d.get("sources"), list):
+            d["sources"]=[]
+        pool=d.get("nodes") or []
+        fp_map={cls._node_fp(n):n for n in pool if isinstance(n,dict)}
+        for idx,s in enumerate(d["sources"]):
+            if not isinstance(s,dict): continue
+            url=str(s.get("url") or "")
+            s["url"]=url
+            if not s.get("id"):
+                seed=url or str(s.get("name") or f"src-{idx}")
+                s["id"]="sub-"+hashlib.sha256(seed.encode("utf8")).hexdigest()[:10]
+            if not s.get("name"):
+                s["name"]=(urlsplit(url).hostname if url else "") or f"订阅 {idx+1}"
+            if not isinstance(s.get("nodes"), list):
+                owned=set(s.get("owned") or [])
+                matched=[fp_map[fp] for fp in (s.get("owned") or []) if fp in fp_map]
+                if not matched and len(d["sources"])==1 and pool:
+                    matched=list(pool)
+                s["nodes"]=matched
+            s["names"]=[n.get("name","") for n in s["nodes"] if isinstance(n,dict)]
+            if "updated" not in s: s["updated"]=0
+            if "auto" not in s: s["auto"]=bool(url)
+        active=str(d.get("activeSource") or "")
+        valid_ids={s["id"] for s in d["sources"] if isinstance(s,dict) and s.get("id")}
+        if active not in valid_ids:
+            d["activeSource"]=d["sources"][0]["id"] if len(d["sources"])==1 and pool else ""
+
     async def merge(self,d,msg):
         url=nodes.extract_subscribe_url(msg.get("url",""))
         src=None
         meta={}
         if msg["cmd"]=="refresh":
             src=d["sources"][msg["i"]]
-            url=nodes.extract_subscribe_url(src["url"])
+            url=nodes.extract_subscribe_url(src.get("url",""))
+            if not url: raise ValueError("本地配置没有订阅地址，无法在线刷新")
         allow_insecure=bool(msg.get("allowInsecure") or (src and src.get("allowInsecure")))
         if msg.get("offlineText") is not None:
             raw=msg["offlineText"]
@@ -771,47 +816,88 @@ class Service:
         try: entries,counts=await aio.to_thread(nodes.parse_report,raw,allow_insecure)
         except ValueError as exc: raise ValueError(str(exc)[:140] or "没有可导入的节点，请检查订阅格式") from None
         except Exception: raise ValueError("没有可导入的节点，请检查订阅格式或文件大小限制") from None
-        usage=meta.get("userinfo") or nodes.infer_userinfo_from_names(entries)
-        pool=d["nodes"]
-        had_nodes=bool(pool)
-        if url and (src or msg.get("remember")):
+        if len(entries)>1500: raise ValueError("最多支持 1500 个节点")
+        usage=meta.get("userinfo") or msg.get("usage") or nodes.infer_userinfo_from_names(entries)
+        had_nodes=bool(d["nodes"])
+        profile_name=str(msg.get("profileName") or "").strip()[:48]
+        create_profile=bool(src or (url and msg.get("remember")) or profile_name)
+        added=updated=0
+        if create_profile:
+            new_fps={self._node_fp(n) for n in entries}
             if not src:
-                src=next((s for s in d["sources"] if s["url"]==url),None)
-            if not src:
-                src=dict(url=url,names=[],auto=True)
+                if url:
+                    src=next((s for s in d["sources"] if s.get("url")==url),None)
+                if not src and profile_name:
+                    src=next((s for s in d["sources"] if not s.get("url") and s.get("name")==profile_name),None)
+                if not src and new_fps:
+                    # Upgrade any previously imported numeric-ID local card with the exact same nodes in place.
+                    src=next((s for s in d["sources"] if not s.get("url") and str(s.get("name","")).isdigit()
+                              and {self._node_fp(n) for n in (s.get("nodes") or [])}==new_fps),None)
+            is_new=src is None
+            if is_new:
+                label=profile_name or (urlsplit(url).hostname if url else "") or f"订阅 {len(d['sources'])+1}"
+                src=dict(id="sub-"+secrets.token_hex(6),name=label,url=url if (url and msg.get("remember",True)) else "",
+                         nodes=[],names=[],owned=[],auto=bool(url and msg.get("remember",True)),updated=0)
                 d["sources"].append(src)
-            src.update(updated=int(time.time()),names=[x["name"] for x in entries])
+            else:
+                if profile_name and (not src.get("name") or str(src.get("name","")).isdigit()):
+                    src["name"]=profile_name
+                if url and msg.get("remember",True) and not src.get("url"):
+                    src["url"]=url
+                    src["auto"]=True
+            old_fps={self._node_fp(n) for n in (src.get("nodes") or [])}
+            old_keys={self._node_key(n):self._node_fp(n) for n in (src.get("nodes") or [])}
+            for n in entries:
+                fp=self._node_fp(n)
+                if fp in old_fps:
+                    counts["重复"]+=1
+                elif self._node_key(n) in old_keys:
+                    updated+=1
+                else:
+                    added+=1
+            src["nodes"]=list(entries)
+            src["names"]=[x["name"] for x in entries]
+            src["owned"]=sorted({self._node_fp(n) for n in entries})
+            src["updated"]=int(msg.get("updated") or time.time())
             if allow_insecure: src["allowInsecure"]=True
             if usage: src["usage"]=usage
-        def fingerprint(node):
-            return hashlib.sha256(json.dumps(node,sort_keys=True).encode()).hexdigest()
-        owned=set(src.get("owned",[])) if src else set()
-        added=updated=0
-        for n in entries:
-            if n in pool:
-                counts["重复"]+=1
-                continue
-            old=next((v for v in pool if src and all(v[k]==n[k] for k in ("server","port","name","type")) and fingerprint(v) in owned),None)
-            if old:
-                owned.discard(fingerprint(old))
-                old.clear()
-                old.update(n)
-                updated+=1
-            else:
+            activate=(msg["cmd"]=="import" and not msg.get("mergeIntoCurrent")) or (
+                msg["cmd"]=="refresh" and (src["id"]==d.get("activeSource") or len(d["sources"])==1)
+            )
+            if activate:
+                prev_key=self._node_key(d["nodes"][d["selected"]]) if 0<=d["selected"]<len(d["nodes"]) else ""
+                d["activeSource"]=src["id"]
+                d["nodes"]=list(entries)
+                matched_sel=next((idx for idx,nd in enumerate(entries) if self._node_key(nd)==prev_key and not nodes.is_info_node(nd)),None)
+                if matched_sel is not None:
+                    d["selected"]=matched_sel
+                else:
+                    d["selected"]=_pick_real_node(entries)
+                if msg["cmd"]=="import":
+                    added=len(entries)
+        else:
+            pool=d["nodes"]
+            for n in entries:
+                if n in pool:
+                    counts["重复"]+=1
+                    continue
                 pool.append(n)
                 added+=1
-            if src: owned.add(fingerprint(n))
-        if src: src["owned"]=sorted(owned.intersection(map(fingerprint,pool)))
-        if len(pool)>1500: raise ValueError("最多支持 1500 个节点")
-        if pool and (not had_nodes or not 0<=d["selected"]<len(pool) or nodes.is_info_node(pool[d["selected"]])):
-            first_real=next((idx for idx,nd in enumerate(pool) if not nodes.is_info_node(nd)),0)
-            d["selected"]=first_real
-        if not had_nodes and pool and d.get("lines")=="BLOCK ads.example.org" and d.get("default")=="DIRECT":
+            if len(pool)>1500: raise ValueError("最多支持 1500 个节点")
+            if pool and (not had_nodes or not 0<=d["selected"]<len(pool) or nodes.is_info_node(pool[d["selected"]])):
+                d["selected"]=_pick_real_node(pool)
+            act_src=next((s for s in d["sources"] if s.get("id")==d.get("activeSource")),None)
+            if act_src is not None:
+                act_src["nodes"]=list(pool)
+                act_src["names"]=[x["name"] for x in pool]
+        if not had_nodes and d["nodes"] and d.get("lines")=="BLOCK ads.example.org" and d.get("default")=="DIRECT":
             tpl=diagnose.RULE_PRESETS["cn_smart"]
             d["lines"]=tpl["lines"]
             d["default"]=tpl["default"]
-        await self.commit(d,reload=bool(added or updated))
-        if added or updated: self.clear_probes()
+        if d["nodes"] and not self.core and self.mode=="follow":
+            self.mode="system" if b.WINDOWS else "local"
+        await self.commit(d,reload=bool(added or updated or (create_profile and msg["cmd"]=="import")))
+        if added or updated or (create_profile and msg["cmd"]=="import"): self.clear_probes()
         reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
         labels=messages.variants("import",added,updated)
         if reasons:
@@ -1118,14 +1204,53 @@ class Service:
             running=bool(self.core)
             self._occ_cache=None
             owner=None
-            if msg.get("force"):
-                if (msg.get("mode")!="system" or not self.manual_takeover or msg.get("startup")
-                        or not b.WINDOWS or self.system):
-                    raise ValueError("请先在端口设置中允许本次手动接管")
-                owner=self._system_proxy_owner()
-                if not owner or owner=="PAC" or owner!=msg.get("expectedOwner"):
-                    raise ValueError("系统代理已变化，请重新确认")
-            try: await self.start(msg["mode"],d,expected_owner=owner)
+            clear_pac=False
+            claimed_port=None
+            if msg.get("mode")=="system" and b.WINDOWS and not self.system:
+                sys_snap=inherit.read_system()
+                sys_owner=sys_snap[0].strip() if sys_snap and sys_snap[0] else ""
+                has_pac=bool(sys_snap and sys_snap[2])
+                if msg.get("force"):
+                    if msg.get("startup") and not d.get("autoTakeover"):
+                        raise ValueError("未开启自动接管，已保留原代理")
+                    if has_pac and not d.get("autoTakeover"):
+                        raise ValueError("检测到 PAC，请在设置中开启完全接管或手动关闭 PAC")
+                    if not has_pac and (not sys_owner or sys_owner!=msg.get("expectedOwner")):
+                        raise ValueError("系统代理已变化，请重新确认")
+                    owner=sys_owner if sys_owner else None
+                    clear_pac=bool(has_pac and d.get("autoTakeover"))
+                elif d.get("autoTakeover") and not msg.get("noTakeover"):
+                    # User explicitly enabled complete takeover in Settings: stop any known competing
+                    # proxy on the target port or current system-proxy port, override PAC/ProxyServer cleanly.
+                    target_port=int(d.get("port") or 7890)
+                    extra_ports=set()
+                    if sys_owner:
+                        try:
+                            extra_ports=inherit.local_ports(inherit.parse_servers(sys_owner).values())
+                        except ValueError:
+                            pass
+                    stopped_any=False
+                    for p in dict.fromkeys([*sorted(extra_ports), target_port]):
+                        occ=takeover.inspect_port(p,exclude_pids=self._own_pids())
+                        if occ and occ["stoppable"] and occ["pids"]:
+                            if p==target_port and not has_pac:
+                                await self.action(dict(cmd="takeover",port=target_port,mode="system",
+                                                       importNodes=not bool(d["nodes"]),
+                                                       expectedOwner=sys_owner,expectedApp=occ["app"],
+                                                       expectedPids=occ["pids"],_auto=True))
+                                return
+                            try:
+                                await aio.to_thread(takeover.stop_occupant,p,self._own_pids(),
+                                                    expected_app=occ["app"],expected_pids=occ["pids"])
+                                stopped_any=True
+                                if p==target_port: claimed_port=target_port
+                            except Exception:
+                                pass
+                    if stopped_any and claimed_port is None:
+                        claimed_port=target_port
+                    owner=sys_owner if sys_owner else None
+                    clear_pac=True
+            try: await self.start(msg["mode"],d,expected_owner=owner,claimed=claimed_port,clear_pac=clear_pac)
             except Exception:
                 if msg.get("changed") and self.core: await self.stop()
                 if running and not self.core and previous=="follow" and b.MAC_APP and msg["mode"]=="tun":
@@ -1136,8 +1261,8 @@ class Service:
             return
         if op=="takeover":
             if not b.WINDOWS: raise RuntimeError("当前平台不支持自动关闭原代理内核")
-            if msg.get("startup") or not self.manual_takeover:
-                raise ValueError("请在端口设置中允许本次手动接管，并确认目标应用")
+            if msg.get("startup") and not d.get("autoTakeover"):
+                raise ValueError("未开启自动接管，请在设置或弹窗中确认接管")
             self._occ_cache=None
             target_port=int(msg.get("port") or 0)
             if not 1<=target_port<=65535 or target_port==self.management_port:
@@ -1154,6 +1279,9 @@ class Service:
             if (not live or not live["stoppable"] or not live["pids"]
                     or live["app"]!=msg.get("expectedApp") or live["pids"]!=msg.get("expectedPids")):
                 raise RuntimeError("端口占用已变化，请重新确认接管")
+            if msg.get("rememberTakeover"):
+                d["autoTakeover"]=True
+                self.manual_takeover=True
             app_hint=live["app"]
             # Prune stale loopback nodes pointing to target_port (e.g. previously imported
             # "系统继承 · 127.0.0.1:7890"), which would otherwise block port 7890 and loop back.
@@ -1201,7 +1329,21 @@ class Service:
                     raise RuntimeError("系统代理已变化，请重新确认")
                 stopped=await aio.to_thread(takeover.stop_occupant,target_port,self._own_pids(),
                                             expected_app=live["app"],expected_pids=live["pids"])
-            except Exception:
+            except Exception as exc:
+                # If the competing core is hosted by a Windows SYSTEM service (e.g. FlClashHelperService)
+                # and normal-privilege HarborWing gets Access Denied, seamlessly take over the Windows
+                # System Proxy on an adjacent port (e.g. 7891) instead of blocking the user.
+                if mode=="system" and "管理员权限" in str(exc):
+                    self._occ_cache=None
+                    await self.start("system",d,expected_owner=owner,claimed=None,clear_pac=bool(d.get("autoTakeover")))
+                    self.data=d
+                    self.route_revision+=1
+                    b.save(d)
+                    app_name=live["app"] or app_hint or "原代理"
+                    self.log(f"{app_name} 核心由系统服务/管理员运行，已自动改用 {self.port} 端口并接管系统代理；如需收回 {target_port}，请在托盘退出 {app_name} 后点端口重试")
+                    if imported_count and d["nodes"] and not self.testing:
+                        self.queue_speed()
+                    return
                 if was_running:
                     try: await self.start(previous_mode,self.data)
                     except Exception: pass
@@ -1271,9 +1413,64 @@ class Service:
             await self.merge(d,msg)
             return
         if op=="source":
-            if msg.get("remove"): d["sources"].pop(msg["i"])
-            else: d["sources"][msg["i"]]["auto"]=msg["auto"]
+            idx=int(msg["i"])
+            if msg.get("remove"):
+                removed=d["sources"].pop(idx)
+                if removed.get("id") and removed.get("id")==d.get("activeSource"):
+                    if d["sources"]:
+                        nxt=d["sources"][0]
+                        d["activeSource"]=nxt["id"]
+                        d["nodes"]=list(nxt.get("nodes") or [])
+                        d["selected"]=_pick_real_node(d["nodes"])
+                        await self.commit(d,reload=bool(self.core and self.mode!="follow"))
+                        self.clear_probes()
+                        return
+                    d["activeSource"]=""
+                await self.commit(d,reload=False)
+            else:
+                d["sources"][idx]["auto"]=bool(msg["auto"])
+                await self.commit(d,reload=False)
+            return
+        if op=="selectSource":
+            sid=str(msg.get("id",""))
+            src=next((s for s in d["sources"] if s.get("id")==sid),None)
+            if src is None and "i" in msg:
+                i=int(msg["i"])
+                if 0<=i<len(d["sources"]): src=d["sources"][i]
+            if not src: raise ValueError("未找到目标订阅配置")
+            if not src.get("nodes"): raise ValueError("该订阅暂无可用节点，请先刷新")
+            d["activeSource"]=src["id"]
+            d["nodes"]=list(src["nodes"])
+            d["selected"]=_pick_real_node(d["nodes"])
+            if d.get("default")=="DIRECT" and d.get("lines","").strip()=="BLOCK ads.example.org":
+                tpl=diagnose.RULE_PRESETS["cn_smart"]
+                d["lines"]=tpl["lines"]
+                d["default"]=tpl["default"]
+            if not self.core and self.mode=="follow":
+                self.mode="system" if b.WINDOWS else "local"
+            await self.commit(d,reload=bool(self.core and self.mode!="follow"))
+            self.clear_probes()
+            self.next_test=0
+            self.log(f"已切换订阅 · {src.get('name','订阅')}（{len(d['nodes'])} 个节点）")
+            return
+        if op=="renameSource":
+            sid=str(msg.get("id",""))
+            src=next((s for s in d["sources"] if s.get("id")==sid),None)
+            if not src: raise ValueError("未找到目标订阅配置")
+            name=str(msg.get("name","")).strip()[:48]
+            if not name: raise ValueError("订阅名称不能为空")
+            src["name"]=name
             await self.commit(d,reload=False)
+            self.log(f"订阅已重命名为 · {name}")
+            return
+        if op=="getSourceUrl":
+            sid=str(msg.get("id",""))
+            src=next((s for s in d["sources"] if s.get("id")==sid),None)
+            if src is None and "i" in msg:
+                i=int(msg["i"])
+                if 0<=i<len(d["sources"]): src=d["sources"][i]
+            if not src or not src.get("url"): raise ValueError("该配置为本地导入，没有原订阅链接")
+            self.send(dict(event="sourceUrl",id=src["id"],name=src.get("name",""),url=src["url"]))
             return
         if op=="pin":
             i=int(msg.get("i",-1))
@@ -1643,19 +1840,65 @@ class Service:
         elif op=="scanClients":
             items,secret_map=await aio.to_thread(migrate.scan_clients)
             self._client_candidates=secret_map
+            # Auto-heal previously imported numeric-ID or offline cards with their real names & metadata.
+            stem_map={str(v.get("stem") or b.Path(v["path"]).stem):v for v in secret_map.values() if v.get("path") or v.get("stem")}
+            sig_map={v["sig"]:v for v in secret_map.values() if v.get("sig")}
+            healed=0
+            for s in d["sources"]:
+                nm=str(s.get("name","")).strip()
+                cand=stem_map.get(nm) if nm.isdigit() else None
+                if cand is None and (not s.get("url") or nm.isdigit()):
+                    snodes=s.get("nodes") if isinstance(s.get("nodes"),list) else []
+                    if snodes:
+                        ssig=hashlib.sha256(
+                            json.dumps([(e.get("type",""),e.get("server",""),e.get("port",0),e.get("name","")) for e in snodes[:40]],sort_keys=True).encode("utf8")
+                        ).hexdigest()
+                        cand=sig_map.get(ssig)
+                if not cand:
+                    continue
+                changed=False
+                if cand.get("name") and not str(cand["name"]).isdigit() and (nm.isdigit() or not nm or nm=="本地配置"):
+                    s["name"]=cand["name"]
+                    changed=True
+                if cand.get("url") and not s.get("url"):
+                    s["url"]=cand["url"]
+                    s["auto"]=True
+                    changed=True
+                if cand.get("usage") and not s.get("usage"):
+                    s["usage"]=cand["usage"]
+                    changed=True
+                if cand.get("updated") and not s.get("updated"):
+                    s["updated"]=cand["updated"]
+                    changed=True
+                if changed:
+                    healed+=1
+            if healed:
+                await self.commit(d,reload=False)
             self.send(dict(event="clientScan",items=items))
-            if items:
+            if healed:
+                self.log(f"已自动匹配并恢复 {healed} 个已有订阅的真实名称与链接")
+            elif items:
                 self.log(messages.variants("found",len(items)))
             else:
                 self.log("未在本机常见代理软件目录中发现可导入的订阅配置")
+            return
+        elif op=="getClientUrl":
+            cid=str(msg.get("id",""))
+            cand=self._client_candidates.get(cid)
+            if not cand: raise ValueError("迁移项已失效，请重新点击扫描")
+            url=migrate._valid_https(cand.get("url") or "")
+            if not url: raise ValueError("该配置文件未包含原 HTTPS 订阅链接（仅含本地节点）")
+            self.send(dict(event="clientUrl",id=cid,name=cand.get("name",""),url=url,fill=bool(msg.get("fill"))))
             return
         elif op=="importClient":
             cid=str(msg.get("id",""))
             cand=self._client_candidates.get(cid)
             if not cand: raise ValueError("迁移项已失效，请重新点击扫描")
             raw,url=await aio.to_thread(migrate.read_candidate,cand)
-            save_url=bool(msg.get("saveUrl") and url)
-            await self.merge(d,dict(cmd="import",offlineText=raw,url=url if save_url else "",remember=save_url))
+            save_url=bool(msg.get("saveUrl", True) and url)
+            await self.merge(d,dict(cmd="import",offlineText=raw,url=url if save_url else "",remember=save_url,
+                                    profileName=cand.get("name",""),usage=cand.get("usage"),updated=cand.get("updated"),
+                                    mergeIntoCurrent=bool(msg.get("mergeIntoCurrent"))))
             return
         elif op=="geoUpdate":
             proxy={"https":f"http://127.0.0.1:{self.port}"} if (self.core and self.port) else (
@@ -1746,6 +1989,11 @@ class Service:
             if d["engine"]=="rust" and d["dnsMode"]!="off" and port==d["dnsPort"]:
                 raise ValueError("代理端口不能与 DNS 端口相同")
             d.update(target=msg["target"],auto=msg["auto"],automatic=msg["automatic"],autoFast=auto_fast,fallback=fallback,startupMode=startup,port=port)
+            if "autoTakeover" in msg:
+                d["autoTakeover"]=bool(msg["autoTakeover"])
+                self.manual_takeover=d["autoTakeover"]
+            elif "manualTakeover" in msg and b.WINDOWS and msg.get("portOnly"):
+                self.manual_takeover=msg["manualTakeover"] is True
             policy=msg.get("portMode",d["portMode"])
             if policy not in inherit.PORT_MODES: raise ValueError("未知端口策略")
             region=msg.get("speedRegion",d["speedRegion"])
@@ -1757,8 +2005,6 @@ class Service:
                 raise ValueError(f"固定端口 {port} 已被占用，请更换端口或选择自动避让")
             reload=changed or d["automatic"]!=self.data["automatic"] or d["autoFast"]!=self.data.get("autoFast",False) or d["fallback"]!=self.data.get("fallback",True) or bool(self.guard and d["target"]!=self.data["target"])
             await self.commit(d,mode=self.mode if self.core and changed else None,reload=reload)
-            if b.WINDOWS and msg.get("portOnly") and "manualTakeover" in msg:
-                self.manual_takeover=msg["manualTakeover"] is True
             if not self.core: self.port_target=port
             self.log("设置已保存")
             return
@@ -1864,15 +2110,76 @@ class Service:
         except Exception:
             pass
 
+    @staticmethod
+    def _source_preview(src):
+        raw_nodes=src.get("nodes") if isinstance(src.get("nodes"),list) else []
+        picks=[]
+        for n in raw_nodes:
+            if isinstance(n,dict) and n.get("name") and not nodes.is_info_node(n):
+                picks.append(str(n["name"]).strip())
+                if len(picks)>=3:
+                    break
+        if not picks:
+            picks=[str(x).strip() for x in (src.get("names") or [])[:3] if str(x).strip()]
+        return " · ".join(picks)[:96]
+
+    def _heal_legacy_sources(self):
+        """Auto-restore real names, URLs, and usage for previously imported numeric-ID cards."""
+        sources=self.data.get("sources") or []
+        numeric_ids=[str(s.get("name","")).strip() for s in sources
+                     if isinstance(s,dict) and str(s.get("name","")).strip().isdigit()
+                     and len(str(s.get("name","")).strip())>=8]
+        if not numeric_ids:
+            return False
+        try:
+            meta=migrate.lookup_profile_metadata(numeric_ids)
+        except Exception:
+            return False
+        if not meta:
+            return False
+        changed=False
+        for s in sources:
+            if not isinstance(s,dict): continue
+            nm=str(s.get("name","")).strip()
+            info=meta.get(nm)
+            if not info: continue
+            if info.get("name") and not str(info["name"]).isdigit():
+                s["name"]=info["name"]
+                changed=True
+            if info.get("url") and not s.get("url"):
+                s["url"]=info["url"]
+                s["auto"]=True
+                changed=True
+            if info.get("usage") and not s.get("usage"):
+                s["usage"]=info["usage"]
+                changed=True
+            if info.get("updated") and not s.get("updated"):
+                s["updated"]=info["updated"]
+                changed=True
+        if changed:
+            try:
+                b.save(self.data)
+            except OSError:
+                pass
+        return changed
+
     async def startup(self):
         self._auto_recover_stale_backup()
+        await aio.to_thread(self._heal_legacy_sources)
         self.state()
+        resume=os.environ.pop("HARBORWING_RESUME_MODE","").strip().lower()
+        if resume in ("system","local","tun") and not self.core and not b.BACKUP.exists():
+            # Seamless handoff from an older HarborWing instance: wait briefly for its port to drain.
+            target=int(self.data.get("port") or 7890)
+            for _ in range(16):
+                if not inherit._port_in_use(target):
+                    break
+                await aio.sleep(0.15)
+            await self.execute(dict(cmd="start",mode=resume))
+            return
         mode=self.data["startupMode"]
-        # Even an update handoff must respect the user's current startup choice.
-        os.environ.pop("HARBORWING_RESUME_MODE",None)
         if mode=="manual" or self.core or b.BACKUP.exists():
             return
-        # Never stop another application or import its profile on launch.
         if mode=="system":
             try:
                 raw,_,pac,automatic=inherit.read_system()
@@ -1880,7 +2187,11 @@ class Service:
                 self.log("无法确认系统代理状态，请手动启动","error")
                 return
             target=self.ports.last if self.data["portMode"]=="inherit" and self.ports.last else self.data["port"]
-            if raw or pac or automatic or inherit._port_in_use(target):
+            busy=bool(raw or pac or automatic or inherit._port_in_use(target))
+            if busy:
+                if self.data.get("autoTakeover") and b.WINDOWS:
+                    await self.execute(dict(cmd="start",mode="system",startup=True))
+                    return
                 self.log("已保留现有代理或端口，未自动启用系统代理")
                 return
         await self.execute(dict(cmd="start",mode=mode))
