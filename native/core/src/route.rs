@@ -350,7 +350,7 @@ const MAX_GEO_DNS_CACHE: usize = 1024;
 
 pub struct Config {
     pub port: u16,
-    owners: crate::process::Resolver,
+    pub(crate) owners: crate::process::Resolver,
     pub dns: crate::dns::Resolver,
     pub tun: TunConfig,
     pub outbound_if: Arc<AtomicU32>,
@@ -701,9 +701,30 @@ impl Config {
         src: std::net::SocketAddr,
         peer: Option<std::net::SocketAddr>,
     ) -> ((Exit, &'static str, usize), crate::process::Owner) {
+        let (route, owner) = self.route_packet_async(d, udp, src, peer).await;
+        let owner = match owner {
+            Some(owner) => owner,
+            None => self.owners.lookup(src, peer, false).await,
+        };
+        (route, owner)
+    }
+
+    // A UDP association still evaluates routing for every datagram. Only
+    // monitoring (never a PROCESS-NAME decision) can wait for flow creation.
+    pub(crate) async fn route_packet_async(
+        &self,
+        d: &Endpoint,
+        udp: bool,
+        src: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
+    ) -> ((Exit, &'static str, usize), Option<crate::process::Owner>) {
         let has_proc = self.rules.read().unwrap().has_proc_rules;
-        let owner = self.owners.lookup(src, peer, has_proc).await;
-        let name = if has_proc { owner.name() } else { None };
+        let owner = if has_proc {
+            Some(self.owners.lookup(src, peer, true).await)
+        } else {
+            None
+        };
+        let name = owner.as_ref().and_then(crate::process::Owner::name);
         let (exit, kind, index, need_dns) = {
             let rules = self.rules.read().unwrap();
             let (p, e, k) = rules.lookup_with_ips(d, udp, name.map(String::as_str), None, &self.active);
@@ -1154,6 +1175,22 @@ mod tests {
         ] {
             assert!(Config::read(&json!({"proxies": [], "rules": rules})).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn udp_monitoring_is_deferred_but_rules_are_live() {
+        let c = Config::read(&json!({"proxies": [], "rules": ["MATCH,DIRECT"]})).unwrap();
+        let src = "127.0.0.1:43210".parse().unwrap();
+        let d = Endpoint::new("example.org", 443).unwrap();
+        let ((exit, _, _), owner) = c.route_packet_async(&d, true, src, None).await;
+        assert_eq!(exit, Exit::Direct);
+        assert!(owner.is_none());
+        c.reload_rules(&json!(["MATCH,REJECT"])).unwrap();
+        assert_eq!(c.route_packet_async(&d, true, src, None).await.0.0, Exit::Reject);
+        let required = Config::read(&json!({
+            "proxies": [], "rules": ["PROCESS-NAME,example.exe,REJECT", "MATCH,DIRECT"]
+        })).unwrap();
+        assert!(required.route_packet_async(&d, true, src, None).await.1.is_some());
     }
 
     #[test]

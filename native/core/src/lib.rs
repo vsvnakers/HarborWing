@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -847,8 +847,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
     upstream::configure_tcp(&stream);
     let mut client = BufReader::with_capacity(16 * 1024, stream);
     let (mut d, mode) = timeout(Duration::from_secs(10), async {
-        let mut byte = [0];
-        if client.get_ref().peek(&mut byte).await? == 1 && byte[0] == 5 {
+        if client.fill_buf().await?.first() == Some(&5) {
             return protocol::socks(&mut client).await;
         }
         match protocol::http_request(&protocol::header(&mut client).await?) {

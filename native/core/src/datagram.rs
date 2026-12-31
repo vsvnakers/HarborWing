@@ -43,19 +43,6 @@ impl Drop for Session {
 }
 
 impl Session {
-    async fn send(&self, reply_buf: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        if self.header.len() + data.len() > 65507 {
-            return Ok(());
-        }
-        reply_buf.clear();
-        reply_buf.extend_from_slice(&self.header);
-        reply_buf.extend_from_slice(data);
-        self.local.send_to(reply_buf, self.client).await?;
-        self.stats.total.down.fetch_add(data.len() as u64, Relaxed);
-        self.traffic.down.fetch_add(data.len() as u64, Relaxed);
-        Ok(())
-    }
-
     async fn relay(
         self,
         c: Arc<Config>,
@@ -68,21 +55,23 @@ impl Session {
         if let Exit::Node(idx) = used {
             self.stats.update_chain(self.id, format!("N{idx}"));
         }
-        let mut buf = vec![0u8; 65536];
-        let mut reply_buf = Vec::with_capacity(self.header.len() + 1500);
+        // Reserve the SOCKS prefix once and receive into the final packet.
+        let prefix = self.header.len();
+        let mut buf = vec![0u8; prefix + 65536];
+        buf[..prefix].copy_from_slice(&self.header);
         let idle = tokio::time::sleep(Duration::from_secs(FLOW_IDLE_SECS));
         tokio::pin!(idle);
         loop {
             let size = {
-                let received = socket.recv(&mut buf);
+                let received = socket.recv(&mut buf[prefix..]);
                 tokio::pin!(received);
                 loop {
                     tokio::select! {
                         packet = rx.recv() => {
                             let Some(packet) = packet else { return Ok(()) };
-                            socket.send(&packet).await?;
-                            self.stats.total.up.fetch_add(packet.len() as u64, Relaxed);
-                            self.traffic.up.fetch_add(packet.len() as u64, Relaxed);
+                            let sent = socket.send_queued(&packet, Some(&mut rx)).await?;
+                            self.stats.total.up.fetch_add(sent as u64, Relaxed);
+                            self.traffic.up.fetch_add(sent as u64, Relaxed);
                             idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(FLOW_IDLE_SECS));
                         }
                         size = &mut received => {
@@ -94,7 +83,11 @@ impl Session {
                 }
             };
             plan.delivered(&c, &d);
-            self.send(&mut reply_buf, &buf[..size]).await?;
+            if prefix + size <= 65507 {
+                self.local.send_to(&buf[..prefix + size], self.client).await?;
+                self.stats.total.down.fetch_add(size as u64, Relaxed);
+                self.traffic.down.fetch_add(size as u64, Relaxed);
+            }
         }
     }
 }
@@ -124,6 +117,8 @@ pub async fn associate(
         .await?;
     control.flush().await?;
     let mut pinned = requested;
+    // Cache only the exact wire address. Fake-IP restoration and routing stay live.
+    let mut last_address: Option<(Vec<u8>, Endpoint)> = None;
     let mut flows: HashMap<(Endpoint, Exit), FlowEntry> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut bytes = vec![0u8; 65536];
@@ -138,8 +133,13 @@ pub async fn associate(
                 if addr.ip() != peer.ip() || (pinned != 0 && addr.port() != pinned) {
                     continue;
                 }
-                let Ok((original, offset)) = parse(&bytes[..len]).await else {
-                    continue;
+                let (original, offset) = match &last_address {
+                    Some((header, ep)) if bytes[..len].starts_with(header) => (ep.clone(), header.len()),
+                    _ => {
+                        let Ok((ep, n)) = parse(&bytes[..len]).await else { continue };
+                        last_address = Some((bytes[..n].to_vec(), ep.clone()));
+                        (ep, n)
+                    }
                 };
                 if pinned == 0 {
                     pinned = addr.port();
@@ -148,7 +148,7 @@ pub async fn associate(
                 if c.dns.restore(&mut d).is_err() {
                     continue;
                 }
-                let ((exit, rule, rule_index), proc_name) = c.route_connection_async(&d, true, addr, None).await;
+                let ((exit, rule, rule_index), proc_name) = c.route_packet_async(&d, true, addr, None).await;
                 if exit == Exit::Reject {
                     stats.rejected.fetch_add(1, Relaxed);
                     continue;
@@ -158,11 +158,9 @@ pub async fn associate(
                 }
                 let key = (original, exit);
                 let now = Instant::now();
-                let need_new = match flows.get(&key) {
-                    Some(entry) => entry.tx.is_closed(),
-                    None => true,
-                };
-                if need_new {
+                let entry = if let Some(entry) = flows.get_mut(&key).filter(|f| !f.tx.is_closed()) {
+                    entry
+                } else {
                     flows.retain(|_, f| !f.tx.is_closed());
                     if flows.len() >= MAX_FLOWS_PER_ASSOC {
                         // Evict the least-recently-used flow instead of stalling new UDP sessions.
@@ -188,7 +186,10 @@ pub async fn associate(
                         rule_index,
                         requested: exit,
                         chain,
-                        process: proc_name,
+                        process: match proc_name {
+                            Some(owner) => owner,
+                            None => c.owners.lookup(addr, None, false).await,
+                        },
                     };
                     if !stats.insert(id, meta, traffic.clone()) {
                         continue;
@@ -202,14 +203,13 @@ pub async fn associate(
                         traffic,
                     };
                     tasks.spawn(session.relay(c.clone(), d, exit, rule, rx));
-                    flows.insert(key.clone(), FlowEntry { tx, last_used: now });
-                }
-                if let Some(entry) = flows.get_mut(&key) {
-                    entry.last_used = now;
-                    if entry.tx.try_send(bytes[offset..len].to_vec()).is_err() {
-                        stats.udp_drops.fetch_add(1, Relaxed);
-                    }
-                }
+                    flows.entry(key).or_insert(FlowEntry { tx, last_used: now })
+                };
+                entry.last_used = now;
+                match entry.tx.try_reserve() {
+                    Ok(slot) => slot.send(bytes[offset..len].to_vec()),
+                    Err(_) => { stats.udp_drops.fetch_add(1, Relaxed); }
+                };
             }
         }
     }

@@ -19,12 +19,16 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 const PING_IDLE: Duration = Duration::from_secs(25);
 const MAX_WRITE_CHUNK: usize = 65520;
+// A 64 KiB VMess batch includes per-record lengths, tags and padding.
+// Leave room for that overhead instead of sending a second tiny WS frame.
+const VMESS_WRITE_CHUNK: usize = 66000;
 
 #[derive(Clone, Debug)]
 pub struct WsOptions {
     pub path: String,
     pub host: String,
     pub headers: Vec<(String, String)>,
+    write_chunk: usize,
 }
 
 impl WsOptions {
@@ -57,6 +61,11 @@ impl WsOptions {
             path,
             host,
             headers,
+            write_chunk: if n["type"] == "vmess" {
+                VMESS_WRITE_CHUNK
+            } else {
+                MAX_WRITE_CHUNK
+            },
         })
     }
 }
@@ -341,7 +350,9 @@ pub async fn connect(pipe: Pipe, opts: &WsOptions) -> io::Result<Pipe> {
 
     let leftover = reader.buffer().to_vec();
     let inner = reader.into_inner();
-    Ok(Box::new(WsStream::new(inner, leftover)))
+    let mut stream = WsStream::new(inner, leftover);
+    stream.write_chunk = opts.write_chunk;
+    Ok(Box::new(stream))
 }
 
 struct WsStream {
@@ -351,6 +362,7 @@ struct WsStream {
     read_ready: std::ops::Range<usize>,
     read_eof: bool,
     write_buf: Vec<u8>,
+    write_chunk: usize,
     write_pos: usize,
     pending_ctrl: VecDeque<Vec<u8>>,
     closing_sent: bool,
@@ -369,6 +381,7 @@ impl WsStream {
             read_ready: 0..0,
             read_eof: false,
             write_buf: Vec::new(),
+            write_chunk: MAX_WRITE_CHUNK,
             write_pos: 0,
             pending_ctrl: VecDeque::new(),
             closing_sent: false,
@@ -392,13 +405,18 @@ impl WsStream {
         }
     }
 
-    fn try_parse_frames(&mut self) -> io::Result<()> {
+    fn try_parse_frames(&mut self, data_only: bool) -> io::Result<()> {
         loop {
             let slice = &self.read_raw[self.read_pos..];
             if slice.len() < 2 {
                 break;
             }
             let opcode = slice[0] & 0x0f;
+            // After returning bytes to ReadBuf we must not fail or block. Leave
+            // control frames and invalid opcodes for the next fresh read.
+            if data_only && opcode > 2 {
+                return Ok(());
+            }
             let masked = (slice[1] & 0x80) != 0;
             let len7 = (slice[1] & 0x7f) as usize;
             let mut offset = 2;
@@ -417,6 +435,9 @@ impl WsStream {
                 offset = 10;
                 let n = u64::from_be_bytes(slice[2..10].try_into().unwrap());
                 if n > MAX_FRAME_LEN as u64 {
+                    if data_only {
+                        return Ok(());
+                    }
                     return Err(bad());
                 }
                 n as usize
@@ -564,7 +585,7 @@ impl AsyncRead for WsStream {
         this.heartbeat(cx)?;
         loop {
             if this.read_ready.is_empty() && !this.read_eof {
-                this.try_parse_frames()?;
+                this.try_parse_frames(false)?;
             }
             if this.flush_control || !this.pending_ctrl.is_empty() || this.write_pos < this.write_buf.len() {
                 if let Poll::Ready(Err(e)) = this.poll_flush_writes(cx) {
@@ -574,9 +595,18 @@ impl AsyncRead for WsStream {
                 }
             }
             if !this.read_ready.is_empty() {
-                let end = this.read_ready.end.min(this.read_ready.start + buf.remaining());
-                buf.put_slice(&this.read_raw[this.read_ready.start..end]);
-                this.read_ready.start = end;
+                // VMess can decode several records per read. Drain only complete
+                // frames already in memory, without another socket read or queue.
+                while !this.read_ready.is_empty() {
+                    let n = buf.remaining().min(this.read_ready.len());
+                    let start = this.read_ready.start;
+                    buf.put_slice(&this.read_raw[start..start + n]);
+                    this.read_ready.start += n;
+                    if buf.remaining() == 0 || this.read_pos == this.read_raw.len() {
+                        break;
+                    }
+                    this.try_parse_frames(true)?;
+                }
                 return Poll::Ready(Ok(()));
             }
             if this.read_eof {
@@ -615,7 +645,7 @@ impl AsyncWrite for WsStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = buf.len().min(MAX_WRITE_CHUNK);
+        let n = buf.len().min(this.write_chunk);
         let m = this.masks.next()?;
         encode_frame(0x2, &buf[..n], m, &mut this.write_buf);
         this.write_pos = 0;
@@ -689,19 +719,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_batches_only_buffered_data_and_preserves_control_and_errors() {
+        let (io, mut peer) = tokio::io::duplex(64);
+        let mut wire = vec![0x82, 1, 1, 0x82, 0];
+        let mut masked = Vec::new();
+        encode_frame(2, &[2, 3], [4, 3, 2, 1], &mut masked);
+        wire.extend_from_slice(&masked);
+        wire.extend_from_slice(&[0x89, 0, 0x82, 1, 4, 0x82, 127]);
+        wire.extend_from_slice(&(MAX_FRAME_LEN as u64 + 1).to_be_bytes());
+        let mut ws = WsStream::new(Box::new(io), wire);
+        let mut out = [0; 32];
+        assert_eq!(ws.read(&mut out).await.unwrap(), 3);
+        assert_eq!(&out[..3], &[1, 2, 3]);
+        assert_eq!(ws.read(&mut out).await.unwrap(), 1);
+        assert_eq!(out[0], 4);
+        assert_eq!(peer.read_u16().await.unwrap(), 0x8a80);
+        assert!(ws.read(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ws_returns_prefix_before_incomplete_frame() {
+        let (io, mut peer) = tokio::io::duplex(64);
+        let mut ws = WsStream::new(Box::new(io), vec![0x82, 1, 1, 0x82, 2, 2]);
+        let mut out = [0; 8];
+        let n = tokio::time::timeout(Duration::from_secs(1), ws.read(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&out[..n], &[1]);
+        peer.write_all(&[3]).await.unwrap();
+        assert_eq!(ws.read(&mut out).await.unwrap(), 2);
+        assert_eq!(&out[..2], &[2, 3]);
+    }
+
+    #[tokio::test]
     async fn ws_control_queue_keeps_last_unsent_pong() {
         let (io, _peer) = tokio::io::duplex(16);
         let mut ws = WsStream::new(Box::new(io), vec![]);
         for n in 0..=255 {
             ws.read_raw.extend_from_slice(&[0x89, 1, n]);
         }
-        ws.try_parse_frames().unwrap();
+        ws.try_parse_frames(false).unwrap();
         assert_eq!(ws.pending_ctrl.len(), 1);
         let pong = &ws.pending_ctrl[0];
         assert_eq!(&pong[..2], &[0x8a, 0x81]);
         assert_eq!(pong[6] ^ pong[2], 255);
         ws.read_raw.extend_from_slice(&[0x09, 0]);
-        assert!(ws.try_parse_frames().is_err());
+        assert!(ws.try_parse_frames(false).is_err());
     }
 
     #[test]
@@ -781,6 +845,9 @@ mod tests {
                     let mut ext = [0u8; 2];
                     server_io.read_exact(&mut ext).await.unwrap();
                     len = u16::from_be_bytes(ext) as usize;
+                } else if len == 127 {
+                    len = server_io.read_u64().await.unwrap() as usize;
+                    assert_eq!(len, VMESS_WRITE_CHUNK);
                 }
                 let mut mask = [0u8; 4];
                 server_io.read_exact(&mut mask).await.unwrap();
@@ -791,6 +858,9 @@ mod tests {
                     assert_eq!(data, b"ping");
                     saw_pong = true;
                 } else if op == 0x2 {
+                    if got.is_empty() {
+                        assert_eq!(len, VMESS_WRITE_CHUNK);
+                    }
                     got.extend_from_slice(&data);
                 }
             }
@@ -810,6 +880,7 @@ mod tests {
             path: "/tunnel".into(),
             host: "ws.example.org".into(),
             headers: vec![("X-Test".into(), "1".into())],
+            write_chunk: VMESS_WRITE_CHUNK,
         };
         let mut ws = connect(Box::new(client_io), &opts).await.unwrap();
         let payload: Vec<u8> = (0..70000).map(|i| (i % 251) as u8).collect();

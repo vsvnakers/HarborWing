@@ -86,7 +86,17 @@ def main():
 支持多代理端口避让、DoH 复用、远程规则集和 Geo 数据库。
 文件未签名，请核对 SHA256SUMS.txt。附第三方许可说明和 Mihomo 对应源码。
 """
-    if tag == "v0.6.6-beta.2":
+    if tag == "v0.6.6-beta.3":
+        notes += """
+### v0.6.6-beta.3 体验版更新
+
+- 修复自研内核 VMess WebSocket 大流量传输的性能回退，减少分帧和缓冲复制。
+- 优化 Windows 本机回环拨号，缩短短连接等待时间，改善并发连接处理。
+- 优化 VMess WebSocket 的 UDP 收发，合并队列中已有的数据报，首包立即发送。
+
+Windows 本机回环测试中，短连接延迟中位数从约 15 ms 降至约 3 ms。实际体验取决于节点和网络环境。
+"""
+    elif tag == "v0.6.6-beta.2":
         notes += """
 ### v0.6.6-beta.2 体验版更新
 

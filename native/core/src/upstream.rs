@@ -227,7 +227,33 @@ pub fn bind_interface(_sock: &Socket, _if_index: u32, _v4: bool) -> io::Result<(
     Ok(())
 }
 
+#[cfg(windows)]
+async fn connect_local(addr: SocketAddr) -> io::Result<TcpStream> {
+    // On Windows a ready loopback connection may spend a scheduler tick
+    // waiting for the reactor. Use Winsock's timed connect on a bounded
+    // blocking lane. A cancelled caller can't release a still-running slot.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return TcpStream::connect(addr).await;
+    };
+    let stream = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        // Windows can take just over 2 s to report WSAECONNREFUSED.
+        // Leave the caller's shorter per-attempt deadlines in control.
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+    })
+    .await??;
+    stream.set_nonblocking(true)?;
+    TcpStream::from_std(stream)
+}
+
 pub(crate) async fn connect_addr(addr: SocketAddr, if_index: u32) -> io::Result<TcpStream> {
+    #[cfg(windows)]
+    if addr.ip().is_loopback() {
+        let stream = connect_local(addr).await?;
+        configure_tcp(&stream);
+        return Ok(stream);
+    }
     if if_index == 0 || addr.ip().is_loopback() {
         let s = TcpStream::connect(addr).await?;
         configure_tcp(&s);

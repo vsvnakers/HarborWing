@@ -1195,6 +1195,7 @@ pub async fn connect(mut pipe: Pipe, n: &Value, d: &Endpoint) -> io::Result<Pipe
 }
 
 pub(crate) struct VmessUdpTx {
+    batch_ws: bool,
     writer: tokio::io::WriteHalf<Pipe>,
     encoder: vm::ChunkEncoder,
     pending_head: Option<Vec<u8>>,
@@ -1351,6 +1352,7 @@ async fn udp_on(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                     let (r, w) = tokio::io::split(pipe);
                     Ok(Datagram::VmessUdp(
                         tokio::sync::Mutex::new(VmessUdpTx {
+                            batch_ws: n["network"] == "ws",
                             writer: w,
                             encoder,
                             pending_head: Some(head),
@@ -1450,6 +1452,15 @@ async fn udp_on(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
 
 impl Datagram {
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
+        self.send_queued(data, None).await.map(|_| ())
+    }
+
+    pub(crate) async fn send_queued(
+        &self,
+        data: &[u8],
+        queued: Option<&mut tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    ) -> io::Result<usize> {
+        let mut bytes = data.len();
         match self {
             Self::Direct(s) => {
                 s.send(data).await?;
@@ -1474,6 +1485,7 @@ impl Datagram {
                 }
                 let mut tx = tx.lock().await;
                 let VmessUdpTx {
+                    batch_ws,
                     writer,
                     encoder,
                     pending_head,
@@ -1488,6 +1500,24 @@ impl Datagram {
                     out.extend_from_slice(chunk_tmp);
                 } else {
                     encoder.encode(data, out).map_err(|_| bad())?;
+                    // Keep one VMess record per datagram. Only combine records
+                    // already queued, never wait for a batch or delay the opener.
+                    if let (true, Some(rx)) = (*batch_ws, queued) {
+                        for _ in 1..8 {
+                            if out.len() >= 16 * 1024 {
+                                break;
+                            }
+                            let Ok(next) = rx.try_recv() else { break };
+                            if next.is_empty() || next.len() > vm::CHUNK_PLAINTEXT_MAX {
+                                writer.write_all(out).await?;
+                                writer.flush().await?;
+                                return Err(bad());
+                            }
+                            encoder.encode(&next, chunk_tmp).map_err(|_| bad())?;
+                            out.extend_from_slice(chunk_tmp);
+                            bytes += next.len();
+                        }
+                    }
                 }
                 writer.write_all(out).await?;
                 writer.flush().await?;
@@ -1529,7 +1559,7 @@ impl Datagram {
                 u.send(data).await?;
             }
         }
-        Ok(())
+        Ok(bytes)
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1825,6 +1855,7 @@ mod tests {
             let (r, w) = tokio::io::split(Box::new(local) as Pipe);
             let dgram = Datagram::VmessUdp(
                 tokio::sync::Mutex::new(VmessUdpTx {
+                    batch_ws: true,
                     writer: w,
                     encoder,
                     pending_head: Some(head),
@@ -1841,6 +1872,7 @@ mod tests {
             let packets = [
                 format!("pkt-first-{session_idx}-{}", "a".repeat(900)).into_bytes(),
                 format!("pkt-second-{session_idx}-{}", "b".repeat(400)).into_bytes(),
+                format!("pkt-third-{session_idx}").into_bytes(),
             ];
             let serve = async {
                 let mut raw = Vec::new();
@@ -1885,7 +1917,7 @@ mod tests {
                 let rlen = vm::encode_response(&parsed, &mut resp).unwrap();
                 let mut sent_header = false;
                 let mut out = Vec::new();
-                for _ in 0..2 {
+                for _ in 0..packets.len() {
                     let data = loop {
                         match dec.progress(&tail).unwrap() {
                             vm::ChunkProgress::NeedMore { needed } => {
@@ -1914,8 +1946,15 @@ mod tests {
             };
             let client_task = async {
                 let mut buf = vec![0u8; 4096];
-                for pkt in &packets {
-                    dgram.send(pkt).await.unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                tx.try_send(packets[2].clone()).unwrap();
+                for (idx, pkt) in packets.iter().enumerate() {
+                    if idx < 2 {
+                        let sent = dgram.send_queued(pkt, Some(&mut rx)).await.unwrap();
+                        let expected = if idx == 0 { pkt.len() } else { pkt.len() + packets[2].len() };
+                        assert_eq!(sent, expected);
+                        assert_eq!(rx.len(), 1 - idx);
+                    }
                     let n = dgram.recv(&mut buf).await.unwrap();
                     assert_eq!(&buf[..n], pkt.as_slice());
                 }
