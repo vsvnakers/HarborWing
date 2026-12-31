@@ -153,6 +153,22 @@ class PhaseTwo(unittest.IsolatedAsyncioTestCase):
             async with relay(port) as sock:
                 await datagram(sock, udp, b'hello', host)
 
+    async def test_udp_opener_and_queued_bytes_count_once(self):
+        async with lab() as (_, target), client("rust", []) as (port, core), aio.timeout(8):
+            loop = aio.get_running_loop()
+            header = bytes([0, 0, 0, 1]) + socket.inet_aton("127.0.0.1") + target.to_bytes(2, "big")
+            packets = [bytes([i]) * (37 + i) for i in range(8)]
+            async with relay(port) as sock:
+                for body in packets:
+                    await loop.sock_sendall(sock, header + body)
+                replies = [await loop.sock_recv(sock, 2048) for _ in packets]
+                self.assertCountEqual(replies, [header + body for body in packets])
+                total = sum(map(len, packets))
+                metrics = await core.metrics()
+                self.assertEqual(metrics["uploadTotal"], total)
+                self.assertEqual(metrics["downloadTotal"], total)
+                self.assertEqual(metrics["udpDrops"], 0)
+
     async def test_http_chunked_and_udp_burst(self):
         received = []
 

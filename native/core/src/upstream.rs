@@ -234,25 +234,44 @@ async fn connect_local(addr: SocketAddr) -> io::Result<TcpStream> {
     // blocking lane. A cancelled caller can't release a still-running slot.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let Ok(slot) = SLOTS.try_acquire() else {
-        return TcpStream::connect(addr).await;
+        let stream = TcpStream::connect(addr).await?;
+        configure_tcp(&stream);
+        return Ok(stream);
     };
-    let stream = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _slot = slot;
         // Windows can take just over 2 s to report WSAECONNREFUSED.
-        // Leave the caller's shorter per-attempt deadlines in control.
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+        // Include any ephemeral port collision in the same time budget.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let stream = retry_port_collision(|| {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::net::TcpStream::connect_timeout(&addr, remaining)
+        })?;
+        stream.set_nonblocking(true)?;
+        // Register and configure here so bursts of completed connects do
+        // not move all of the socket setup work back to reactor workers.
+        let stream = TcpStream::from_std(stream)?;
+        configure_tcp(&stream);
+        Ok(stream)
     })
-    .await??;
-    stream.set_nonblocking(true)?;
-    TcpStream::from_std(stream)
+    .await?
+}
+
+#[cfg(any(windows, test))]
+fn retry_port_collision<T>(mut dial: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match dial() {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => dial(),
+        result => result,
+    }
 }
 
 pub(crate) async fn connect_addr(addr: SocketAddr, if_index: u32) -> io::Result<TcpStream> {
     #[cfg(windows)]
     if addr.ip().is_loopback() {
-        let stream = connect_local(addr).await?;
-        configure_tcp(&stream);
-        return Ok(stream);
+        return connect_local(addr).await;
     }
     if if_index == 0 || addr.ip().is_loopback() {
         let s = TcpStream::connect(addr).await?;
@@ -648,4 +667,23 @@ pub async fn probe(c: &Config, i: usize, url: &str) -> Result<(), String> {
     }
     c.failover.success(&d.host, &attempt);
     Ok(())
+}
+
+#[test]
+fn port_collision_retry_is_bounded_and_preserves_refusals() {
+    use io::ErrorKind::{AddrInUse, ConnectionRefused};
+    let mut calls = 0;
+    assert_eq!(retry_port_collision(|| {
+        calls += 1;
+        if calls == 1 { Err(AddrInUse.into()) } else { Ok(7) }
+    }).unwrap(), 7);
+    for (kind, expected) in [(AddrInUse, 2), (ConnectionRefused, 1)] {
+        calls = 0;
+        let error = retry_port_collision::<()>(|| {
+            calls += 1;
+            Err(kind.into())
+        }).unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(calls, expected);
+    }
 }

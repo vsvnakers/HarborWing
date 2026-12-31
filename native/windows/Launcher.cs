@@ -9,7 +9,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.6-beta.3")]
+[assembly: AssemblyInformationalVersion("0.6.6-beta.4")]
 [assembly: AssemblyVersion("0.6.6.0")]
 class Launcher {
     static string ComputePayloadHash() {
@@ -136,7 +136,7 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.6-beta.3";
+        return "0.6.6-beta.4";
     }
 
     [STAThread]

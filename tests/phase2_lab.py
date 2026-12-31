@@ -39,8 +39,8 @@ async def echo(reader, writer):
 
 
 @asynccontextmanager
-async def lab():
-    tcp = await aio.start_server(echo, HOST, 0)
+async def lab(*, backlog=100):
+    tcp = await aio.start_server(echo, HOST, 0, backlog=backlog)
     udp, _ = await aio.get_running_loop().create_datagram_endpoint(Echo, local_addr=(HOST, 0))
     async with tcp:
         try:

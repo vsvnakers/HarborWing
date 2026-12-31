@@ -49,12 +49,22 @@ impl Session {
         d: Endpoint,
         exit: Exit,
         rule: &'static str,
+        first: Vec<u8>,
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let (socket, used, mut plan) = self.stats.dial_datagram(&c, &d, exit, rule).await?;
         if let Exit::Node(idx) = used {
             self.stats.update_chain(self.id, format!("N{idx}"));
         }
+        // The opener is already owned by this task. Send it before allocating
+        // the receive buffer or polling an encrypted response stream.
+        if rx.is_closed() {
+            return Ok(());
+        }
+        socket.send(&first).await?;
+        self.stats.total.up.fetch_add(first.len() as u64, Relaxed);
+        self.traffic.up.fetch_add(first.len() as u64, Relaxed);
+        drop(first);
         // Reserve the SOCKS prefix once and receive into the final packet.
         let prefix = self.header.len();
         let mut buf = vec![0u8; prefix + 65536];
@@ -202,8 +212,10 @@ pub async fn associate(
                         id,
                         traffic,
                     };
-                    tasks.spawn(session.relay(c.clone(), d, exit, rule, rx));
-                    flows.entry(key).or_insert(FlowEntry { tx, last_used: now })
+                    let first = bytes[offset..len].to_vec();
+                    tasks.spawn(session.relay(c.clone(), d, exit, rule, first, rx));
+                    flows.insert(key, FlowEntry { tx, last_used: now });
+                    continue;
                 };
                 entry.last_used = now;
                 match entry.tx.try_reserve() {

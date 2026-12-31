@@ -41,9 +41,8 @@ use tokio::{
 
 const MAX_ACTIVE_CONNS: usize = 2048;
 const MAX_INCIDENTS: usize = 48;
-// 4 * 0x3FFF (SS AEAD max chunk) and <= 0xFFFF (SS-2022 max chunk) to avoid 1-4 byte tail frames.
 const LOW_MEMORY: bool = cfg!(any(target_os = "ios", feature = "low-memory"));
-const COPY_BUF_SIZE: usize = if LOW_MEMORY { 8192 } else { 65532 };
+const RELAY_BLOCK: usize = 64 * 1024;
 
 fn bad() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -188,7 +187,19 @@ impl Flow {
     }
 }
 
-const LARGE_RELAYS: usize = if LOW_MEMORY { 0 } else { 128 };
+// Both directions together stay within 46 MiB at MAX_ACTIVE_CONNS.
+// Low-memory targets keep a uniform 8 KiB per direction.
+const LARGE_RELAYS: usize = if LOW_MEMORY { 0 } else { 64 };
+const MEDIUM_RELAYS: usize = if LOW_MEMORY { 0 } else { 960 };
+const SMALL_BLOCK: usize = if LOW_MEMORY { 8192 } else { 4096 };
+const MEDIUM_BLOCK: usize = 16 * 1024;
+
+fn relay_sizes(direct: bool, block: usize) -> (usize, usize) {
+    // Raw TCP can use the whole block. Keep encoded writes aligned to
+    // 0x3fff-byte AEAD chunks, also below the 0xffff SS-2022 limit.
+    let up = if direct || block < MEDIUM_BLOCK { block } else { block / MEDIUM_BLOCK * 0x3fff };
+    (up, block)
+}
 
 struct Stats {
     total: Traffic,
@@ -204,6 +215,7 @@ struct Stats {
     settled: Mutex<ExitTotals>,
     pending: Mutex<Destinations>,
     large_relays: tokio::sync::Semaphore,
+    medium_relays: tokio::sync::Semaphore,
     closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
     incidents: Mutex<VecDeque<Incident>>,
 }
@@ -224,6 +236,7 @@ impl Default for Stats {
             settled: Mutex::default(),
             pending: Mutex::default(),
             large_relays: tokio::sync::Semaphore::new(LARGE_RELAYS),
+            medium_relays: tokio::sync::Semaphore::new(MEDIUM_RELAYS),
             closed: Mutex::new(Vec::new()),
             incidents: Mutex::new(VecDeque::with_capacity(MAX_INCIDENTS)),
         }
@@ -492,6 +505,7 @@ impl Stats {
             "fallbackRecovered": c.failover.recovered.load(Relaxed),
             "udpDrops": self.udp_drops.load(Relaxed),
             "largeRelays": LARGE_RELAYS - self.large_relays.available_permits(),
+            "mediumRelays": MEDIUM_RELAYS - self.medium_relays.available_permits(),
             "addressRecovered": dialer::RECOVERED.load(Relaxed),
             "addressRefresh": dialer::REFRESHED.load(Relaxed),
             "addressV4": dialer::V4_WINS.load(Relaxed),
@@ -580,14 +594,30 @@ impl AsyncWrite for Meter {
     }
 }
 
-async fn relay_stream<C: AsyncRead + AsyncWrite + Unpin>(client: &mut C, remote: &mut Meter) -> io::Result<()> {
+impl Stats {
+    fn relay_block(&self) -> (usize, Option<tokio::sync::SemaphorePermit<'_>>) {
+        if LOW_MEMORY {
+            return (SMALL_BLOCK, None);
+        }
+        if let Ok(slot) = self.large_relays.try_acquire() {
+            return (RELAY_BLOCK, Some(slot));
+        }
+        if let Ok(slot) = self.medium_relays.try_acquire() {
+            return (MEDIUM_BLOCK, Some(slot));
+        }
+        (SMALL_BLOCK, None)
+    }
+}
+
+async fn relay_stream<C: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut C,
+    remote: &mut Meter,
+    direct: bool,
+) -> io::Result<()> {
     // Never queue an established connection behind a bulk transfer.
     let stats = remote.stats.clone();
-    let permit = stats.large_relays.try_acquire().ok();
-    let size = if permit.is_some() { COPY_BUF_SIZE } else { 8192 };
-    // The upstream record limit constrains encoding, not the decoded
-    // direction. Leave room for a full 64 KiB downstream record.
-    let down = if permit.is_some() { 65536 } else { size };
+    let (block, _permit) = stats.relay_block();
+    let (size, down) = relay_sizes(direct, block);
     tokio::io::copy_bidirectional_with_sizes(client, remote, size, down).await?;
     Ok(())
 }
@@ -658,7 +688,7 @@ where
                 remote.write_all(&initial).await?;
             }
             drop(initial);
-            return relay_stream(client, remote).await;
+            return relay_stream(client, remote, used_exit == Exit::Direct).await;
         }
     };
 
@@ -680,7 +710,7 @@ where
                     client.write_all(&rbuf[..n]).await?;
                     drop(cbuf);
                     drop(rbuf);
-                    return relay_stream(client, remote).await;
+                    return relay_stream(client, remote, active_idx.is_none()).await;
                 }
                 Err(e) => {
                     plan.target_failed(c, d);
@@ -718,7 +748,7 @@ where
         remote.write_all(&first_flight).await?;
         drop(first_flight);
         drop(rbuf);
-        return relay_stream(client, remote).await;
+        return relay_stream(client, remote, active_idx.is_none()).await;
     }
 
     let first_exit_label = match active_idx {
@@ -764,7 +794,7 @@ where
                 client.write_all(&rbuf[..n]).await?;
                 drop(first_flight);
                 drop(rbuf);
-                return relay_stream(client, remote).await;
+                return relay_stream(client, remote, active_idx.is_none()).await;
             }
             outcome => {
                 let reason = match &outcome {
@@ -845,7 +875,7 @@ where
 async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io::Result<()> {
     let peer = stream.peer_addr()?;
     upstream::configure_tcp(&stream);
-    let mut client = BufReader::with_capacity(16 * 1024, stream);
+    let mut client = BufReader::with_capacity(4096, stream);
     let (mut d, mode) = timeout(Duration::from_secs(10), async {
         if client.fill_buf().await?.first() == Some(&5) {
             return protocol::socks(&mut client).await;
@@ -1118,11 +1148,21 @@ mod stats_tests {
     #[test]
     fn relay_budget_is_bounded_and_permits_return_on_drop() {
         let stats = Stats::default();
-        let held: Vec<_> = (0..LARGE_RELAYS).map(|_| stats.large_relays.try_acquire().unwrap()).collect();
-        assert!(stats.large_relays.try_acquire().is_err());
+        let held: Vec<_> = (0..MAX_ACTIVE_CONNS).map(|_| stats.relay_block()).collect();
+        assert_eq!(stats.large_relays.available_permits(), 0);
+        assert_eq!(stats.medium_relays.available_permits(), 0);
+        assert_eq!(held.iter().filter(|(n, _)| *n == RELAY_BLOCK).count(), LARGE_RELAYS);
+        assert_eq!(held.iter().filter(|(n, _)| *n == MEDIUM_BLOCK).count(), MEDIUM_RELAYS);
+        assert_eq!(held.last().unwrap().0, SMALL_BLOCK);
+        let maximum: usize = held.iter().map(|(n, _)| 2 * n).sum();
         drop(held);
         assert_eq!(stats.large_relays.available_permits(), LARGE_RELAYS);
-        let maximum = LARGE_RELAYS * (COPY_BUF_SIZE + 65536) + 2 * (MAX_ACTIVE_CONNS-LARGE_RELAYS)*8192;
+        assert_eq!(stats.medium_relays.available_permits(), MEDIUM_RELAYS);
+        assert_eq!(relay_sizes(true, RELAY_BLOCK), (65536, 65536));
+        assert_eq!(relay_sizes(false, RELAY_BLOCK), (65532, 65536));
+        assert_eq!(relay_sizes(true, MEDIUM_BLOCK), (16384, 16384));
+        assert_eq!(relay_sizes(false, MEDIUM_BLOCK), (16383, 16384));
+        assert_eq!(relay_sizes(false, SMALL_BLOCK), (SMALL_BLOCK, SMALL_BLOCK));
         assert!(maximum <= 46 * 1024 * 1024);
     }
 

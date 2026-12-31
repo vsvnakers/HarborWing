@@ -45,6 +45,23 @@ struct Job {
 async fn worker(mut rx: tokio::sync::mpsc::Receiver<Job>) {
     while let Some(first) = rx.recv().await {
         let mut jobs = vec![first];
+        // On Windows an owner lookup snapshots a whole socket table. Coalesce
+        // monitoring bursts, but dispatch a routing query as soon as it arrives.
+        #[cfg(windows)]
+        if jobs[0].done.is_none() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
+            while jobs.len() < 128 {
+                let Ok(Some(job)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
+                    break;
+                };
+                let required = job.done.is_some();
+                jobs.push(job);
+                if required {
+                    break;
+                }
+            }
+        }
+        #[cfg(not(windows))]
         tokio::task::yield_now().await;
         while jobs.len() < 128 {
             let Ok(job) = rx.try_recv() else { break };
