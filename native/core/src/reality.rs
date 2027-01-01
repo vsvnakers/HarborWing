@@ -1463,6 +1463,9 @@ impl AsyncRead for VisionStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             if this.rpending_pos < this.rpending.len() {
                 let rem = &this.rpending[this.rpending_pos..];
@@ -1602,7 +1605,9 @@ impl AsyncRead for VisionStream {
                 VisionReadState::Content { rem, pad_rem, cmd } => {
                     let before = buf.filled().len();
                     let want = rem.min(buf.remaining());
-                    let mut sub = buf.take(want);
+                    // A child ReadBuf does not propagate its initialized length
+                    // to the parent. Initialize only the bounded content slice.
+                    let mut sub = ReadBuf::new(buf.initialize_unfilled_to(want));
                     match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1822,6 +1827,42 @@ mod tests {
             assert_eq!(&plain[..4], &[1, 8, 2, 0]);
             assert_eq!(&plain[4..8], &ts.to_be_bytes());
             assert_eq!(&plain[8..16], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+    }
+
+    #[test]
+    fn vision_content_reads_into_uninitialized_capacity() {
+        let suite = Suite::Aes128GcmSha256;
+        let uuid = [7; 16];
+        let mut plain_buf = vec![0, 0];
+        plain_buf.extend_from_slice(&uuid);
+        plain_buf.extend_from_slice(&[CMD_PADDING_END, 0, 3, 0, 1, 1, 2, 3, 0, 4]);
+        let inner = RealityStream {
+            inner: Box::new(tokio::io::empty()),
+            suite,
+            read_cipher: TrafficCipher::from_traffic_secret(suite, &[1; 32]).unwrap(),
+            write_cipher: TrafficCipher::from_traffic_secret(suite, &[2; 32]).unwrap(),
+            server_app_secret: vec![1; 32],
+            client_app_secret: vec![2; 32],
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            plain_buf,
+            plain_pos: 0,
+            read_eof: true,
+            direct_read: false,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            direct_write: false,
+        };
+        let mut vision = VisionStream::new(inner, uuid, Vec::new());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut storage = [std::mem::MaybeUninit::uninit(); 8];
+        let mut buf = ReadBuf::uninit(&mut storage);
+        buf.put_slice(&[9]);
+        for expected in [&[9, 1, 2, 3][..], &[9, 1, 2, 3, 4]] {
+            let result = Pin::new(&mut vision).poll_read(&mut cx, &mut buf);
+            assert!(matches!(result, Poll::Ready(Ok(()))));
+            assert_eq!(buf.filled(), expected);
         }
     }
 
