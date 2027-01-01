@@ -893,10 +893,87 @@ impl AsyncUdpSocket for Hy2UdpSocket {
 // Hysteria2 Session & Connection Pool
 // ---------------------------------------------------------------------------
 
+const FRAGMENT_TTL: Duration = Duration::from_secs(5);
+type Fragments = HashMap<(u32, u16), ReassemblyEntry>;
+
 struct ReassemblyEntry {
+    created: Instant,
     frag_count: u8,
     received: u8,
     parts: Vec<Option<Vec<u8>>>,
+}
+
+fn assemble(
+    map: &mut Fragments, key: (u32, u16), fid: u8, count: u8, payload: &[u8], now: Instant,
+) -> Option<Vec<u8>> {
+    if fid >= count {
+        return None;
+    }
+    if count == 1 {
+        return Some(payload.to_vec());
+    }
+    // Reject expired pieces even below capacity, including reused packet IDs.
+    if map.get(&key).is_some_and(|v| now.duration_since(v.created) >= FRAGMENT_TTL) {
+        map.remove(&key);
+    }
+    if map.len() >= MAX_REASSEMBLY_ENTRIES && !map.contains_key(&key) {
+        map.retain(|_, v| now.duration_since(v.created) < FRAGMENT_TTL);
+        if map.len() >= MAX_REASSEMBLY_ENTRIES {
+            let oldest = *map.iter().min_by_key(|(_, v)| v.created)?.0;
+            map.remove(&oldest);
+        }
+    }
+    let entry = map.entry(key).or_insert_with(|| ReassemblyEntry {
+        created: now,
+        frag_count: count,
+        received: 0,
+        parts: vec![None; count as usize],
+    });
+    if entry.frag_count != count {
+        map.remove(&key);
+        return None;
+    }
+    if entry.parts[fid as usize].is_none() {
+        entry.parts[fid as usize] = Some(payload.to_vec());
+        entry.received += 1;
+    }
+    if entry.received != count {
+        return None;
+    }
+    let parts = map.remove(&key)?.parts;
+    let mut full = Vec::with_capacity(parts.iter().flatten().map(Vec::len).sum());
+    for part in parts.into_iter().flatten() {
+        full.extend_from_slice(&part);
+    }
+    Some(full)
+}
+
+type UdpSender = Arc<mpsc::Sender<Vec<u8>>>;
+type UdpSessions = StdMutex<HashMap<u32, UdpSender>>;
+const SENDER_SLOTS: usize = if crate::LOW_MEMORY { 64 } else { 1024 };
+
+// Sequential session IDs map to distinct slots until wrap. Weak references
+// release channel storage as soon as the registry drops its sender.
+#[derive(Default)]
+struct UdpSenders(Vec<(u32, std::sync::Weak<mpsc::Sender<Vec<u8>>>)>);
+
+impl UdpSenders {
+    fn get(&mut self, sessions: &UdpSessions, sid: u32) -> Option<UdpSender> {
+        let index = sid as usize % SENDER_SLOTS;
+        if let Some((id, sender)) = self.0.get(index) {
+            if *id == sid {
+                if let Some(tx) = sender.upgrade() {
+                    return Some(tx);
+                }
+            }
+        }
+        let tx = sessions.lock().unwrap().get(&sid)?.clone();
+        if self.0.len() <= index {
+            self.0.resize_with(index + 1, Default::default);
+        }
+        self.0[index] = (sid, Arc::downgrade(&tx));
+        Some(tx)
+    }
 }
 
 pub struct Hy2Session {
@@ -906,7 +983,7 @@ pub struct Hy2Session {
     _h3_sender: AsyncMutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
     udp_enabled: bool,
     next_udp_sid: AtomicU32,
-    udp_sessions: Arc<StdMutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
+    udp_sessions: Arc<UdpSessions>,
 }
 
 // Active streams hold their own Arc. Close background QUIC tasks only when
@@ -926,53 +1003,20 @@ impl Hy2Session {
         let conn = self.conn.clone();
         let sessions = self.udp_sessions.clone();
         tokio::spawn(async move {
-            let mut reassembly: HashMap<(u32, u16), ReassemblyEntry> = HashMap::new();
+            let mut reassembly = Fragments::new();
+            let mut cache = UdpSenders::default();
             while let Ok(dgram) = conn.read_datagram().await {
                 let Ok((sid, pid, fid, fcnt, payload)) = decode_udp_datagram(&dgram) else {
                     continue;
                 };
-                if fcnt == 0 || fid >= fcnt {
-                    continue;
-                }
-                let assembled = if fcnt == 1 {
-                    payload.to_vec()
-                } else {
-                    if reassembly.len() >= MAX_REASSEMBLY_ENTRIES
-                        && !reassembly.contains_key(&(sid, pid))
-                    {
-                        reassembly.clear();
+                let Some(tx) = cache.get(&sessions, sid) else { continue };
+                if fcnt == 1 && fid == 0 {
+                    if let Ok(permit) = tx.try_reserve() {
+                        permit.send(payload.to_vec());
                     }
-                    let entry = reassembly.entry((sid, pid)).or_insert_with(|| ReassemblyEntry {
-                        frag_count: fcnt,
-                        received: 0,
-                        parts: vec![None; fcnt as usize],
-                    });
-                    if entry.frag_count != fcnt {
-                        reassembly.remove(&(sid, pid));
-                        continue;
-                    }
-                    if entry.parts[fid as usize].is_none() {
-                        entry.parts[fid as usize] = Some(payload.to_vec());
-                        entry.received += 1;
-                    }
-                    if entry.received < entry.frag_count {
-                        continue;
-                    }
-                    let entry = reassembly.remove(&(sid, pid)).unwrap();
-                    let total: usize = entry
-                        .parts
-                        .iter()
-                        .map(|p| p.as_ref().map(|v| v.len()).unwrap_or(0))
-                        .sum();
-                    let mut full = Vec::with_capacity(total);
-                    for p in entry.parts.into_iter().flatten() {
-                        full.extend_from_slice(&p);
-                    }
-                    full
-                };
-
-                let tx = sessions.lock().unwrap().get(&sid).cloned();
-                if let Some(tx) = tx {
+                } else if let Some(assembled) = assemble(
+                    &mut reassembly, (sid, pid), fid, fcnt, payload, Instant::now(),
+                ) {
                     let _ = tx.try_send(assembled);
                 }
             }
@@ -1004,7 +1048,7 @@ impl Hy2Pool {
             .lock()
             .unwrap()
             .entry(node_idx)
-            .or_insert_with(|| Arc::default())
+            .or_default()
             .clone()
     }
 
@@ -1243,7 +1287,7 @@ async fn connect_address(n: &Value, host: &str, if_index: u32, server_addr: Sock
     // HTTP/3 Authentication: POST https://hysteria/auth -> expect status 233
     let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     // Authentication may still lose an address race or be cancelled by the dial
     // budget. Tie the driver to that attempt until a session takes ownership.
@@ -1266,15 +1310,15 @@ async fn connect_address(n: &Value, host: &str, if_index: u32, server_addr: Sock
     let mut req_stream = send_req
         .send_request(req)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     req_stream
         .finish()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let resp = req_stream
         .recv_response()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     if resp.status().as_u16() != 233 {
         conn.close(VarInt::from_u32(0), b"auth failed");
@@ -1696,7 +1740,7 @@ pub async fn dial_udp(c: &Config, node_idx: usize, n: &Value, d: &Endpoint) -> i
         sid = session.next_udp_sid.fetch_add(1, Ordering::Relaxed);
     }
     let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
-    session.udp_sessions.lock().unwrap().insert(sid, tx);
+    session.udp_sessions.lock().unwrap().insert(sid, Arc::new(tx));
     Ok(Hy2Udp {
         session,
         session_id: sid,
@@ -1763,6 +1807,49 @@ mod tests {
     }
 
     #[test]
+    fn fragment_pressure_preserves_fresh_packets_and_expires_reused_ids() {
+        let mut map = Fragments::new();
+        let start = Instant::now();
+        for id in 0..32 {
+            let now = start + Duration::from_millis(id as u64);
+            assert!(assemble(&mut map, (1, id), 0, 2, b"a", now).is_none());
+        }
+        let now = start + FRAGMENT_TTL;
+        assert!(assemble(&mut map, (1, 32), 0, 2, b"x", now).is_none());
+        assert_eq!(map.len(), 32);
+        assert!(!map.contains_key(&(1, 0)));
+        assert!(assemble(&mut map, (1, 33), 0, 2, b"x", now).is_none());
+        assert!(!map.contains_key(&(1, 1)));
+        assert_eq!(assemble(&mut map, (1, 2), 1, 2, b"b", now).unwrap(), b"ab");
+        let later = now + FRAGMENT_TTL;
+        assert!(assemble(&mut map, (1, 32), 1, 2, b"y", later).is_none());
+        assert!(assemble(&mut map, (1, 32), 1, 2, b"y", later).is_none());
+        assert_eq!(assemble(&mut map, (1, 32), 0, 2, b"z", later).unwrap(), b"zy");
+        assert!(assemble(&mut map, (1, 32), 1, 1, b"d", later).is_none());
+    }
+
+    #[test]
+    fn dispatcher_cache_handles_collision_and_closed_receiver() {
+        let sessions = UdpSessions::default();
+        let mut cache = UdpSenders::default();
+        let (a, rx) = mpsc::channel(1);
+        let (b, mut other) = mpsc::channel(1);
+        let collision = 1 + SENDER_SLOTS as u32;
+        sessions.lock().unwrap().insert(1, Arc::new(a));
+        sessions.lock().unwrap().insert(collision, Arc::new(b.clone()));
+        assert!(cache.get(&sessions, 1).is_some());
+        cache.get(&sessions, collision).unwrap().try_send(vec![17]).unwrap();
+        assert_eq!(other.try_recv().unwrap(), [17]);
+        assert!(cache.get(&sessions, 1).is_some());
+        sessions.lock().unwrap().remove(&1);
+        assert!(cache.get(&sessions, 1).is_none());
+        drop(rx);
+        sessions.lock().unwrap().insert(1, Arc::new(b));
+        cache.get(&sessions, 1).unwrap().try_send(vec![1]).unwrap();
+        assert_eq!(other.try_recv().unwrap(), [1]);
+    }
+
+    #[test]
     fn udp_datagram_codec_roundtrip() {
         let pkt = encode_udp_datagram(42, 7, 1, 2, "127.0.0.1:5353", b"dns-payload").unwrap();
         let (sid, pid, fid, fcnt, payload) = decode_udp_datagram(&pkt).unwrap();
@@ -1816,10 +1903,10 @@ mod tests {
 
         // Send 2 same-size packets (100B), then a larger packet (140B) which must go to pending,
         // and a shorter tail packet (30B) after it.
-        sender.send_to(&vec![0xAA; 100], recv_addr).await.unwrap();
-        sender.send_to(&vec![0xBB; 100], recv_addr).await.unwrap();
-        sender.send_to(&vec![0xCC; 140], recv_addr).await.unwrap();
-        sender.send_to(&vec![0xDD; 30], recv_addr).await.unwrap();
+        sender.send_to(&[0xAA; 100], recv_addr).await.unwrap();
+        sender.send_to(&[0xBB; 100], recv_addr).await.unwrap();
+        sender.send_to(&[0xCC; 140], recv_addr).await.unwrap();
+        sender.send_to(&[0xDD; 30], recv_addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let mut backing = vec![0u8; 4096];

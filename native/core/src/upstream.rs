@@ -13,7 +13,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::{atomic::Ordering::Relaxed, Arc, OnceLock},
+    sync::{atomic::Ordering::Relaxed, Arc, OnceLock, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -45,19 +45,27 @@ pub fn configure_tcp(stream: &TcpStream) {
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
-fn root_store() -> RootCertStore {
-    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+fn root_store() -> Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        Arc::new(RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()))
+    }).clone()
 }
 
 pub fn parse_sha256_fingerprint(raw: &str) -> io::Result<[u8; 32]> {
-    let cleaned: String = raw
-        .trim()
+    let raw = raw.trim();
+    let value = raw
         .strip_prefix("sha256/")
-        .or_else(|| raw.trim().strip_prefix("SHA256:"))
-        .unwrap_or(raw.trim())
-        .chars()
-        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
-        .collect();
+        .or_else(|| raw.strip_prefix("SHA256:"))
+        .unwrap_or(raw);
+    // Already normalized fingerprints are common on repeated dials.
+    let storage: String;
+    let cleaned = if value.contains([':', '-', ' ', '\t']) {
+        storage = value.chars().filter(|c| !matches!(c, ':' | '-' | ' ' | '\t')).collect();
+        storage.as_str()
+    } else {
+        value
+    };
     if cleaned.len() == 64 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
         for (i, pair) in cleaned.as_bytes().chunks_exact(2).enumerate() {
@@ -68,10 +76,10 @@ pub fn parse_sha256_fingerprint(raw: &str) -> io::Result<[u8; 32]> {
         return Ok(out);
     }
     let decoded = STANDARD
-        .decode(&cleaned)
-        .or_else(|_| STANDARD_NO_PAD.decode(&cleaned))
-        .or_else(|_| URL_SAFE.decode(&cleaned))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(&cleaned))
+        .decode(cleaned)
+        .or_else(|_| STANDARD_NO_PAD.decode(cleaned))
+        .or_else(|_| URL_SAFE.decode(cleaned))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(cleaned))
         .map_err(|_| bad())?;
     if decoded.len() != 32 {
         return Err(bad());
@@ -145,8 +153,12 @@ pub fn build_tls_client_config(
     alpn: Option<&[Vec<u8>]>,
     fingerprint: Option<&str>,
 ) -> io::Result<ClientConfig> {
-    let mut cfg = if let Some(fp) = fingerprint.filter(|s| !s.is_empty()) {
-        let expected = parse_sha256_fingerprint(fp)?;
+    let pin = fingerprint.filter(|s| !s.is_empty()).map(parse_sha256_fingerprint).transpose()?;
+    Ok(tls_config(alpn.unwrap_or_default(), pin))
+}
+
+fn tls_config(alpn: &[Vec<u8>], pin: Option<[u8; 32]>) -> ClientConfig {
+    let mut cfg = if let Some(expected) = pin {
         ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { expected }))
@@ -157,21 +169,39 @@ pub fn build_tls_client_config(
             .with_no_client_auth()
     };
     cfg.resumption = Resumption::in_memory_sessions(256);
-    if let Some(protos) = alpn.filter(|p| !p.is_empty()) {
-        cfg.alpn_protocols = protos.to_vec();
-    }
-    Ok(cfg)
+    cfg.alpn_protocols = alpn.to_vec();
+    cfg
 }
 
-fn default_tls_connector() -> &'static TlsConnector {
-    static TLS: OnceLock<TlsConnector> = OnceLock::new();
-    TLS.get_or_init(|| {
-        let mut cfg = ClientConfig::builder()
-            .with_root_certificates(root_store())
-            .with_no_client_auth();
-        cfg.resumption = Resumption::in_memory_sessions(256);
-        TlsConnector::from(Arc::new(cfg))
-    })
+// rustls partitions tickets by server name. Keep disjoint session stores for
+// different trust policies and ordered ALPN lists, even for the same server.
+const TLS_CACHE_LIMIT: usize = 32;
+type TlsEntry = (Option<[u8; 32]>, Arc<ClientConfig>);
+
+fn cached_tls_config(alpn: &[Vec<u8>], fingerprint: Option<&str>) -> io::Result<Arc<ClientConfig>> {
+    static DEFAULT: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static CACHE: RwLock<Vec<TlsEntry>> = RwLock::new(Vec::new());
+    let pin = fingerprint.filter(|s| !s.is_empty()).map(parse_sha256_fingerprint).transpose()?;
+    if alpn.is_empty() && pin.is_none() {
+        return Ok(DEFAULT.get_or_init(|| Arc::new(tls_config(&[], None))).clone());
+    }
+    let find = |entries: &[TlsEntry]| {
+        entries.iter().find(|(key, cfg)| *key == pin && cfg.alpn_protocols == alpn)
+            .map(|(_, cfg)| cfg.clone())
+    };
+    if let Some(hit) = find(&CACHE.read().unwrap()) {
+        return Ok(hit);
+    }
+    let mut cache = CACHE.write().unwrap();
+    if let Some(hit) = find(&cache) {
+        return Ok(hit);
+    }
+    let cfg = Arc::new(tls_config(alpn, pin));
+    if cache.len() == TLS_CACHE_LIMIT {
+        cache.remove(0);
+    }
+    cache.push((pin, cfg.clone()));
+    Ok(cfg)
 }
 
 pub async fn tls(stream: Pipe, name: &str) -> io::Result<Pipe> {
@@ -189,11 +219,7 @@ pub async fn tls_alpn_pinned(
     fingerprint: Option<&str>,
 ) -> io::Result<Pipe> {
     let server_name = ServerName::try_from(name.to_owned()).map_err(|_| bad())?;
-    let connector = if alpn.is_some_and(|p| !p.is_empty()) || fingerprint.is_some_and(|f| !f.is_empty()) {
-        TlsConnector::from(Arc::new(build_tls_client_config(alpn, fingerprint)?))
-    } else {
-        default_tls_connector().clone()
-    };
+    let connector = TlsConnector::from(cached_tls_config(alpn.unwrap_or_default(), fingerprint)?);
     Ok(Box::new(connector.connect(server_name, stream).await?))
 }
 
@@ -686,4 +712,24 @@ fn port_collision_retry_is_bounded_and_preserves_refusals() {
         assert_eq!(error.kind(), kind);
         assert_eq!(calls, expected);
     }
+}
+
+#[test]
+fn tls_sessions_are_scoped_to_ordered_alpn_and_trust_policy() {
+    assert!(Arc::ptr_eq(&root_store(), &root_store()));
+    let mut protocols = [b"h2".to_vec(), b"http/1.1".to_vec()];
+    let pin = "ab".repeat(32);
+    let get = |p: &[Vec<u8>], fp: Option<&str>| cached_tls_config(p, fp).unwrap();
+    let plain = get(&protocols, None);
+    let pinned = get(&protocols, Some(&pin));
+    assert!(Arc::ptr_eq(&get(&[], None), &get(&[], Some(""))));
+    assert!(Arc::ptr_eq(&get(&[], Some(&pin)), &get(&[], Some(&pin))));
+    assert!(!Arc::ptr_eq(&pinned, &get(&[], Some(&pin))));
+    assert!(Arc::ptr_eq(&plain, &get(&protocols, None)));
+    assert!(Arc::ptr_eq(&pinned, &get(&protocols, Some(&pin.to_uppercase()))));
+    assert!(!Arc::ptr_eq(&plain, &pinned));
+    assert!(!Arc::ptr_eq(&pinned, &get(&protocols, Some(&"cd".repeat(32)))));
+    assert!(cached_tls_config(&protocols, Some("invalid")).is_err());
+    protocols.reverse();
+    assert!(!Arc::ptr_eq(&pinned, &get(&protocols, Some(&pin))));
 }

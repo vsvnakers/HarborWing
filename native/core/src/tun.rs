@@ -10,7 +10,7 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpBuffer},
     time::Instant as SmolInstant,
-    wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address},
+    wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,9 +31,19 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_TUN_TCP: usize = if crate::LOW_MEMORY { 64 } else { 512 };
-const MAX_TUN_UDP: usize = if crate::LOW_MEMORY { 48 } else { 256 };
-const TCP_SOCK_BUF: usize = if crate::LOW_MEMORY { 16384 } else { 65536 };
+const MAX_TUN_TCP: usize = if crate::LOW_MEMORY { 64 } else { 1024 };
+const MAX_TUN_UDP: usize = if crate::LOW_MEMORY { 48 } else { 1024 };
+
+// Pick both windows at listen time, before TCP negotiates window scaling.
+// Existing sockets keep their initial buffers across changes in load.
+fn tcp_buffer_size(active: usize) -> usize {
+    match active {
+        _ if crate::LOW_MEMORY => 16384,
+        0..64 => 65536,
+        64..512 => 32768,
+        _ => 16384,
+    }
+}
 const BRIDGE_DEPTH: usize = if crate::LOW_MEMORY { 4 } else { 32 };
 const READ_CHUNK: usize = if crate::LOW_MEMORY { 8192 } else { 16384 };
 const WRITE_CHUNK: usize = if crate::LOW_MEMORY { 8192 } else { 32768 };
@@ -254,17 +264,21 @@ fn build_ip_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<
 
 /// Virtual IPv4 device bridging raw packet queues into `smoltcp`.
 struct VirtualDevice {
-    rx: VecDeque<Vec<u8>>,
+    rx: VecDeque<(usize, Vec<u8>)>,
     tx: VecDeque<Vec<u8>>,
     mtu: usize,
+    dns_name: Endpoint,
+    udp_batch: usize,
 }
 
 impl VirtualDevice {
     fn new(mtu: usize) -> Self {
         Self {
-            rx: VecDeque::with_capacity(256),
+            rx: VecDeque::with_capacity(40),
             tx: VecDeque::with_capacity(256),
             mtu,
+            udp_batch: 0,
+            dns_name: Endpoint { host: String::with_capacity(253), port: 53 },
         }
     }
 }
@@ -303,7 +317,7 @@ impl Device for VirtualDevice {
         Self: 'a;
 
     fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx.pop_front()?;
+        let (_, pkt) = self.rx.pop_front()?;
         Some((VecRxToken(pkt), VecTxToken(&mut self.tx)))
     }
 
@@ -345,7 +359,6 @@ impl AsyncRead for TunTcpStream {
                 this.read_buf = Vec::new();
                 this.read_pos = 0;
             }
-            let _ = this.wake.try_send(());
             return Poll::Ready(Ok(()));
         }
         match this.rx.poll_recv(cx) {
@@ -358,7 +371,12 @@ impl AsyncRead for TunTcpStream {
                     this.read_buf = chunk;
                     this.read_pos = n;
                 }
-                let _ = this.wake.try_send(());
+                // Only a full queue can leave unread bytes parked in smoltcp.
+                // After freeing a slot, the sole receiver sees capacity <= 1
+                // in that case, even if the producer has already refilled it.
+                if this.rx.capacity() <= 1 {
+                    let _ = this.wake.try_send(());
+                }
                 Poll::Ready(Ok(()))
             }
         }
@@ -391,7 +409,7 @@ impl AsyncWrite for TunTcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let _ = self.wake.try_send(());
+        // poll_write publishes every chunk immediately.
         Poll::Ready(Ok(()))
     }
 
@@ -406,7 +424,27 @@ impl AsyncWrite for TunTcpStream {
     }
 }
 
+// smoltcp matches incoming segments by linearly searching a SocketSet.
+// Keep one interface and one ordered ingress queue, but limit the search
+// to the same set for every segment of a four-tuple, including retransmits.
+const TCP_SETS: usize = if crate::LOW_MEMORY { 1 } else { 16 };
+type TcpSets = [SocketSet<'static>; TCP_SETS];
+
+fn poll_tcp_egress(
+    iface: &mut Interface,
+    ts: SmolInstant,
+    device: &mut VirtualDevice,
+    sockets: &mut TcpSets,
+) -> bool {
+    let mut changed = false;
+    for set in sockets {
+        changed |= iface.poll_egress(ts, device, set) != smoltcp::iface::PollResult::None;
+    }
+    changed
+}
+
 struct TcpBridge {
+    set: usize,
     handle: SocketHandle,
     to_app: mpsc::Sender<Vec<u8>>,
     from_app: mpsc::Receiver<Vec<u8>>,
@@ -417,8 +455,19 @@ struct TcpBridge {
 }
 
 struct UdpNatEntry {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<UdpPayload>,
     last_used: Instant,
+}
+
+struct UdpPayload {
+    frame: Vec<u8>,
+    offset: usize,
+}
+
+impl UdpPayload {
+    fn bytes(&self) -> &[u8] {
+        &self.frame[self.offset..]
+    }
 }
 
 fn tun_route(
@@ -528,7 +577,7 @@ async fn handle_tun_udp(
     dst: SocketAddr,
     c: Arc<Config>,
     stats: Arc<Stats>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<UdpPayload>,
     tx_out: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
     let mut d = Endpoint::new(&dst.ip().to_string(), dst.port())?;
@@ -568,20 +617,20 @@ async fn handle_tun_udp(
     }
     let _guard = Guard(stats.clone(), id);
 
-    let mut buf = vec![0u8; 65536];
+    let mut buf = Vec::new();
     let idle = tokio::time::sleep(Duration::from_secs(UDP_IDLE_SECS));
     tokio::pin!(idle);
     loop {
-        let size = {
-            let received = socket.recv(&mut buf);
+        let (size, reply) = {
+            let received = receive_udp(&socket, &mut buf, dst, src);
             tokio::pin!(received);
             loop {
                 tokio::select! {
                     pkt = rx.recv() => {
                         let Some(pkt) = pkt else { return Ok(()) };
-                        socket.send(&pkt).await?;
-                        stats.total.up.fetch_add(pkt.len() as u64, Relaxed);
-                        traffic.up.fetch_add(pkt.len() as u64, Relaxed);
+                        socket.send(pkt.bytes()).await?;
+                        stats.total.up.fetch_add(pkt.bytes().len() as u64, Relaxed);
+                        traffic.up.fetch_add(pkt.bytes().len() as u64, Relaxed);
                         idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(UDP_IDLE_SECS));
                     }
                     sz = &mut received => {
@@ -595,10 +644,40 @@ async fn handle_tun_udp(
         plan.delivered(&c, &d);
         stats.total.down.fetch_add(size as u64, Relaxed);
         traffic.down.fetch_add(size as u64, Relaxed);
-        if let Some(ip_pkt) = build_ip_udp(dst, src, &buf[..size]) {
-            let _ = tx_out.send(ip_pkt).await;
+        if let Some(ip_pkt) = reply {
+            if tx_out.send(ip_pkt).await.is_err() {
+                break;
+            }
         }
     }
+    Ok(())
+}
+
+async fn receive_udp(
+    socket: &crate::tunnel::Datagram,
+    buf: &mut Vec<u8>,
+    from: SocketAddr,
+    to: SocketAddr,
+) -> io::Result<(usize, Option<Vec<u8>>)> {
+    // Direct sockets need storage only during the nonblocking receive. Never
+    // hold thread-local storage while waiting for readiness or output capacity.
+    if let crate::tunnel::Datagram::Direct(udp) = socket {
+        thread_local! {
+            static DATA: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 65536]);
+        }
+        return std::future::poll_fn(|cx| {
+            DATA.with_borrow_mut(|data| {
+                let mut read = ReadBuf::new(data);
+                std::task::ready!(udp.poll_recv(cx, &mut read))?;
+                let payload = read.filled();
+                Poll::Ready(Ok((payload.len(), build_ip_udp(from, to, payload))))
+            })
+        }).await;
+    }
+    // Framed transports may hold partial data across awaits.
+    buf.resize(65536, 0);
+    let n = socket.recv(buf).await?;
+    Ok((n, build_ip_udp(from, to, &buf[..n])))
 }
 
 /// Core L3 dual-stack (IPv4 + IPv6) packet loop connecting an abstract raw-IP packet pair to the proxy pipeline.
@@ -623,82 +702,124 @@ pub async fn run_stack(
     );
     iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(tun_ip)), 30));
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(tun_ip), 30));
         let _ = addrs.push(IpCidr::new(
-            IpAddress::Ipv6(Ipv6Address::from(tun_ip6)),
+            IpAddress::Ipv6(tun_ip6),
             126,
         ));
     });
     let _ = iface
         .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::from(tun_ip));
+        .add_default_ipv4_route(tun_ip);
     let _ = iface
         .routes_mut()
-        .add_default_ipv6_route(Ipv6Address::from(tun_ip6));
+        .add_default_ipv6_route(tun_ip6);
 
-    let mut sockets = SocketSet::new(Vec::new());
+    let mut sockets: TcpSets = std::array::from_fn(|_| SocketSet::new(Vec::new()));
     let mut tcp_flows: HashMap<(SocketAddr, SocketAddr), TcpBridge> = HashMap::new();
     let mut udp_flows: HashMap<(SocketAddr, SocketAddr), UdpNatEntry> = HashMap::new();
     let mut tasks = JoinSet::new();
-    let (wake_tx, mut wake_rx) = mpsc::channel::<()>(64);
+    // Each pump drains every ready bridge. One pending wake covers the batch.
+    let (wake_tx, mut wake_rx) = mpsc::channel::<()>(1);
 
-    let mut tick = tokio::time::interval(Duration::from_millis(5));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
+    let mut next_poll: Option<Instant> = None;
+    let mut incoming = Vec::with_capacity(33);
+    'stack: loop {
+        device.udp_batch = 0;
+        let mut pump = false;
         tokio::select! {
-            pkt = rx_in.recv() => {
-                let Some(pkt) = pkt else { break };
-                dispatch_packet(
-                    pkt,
-                    &mut device,
-                    &mut sockets,
-                    &mut tcp_flows,
-                    &mut udp_flows,
-                    &mut tasks,
-                    &wake_tx,
-                    &tx_out,
-                    &c,
-                    &stats,
-                    dns_hijack,
-                );
-                // Drain any additional immediately queued packets in batch
-                for _ in 0..32 {
-                    match rx_in.try_recv() {
-                        Ok(more) => dispatch_packet(
-                            more,
-                            &mut device,
-                            &mut sockets,
-                            &mut tcp_flows,
-                            &mut udp_flows,
-                            &mut tasks,
-                            &wake_tx,
-                            &tx_out,
-                            &c,
-                            &stats,
-                            dns_hijack,
-                        ),
-                        Err(_) => break,
-                    }
+            n = async {
+                if tcp_flows.is_empty() {
+                    rx_in.recv_many(&mut incoming, 33).await
+                } else if let Some(pkt) = rx_in.recv().await {
+                    // Release TCP input slots progressively as the stack
+                    // dispatches each segment, including under backpressure.
+                    incoming.push(pkt);
+                    1
+                } else {
+                    0
+                }
+            } => {
+                if n == 0 { break; }
+                // Small UDP bursts should reach the workers promptly. For large
+                // tables amortize the following scan over any new arrivals too.
+                let extra = if tcp_flows.is_empty() && udp_flows.len() <= 64 {
+                    0
+                } else {
+                    33 - n
+                };
+                let more = std::iter::from_fn(|| rx_in.try_recv().ok()).take(extra);
+                for pkt in incoming.drain(..).chain(more) {
+                    dispatch_packet(
+                        pkt, &mut device, &mut sockets, &mut tcp_flows, &mut udp_flows,
+                        &mut tasks, &wake_tx, &tx_out, &c, &stats, dns_hijack,
+                    );
                 }
             }
-            _ = wake_rx.recv() => {}
-            _ = tick.tick(), if !tcp_flows.is_empty() || !device.tx.is_empty() => {}
+            _ = wake_rx.recv() => pump = true,
+            _ = async {
+                match next_poll {
+                    Some(at) if at <= Instant::now() => tokio::task::yield_now().await,
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => pump = true,
+            _ = tx_out.closed() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {
-                udp_flows.retain(|_, f| !f.tx.is_closed());
+                // A dropped bridge can signal EOF without writing again.
+                pump = !tcp_flows.is_empty();
+                for _ in 0..32 {
+                    if tasks.try_join_next().is_none() { break; }
+                }
             }
         }
 
-        // Pump smoltcp state machine and bridge TCP sockets <-> Tokio tasks
-        let ts = now_smol();
-        iface.poll(ts, &mut device, &mut sockets);
-        pump_tcp_bridges(&mut sockets, &mut tcp_flows);
-        iface.poll(now_smol(), &mut device, &mut sockets);
-
-        while let Some(out_pkt) = device.tx.pop_front() {
-            if tx_out.try_send(out_pkt).is_err() {
-                break;
+        // UDP and ICMP bypass smoltcp. Keep the absolute TCP deadline even
+        // during a continuous burst of unrelated packets.
+        if pump || !device.rx.is_empty() || next_poll.is_some_and(|at| at <= Instant::now()) {
+            let ts = now_smol();
+            while let Some(&(set, _)) = device.rx.front() {
+                iface.poll_ingress_single(ts, &mut device, &mut sockets[set]);
             }
+            poll_tcp_egress(&mut iface, ts, &mut device, &mut sockets);
+            let (reap_at, streaming) = pump_tcp_bridges(&mut sockets, &mut tcp_flows);
+            // Each egress pass can emit only one segment per socket. A short
+            // burst amortizes bridge scans without starving ingress or timers.
+            poll_tcp_egress(&mut iface, now_smol(), &mut device, &mut sockets);
+            if streaming {
+                for _ in 1..8 {
+                    if device.tx.len() >= 32
+                        || !poll_tcp_egress(&mut iface, now_smol(), &mut device, &mut sockets)
+                    {
+                        break;
+                    }
+                }
+            }
+            let now = Instant::now();
+            let ts = now_smol();
+            next_poll = sockets.iter_mut().filter_map(|set| iface.poll_delay(ts, set)).min()
+                .map(|d| now + Duration::from_micros(d.total_micros()))
+                .into_iter().chain(reap_at).min();
+        }
+
+        // On saturation keep the head packet and wait for writer capacity.
+        while let Some(out_pkt) = device.tx.pop_front() {
+            match tx_out.try_send(out_pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                    if tx_out.send(pkt).await.is_err() {
+                        break 'stack;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break 'stack,
+            }
+        }
+        // Let a small set of UDP workers drain before dispatching more input.
+        // Large flow tables and concurrent TCP need uninterrupted polling.
+        if device.udp_batch >= 16 && udp_flows.len() <= 64 && tcp_flows.is_empty()
+            && !rx_in.is_empty() && cfg!(windows) && !crate::LOW_MEMORY
+        {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -709,7 +830,8 @@ pub async fn run_stack(
 fn dispatch_udp(
     src: SocketAddr,
     dst: SocketAddr,
-    payload: Vec<u8>,
+    payload: UdpPayload,
+    device: &mut VirtualDevice,
     udp_flows: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
     tasks: &mut JoinSet<()>,
     tx_out: &mpsc::Sender<Vec<u8>>,
@@ -718,10 +840,17 @@ fn dispatch_udp(
     dns_hijack: bool,
 ) {
     if dns_hijack && dst.port() == 53 {
+        let mut scratch = [0; 287];
+        if let Some(resp) = dns::local_reply(c, payload.bytes(), &mut device.dns_name, &mut scratch) {
+            if let Some(pkt) = build_ip_udp(dst, src, resp) {
+                device.tx.push_back(pkt);
+            }
+            return;
+        }
         let c = c.clone();
         let tx_out = tx_out.clone();
         tasks.spawn(async move {
-            if let Ok(resp) = dns::answer_packet(&c, &payload).await {
+            if let Ok(resp) = dns::answer_packet(&c, payload.bytes()).await {
                 if let Some(ip_pkt) = build_ip_udp(dst, src, &resp) {
                     let _ = tx_out.send(ip_pkt).await;
                 }
@@ -729,36 +858,38 @@ fn dispatch_udp(
         });
         return;
     }
+    device.udp_batch += 1;
     let key = (src, dst);
     let now = Instant::now();
-    let need_new = udp_flows
-        .get(&key)
-        .map(|e| e.tx.is_closed())
-        .unwrap_or(true);
-    if need_new {
+    if let Some(entry) = udp_flows.get_mut(&key).filter(|e| !e.tx.is_closed()) {
+        entry.last_used = now;
+        if entry.tx.try_send(payload).is_err() {
+            stats.udp_drops.fetch_add(1, Relaxed);
+        }
+        return;
+    }
+    if udp_flows.len() >= MAX_TUN_UDP {
         udp_flows.retain(|_, f| !f.tx.is_closed());
         if udp_flows.len() >= MAX_TUN_UDP {
-            if let Some(oldest) = udp_flows
-                .iter()
+            if let Some(oldest) = udp_flows.iter()
                 .min_by_key(|(_, f)| f.last_used)
                 .map(|(k, _)| *k)
             {
                 udp_flows.remove(&oldest);
             }
         }
-        let (tx, rx) = mpsc::channel(UDP_DEPTH);
-        let (c, stats, tx_out) = (c.clone(), stats.clone(), tx_out.clone());
-        tasks.spawn(async move {
-            let _ = handle_tun_udp(key.0, key.1, c, stats, rx, tx_out).await;
-        });
-        udp_flows.insert(key, UdpNatEntry { tx, last_used: now });
     }
-    if let Some(entry) = udp_flows.get_mut(&key) {
-        entry.last_used = now;
-        if entry.tx.try_send(payload).is_err() {
-            stats.udp_drops.fetch_add(1, Relaxed);
-        }
+    let (tx, rx) = mpsc::channel(UDP_DEPTH);
+    // Publish the first datagram before spawning the sole receiver.
+    if tx.try_send(payload).is_err() {
+        stats.udp_drops.fetch_add(1, Relaxed);
+        return;
     }
+    let (c, stats, tx_out) = (c.clone(), stats.clone(), tx_out.clone());
+    tasks.spawn(async move {
+        let _ = handle_tun_udp(key.0, key.1, c, stats, rx, tx_out).await;
+    });
+    udp_flows.insert(key, UdpNatEntry { tx, last_used: now });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -768,7 +899,7 @@ fn dispatch_tcp(
     dst: SocketAddr,
     flags: u8,
     device: &mut VirtualDevice,
-    sockets: &mut SocketSet<'static>,
+    sockets: &mut TcpSets,
     tcp_flows: &mut HashMap<(SocketAddr, SocketAddr), TcpBridge>,
     tasks: &mut JoinSet<()>,
     wake_tx: &mpsc::Sender<()>,
@@ -777,69 +908,73 @@ fn dispatch_tcp(
     dns_hijack: bool,
 ) {
     let key = (src, dst);
+    use std::hash::BuildHasher;
+    let set = tcp_flows.hasher().hash_one(key) as usize & (TCP_SETS - 1);
     // Pure SYN (SYN=1, ACK=0) opens a new virtual smoltcp listener for this 4-tuple
-    if (flags & 0x12) == 0x02 && !tcp_flows.contains_key(&key) {
-        if tcp_flows.len() < MAX_TUN_TCP && src.port() != 0 && dst.port() != 0 {
-            let mut sock = TcpSocket::new(
-                TcpBuffer::new(vec![0u8; TCP_SOCK_BUF]),
-                TcpBuffer::new(vec![0u8; TCP_SOCK_BUF]),
-            );
-            sock.set_nagle_enabled(false);
-            sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
-            sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
-            let smol_addr = match dst.ip() {
-                IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from(v4)),
-                IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from(v6)),
+    if (flags & 0x12) == 0x02 && !tcp_flows.contains_key(&key)
+        && tcp_flows.len() < MAX_TUN_TCP && src.port() != 0 && dst.port() != 0
+    {
+        let capacity = tcp_buffer_size(tcp_flows.len());
+        let mut sock = TcpSocket::new(
+            TcpBuffer::new(vec![0u8; capacity]),
+            TcpBuffer::new(vec![0u8; capacity]),
+        );
+        sock.set_nagle_enabled(false);
+        sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+        let smol_addr = match dst.ip() {
+            IpAddr::V4(v4) => IpAddress::Ipv4(v4),
+            IpAddr::V6(v6) => IpAddress::Ipv6(v6),
+        };
+        let ep = IpListenEndpoint {
+            addr: Some(smol_addr),
+            port: dst.port(),
+        };
+        if sock.listen(ep).is_ok() {
+            let handle = sockets[set].add(sock);
+            let (to_app_tx, to_app_rx) = mpsc::channel(BRIDGE_DEPTH);
+            let (from_app_tx, from_app_rx) = mpsc::channel(BRIDGE_DEPTH);
+            let stream = TunTcpStream {
+                rx: to_app_rx,
+                tx: tokio_util::sync::PollSender::new(from_app_tx),
+                wake: wake_tx.clone(),
+                read_buf: Vec::new(),
+                read_pos: 0,
+                shutdown: false,
             };
-            let ep = IpListenEndpoint {
-                addr: Some(smol_addr),
-                port: dst.port(),
-            };
-            if sock.listen(ep).is_ok() {
-                let handle = sockets.add(sock);
-                let (to_app_tx, to_app_rx) = mpsc::channel(BRIDGE_DEPTH);
-                let (from_app_tx, from_app_rx) = mpsc::channel(BRIDGE_DEPTH);
-                let stream = TunTcpStream {
-                    rx: to_app_rx,
-                    tx: tokio_util::sync::PollSender::new(from_app_tx),
-                    wake: wake_tx.clone(),
-                    read_buf: Vec::new(),
-                    read_pos: 0,
-                    shutdown: false,
-                };
-                let (c, stats) = (c.clone(), stats.clone());
-                if dns_hijack && dst.port() == 53 {
-                    tasks.spawn(async move {
-                        let _ = handle_tun_dns_tcp(stream, c).await;
-                    });
-                } else {
-                    tasks.spawn(async move {
-                        let _ = handle_tun_tcp(stream, key.0, key.1, c, stats).await;
-                    });
-                }
-                tcp_flows.insert(
-                    key,
-                    TcpBridge {
-                        handle,
-                        to_app: to_app_tx,
-                        from_app: from_app_rx,
-                        pending_tx: Vec::new(),
-                        pending_pos: 0,
-                        app_eof: false,
-                        last_active: Instant::now(),
-                    },
-                );
+            let (c, stats) = (c.clone(), stats.clone());
+            if dns_hijack && dst.port() == 53 {
+                tasks.spawn(async move {
+                    let _ = handle_tun_dns_tcp(stream, c).await;
+                });
+            } else {
+                tasks.spawn(async move {
+                    let _ = handle_tun_tcp(stream, key.0, key.1, c, stats).await;
+                });
             }
+            tcp_flows.insert(
+                key,
+                TcpBridge {
+                    set,
+                    handle,
+                    to_app: to_app_tx,
+                    from_app: from_app_rx,
+                    pending_tx: Vec::new(),
+                    pending_pos: 0,
+                    app_eof: false,
+                    last_active: Instant::now(),
+                },
+            );
         }
     }
-    device.rx.push_back(raw_pkt);
+    device.rx.push_back((set, raw_pkt));
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_packet(
-    pkt: Vec<u8>,
+    mut pkt: Vec<u8>,
     device: &mut VirtualDevice,
-    sockets: &mut SocketSet<'static>,
+    sockets: &mut TcpSets,
     tcp_flows: &mut HashMap<(SocketAddr, SocketAddr), TcpBridge>,
     udp_flows: &mut HashMap<(SocketAddr, SocketAddr), UdpNatEntry>,
     tasks: &mut JoinSet<()>,
@@ -873,7 +1008,7 @@ fn dispatch_packet(
             match pkt[9] {
                 1 => {
                     if let Some(reply) = build_icmp_echo_reply(&pkt[..total_len]) {
-                        let _ = tx_out.try_send(reply);
+                        device.tx.push_back(reply);
                     }
                 }
                 17 => {
@@ -886,11 +1021,12 @@ fn dispatch_packet(
                     if udp_len < 8 || ihl + udp_len > total_len || src_port == 0 || dst_port == 0 {
                         return;
                     }
-                    let payload = pkt[ihl + 8..ihl + udp_len].to_vec();
+                    pkt.truncate(ihl + udp_len);
                     dispatch_udp(
                         SocketAddr::new(IpAddr::V4(src_ip), src_port),
                         SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
-                        payload,
+                        UdpPayload { frame: pkt, offset: ihl + 8 },
+                        device,
                         udp_flows,
                         tasks,
                         tx_out,
@@ -906,8 +1042,9 @@ fn dispatch_packet(
                     let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                     let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                     let flags = pkt[ihl + 13];
+                    pkt.truncate(total_len);
                     dispatch_tcp(
-                        pkt[..total_len].to_vec(),
+                        pkt,
                         SocketAddr::new(IpAddr::V4(src_ip), src_port),
                         SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
                         flags,
@@ -945,7 +1082,7 @@ fn dispatch_packet(
             match pkt[6] {
                 58 => {
                     if let Some(reply) = build_icmpv6_echo_reply(&pkt[..total_len]) {
-                        let _ = tx_out.try_send(reply);
+                        device.tx.push_back(reply);
                     }
                 }
                 17 => {
@@ -958,11 +1095,12 @@ fn dispatch_packet(
                     if udp_len < 8 || udp_len > payload_len || src_port == 0 || dst_port == 0 {
                         return;
                     }
-                    let payload = pkt[48..40 + udp_len].to_vec();
+                    pkt.truncate(40 + udp_len);
                     dispatch_udp(
                         SocketAddr::new(IpAddr::V6(src_ip), src_port),
                         SocketAddr::new(IpAddr::V6(dst_ip), dst_port),
-                        payload,
+                        UdpPayload { frame: pkt, offset: 48 },
+                        device,
                         udp_flows,
                         tasks,
                         tx_out,
@@ -978,8 +1116,9 @@ fn dispatch_packet(
                     let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                     let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                     let flags = pkt[53];
+                    pkt.truncate(total_len);
                     dispatch_tcp(
-                        pkt[..total_len].to_vec(),
+                        pkt,
                         SocketAddr::new(IpAddr::V6(src_ip), src_port),
                         SocketAddr::new(IpAddr::V6(dst_ip), dst_port),
                         flags,
@@ -1004,7 +1143,7 @@ async fn handle_tun_dns_tcp(mut stream: TunTcpStream, c: Arc<Config>) -> io::Res
     let _ = timeout(Duration::from_secs(10), async {
         loop {
             let len = stream.read_u16().await? as usize;
-            if len < 12 || len > 4096 {
+            if !(12..=4096).contains(&len) {
                 return Err::<(), _>(bad());
             }
             let mut data = vec![0u8; len];
@@ -1020,31 +1159,27 @@ async fn handle_tun_dns_tcp(mut stream: TunTcpStream, c: Arc<Config>) -> io::Res
 }
 
 fn pump_tcp_bridges(
-    sockets: &mut SocketSet<'static>,
+    sockets: &mut TcpSets,
     tcp_flows: &mut HashMap<(SocketAddr, SocketAddr), TcpBridge>,
-) {
+) -> (Option<Instant>, bool) {
+    let mut reap_at = None;
+    // Batching only paid off consistently with a large socket table.
+    let many_flows = tcp_flows.len() > 256;
+    let mut streaming = false;
     let mut remove_keys = Vec::new();
     let now = Instant::now();
     for (&key, bridge) in tcp_flows.iter_mut() {
-        let sock = sockets.get_mut::<TcpSocket>(bridge.handle);
+        let sock = sockets[bridge.set].get_mut::<TcpSocket>(bridge.handle);
 
         // 1. smoltcp -> Tokio app
-        if sock.can_recv() && !bridge.to_app.is_closed() {
-            let mut tmp = [0u8; READ_CHUNK];
-            while sock.can_recv() {
-                if bridge.to_app.capacity() == 0 {
-                    break;
-                }
-                match sock.recv_slice(&mut tmp) {
-                    Ok(n) if n > 0 => {
-                        bridge.last_active = now;
-                        if bridge.to_app.try_send(tmp[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
+        while sock.can_recv() {
+            let Ok(slot) = bridge.to_app.try_reserve() else { break };
+            let mut data = vec![0; sock.recv_queue().min(READ_CHUNK)];
+            let Ok(n) = sock.recv_slice(&mut data) else { break };
+            if n == 0 { break; }
+            data.truncate(n);
+            bridge.last_active = now;
+            slot.send(data);
         }
 
         // 2. Tokio app -> smoltcp
@@ -1095,20 +1230,24 @@ fn pump_tcp_bridges(
             }
         }
 
+        streaming |= many_flows && sock.send_queue() >= 4096;
         // 3. Reap closed or abandoned sockets
         let state = sock.state();
+        let deadline = bridge.last_active + Duration::from_secs(16);
         let dead = matches!(state, tcp::State::Closed)
             || (bridge.to_app.is_closed() && bridge.app_eof && !sock.is_active())
-            || (state == tcp::State::Listen
-                && now.duration_since(bridge.last_active).as_secs() > 15);
+            || (state == tcp::State::Listen && now >= deadline);
         if dead {
-            remove_keys.push((key, bridge.handle));
+            remove_keys.push((key, bridge.set, bridge.handle));
+        } else if state == tcp::State::Listen {
+            reap_at = Some(deadline.min(reap_at.unwrap_or(deadline)));
         }
     }
-    for (key, handle) in remove_keys {
+    for (key, set, handle) in remove_keys {
         tcp_flows.remove(&key);
-        sockets.remove(handle);
+        sockets[set].remove(handle);
     }
+    (reap_at, streaming)
 }
 
 /// Handle to a running TUN instance; dropping it cleanly tears down routes and the adapter.
@@ -1118,6 +1257,8 @@ pub struct TunHandle {
     watcher: Option<tokio::task::JoinHandle<()>>,
     #[cfg(windows)]
     reader: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    reader_stop: Arc<tokio::sync::Notify>,
     #[cfg(windows)]
     session: Arc<std::sync::Mutex<Option<win::WinTunGuard>>>,
 }
@@ -1133,6 +1274,7 @@ impl TunHandle {
         }
         #[cfg(windows)]
         {
+            self.reader_stop.notify_one();
             // Stop the receiver and exclude the writer before closing the native session.
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
@@ -1208,7 +1350,7 @@ mod win {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use windows_sys::Win32::{
-        Foundation::{FreeLibrary, HMODULE, WAIT_OBJECT_0},
+        Foundation::{FreeLibrary, ERROR_BUFFER_OVERFLOW, HMODULE, WAIT_OBJECT_0},
         NetworkManagement::IpHelper::{
             CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
             DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfEntry2, GetIpForwardTable2,
@@ -1235,6 +1377,44 @@ mod win {
     type FnReleaseReceivePacket = unsafe extern "system" fn(WintunSession, *const u8);
     type FnAllocateSendPacket = unsafe extern "system" fn(WintunSession, u32) -> *mut u8;
     type FnSendPacket = unsafe extern "system" fn(WintunSession, *const u8);
+
+    // The native reader runs on its own OS thread. If capacity is exhausted,
+    // park it without holding a driver packet or delaying a requested shutdown.
+    pub(super) fn enqueue(
+        rt: &tokio::runtime::Handle,
+        stop: &tokio::sync::Notify,
+        tx: &mpsc::Sender<Vec<u8>>,
+        data: Vec<u8>,
+    ) -> bool {
+        match tx.try_send(data) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(data)) => rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = stop.notified() => false,
+                    sent = tx.send(data) => sent.is_ok(),
+                }
+            }),
+        }
+    }
+
+    pub(super) async fn write_when_ready(mut send: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        let mut retries = 0;
+        loop {
+            match send() {
+                Err(e) if e.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) => {
+                    if retries < 2 {
+                        retries += 1;
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
 
     struct WintunApi {
         module: HMODULE,
@@ -1287,7 +1467,7 @@ mod win {
                     unsafe { FreeLibrary(module) };
                     return Err(bad());
                 };
-                unsafe { std::mem::transmute::<_, $ty>(f) }
+                unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f) }
             }};
         }
 
@@ -1530,10 +1710,7 @@ mod win {
             }
             unsafe { (api.close_adapter)(adapter) };
             c.outbound_if.store(0, Relaxed);
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "WintunStartSession failed",
-            ));
+            return Err(io::Error::other("WintunStartSession failed"));
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1543,6 +1720,9 @@ mod win {
         // Reader OS thread pumping Wintun ring -> Tokio channel
         let api_r = api.clone();
         let stop_r = stop.clone();
+        let reader_stop = Arc::new(tokio::sync::Notify::new());
+        let cancel = reader_stop.clone();
+        let runtime = tokio::runtime::Handle::current();
         let sess_r = session as usize;
         let live = Arc::new(std::sync::Mutex::new(Some(WinTunGuard {
             api,
@@ -1560,11 +1740,7 @@ mod win {
                 if !ptr.is_null() {
                     let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
                     unsafe { (api_r.release_packet)(sess, ptr) };
-                    // A full queue must not block shutdown when the stack is aborted.
-                    if matches!(
-                        rx_tx.try_send(data),
-                        Err(mpsc::error::TrySendError::Closed(_))
-                    ) {
+                    if !enqueue(&runtime, &cancel, &rx_tx, data) {
                         break;
                     }
                 } else if !event.is_null() {
@@ -1582,16 +1758,27 @@ mod win {
         let writer = live.clone();
         tokio::spawn(async move {
             while let Some(pkt) = tx_rx.recv().await {
-                let guard = writer.lock().unwrap();
-                let Some(owner) = guard.as_ref() else { break };
-                let api_w = &owner.api;
-                let sess = owner.session;
-                let ptr = unsafe { (api_w.alloc_send)(sess, pkt.len() as u32) };
-                if !ptr.is_null() {
+                // Drop the guard before any retry waits so shutdown can close
+                // the session even when the driver ring remains full.
+                let sent = write_when_ready(|| {
+                    let guard = writer.lock().unwrap();
+                    let owner = guard.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+                    let api_w = &owner.api;
+                    let sess = owner.session;
+                    let ptr = unsafe { (api_w.alloc_send)(sess, pkt.len() as u32) };
+                    if ptr.is_null() {
+                        return Err(io::Error::last_os_error());
+                    }
                     unsafe {
                         std::ptr::copy_nonoverlapping(pkt.as_ptr(), ptr, pkt.len());
                         (api_w.send_packet)(sess, ptr);
                     }
+                    Ok(())
+                }).await;
+                if sent.is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe
+                    || e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32))
+                {
+                    break;
                 }
             }
         });
@@ -1635,6 +1822,7 @@ mod win {
             task: Some(stack_task),
             watcher,
             reader: Some(reader),
+            reader_stop,
             session: live,
         })
     }
@@ -1643,6 +1831,216 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_reaping_is_local_to_the_owning_set() {
+        if TCP_SETS < 2 {
+            return;
+        }
+        let mut sets: TcpSets = std::array::from_fn(|_| SocketSet::new(Vec::new()));
+        let mut flows = HashMap::new();
+        let dst = SocketAddr::from(([192, 0, 2, 1], 443));
+        for (set, sockets) in sets.iter_mut().take(2).enumerate() {
+            let mut socket = TcpSocket::new(
+                TcpBuffer::new(vec![0; 1024]),
+                TcpBuffer::new(vec![0; 1024]),
+            );
+            if set == 1 {
+                socket.listen(443).unwrap();
+            }
+            let src = SocketAddr::from(([192, 0, 2, 2], 10000 + set as u16));
+            flows.insert((src, dst), TcpBridge {
+                set,
+                handle: sockets.add(socket),
+                to_app: mpsc::channel(1).0,
+                from_app: mpsc::channel(1).1,
+                pending_tx: Vec::new(),
+                pending_pos: 0,
+                app_eof: false,
+                last_active: Instant::now(),
+            });
+        }
+        let (deadline, _) = pump_tcp_bridges(&mut sets, &mut flows);
+        assert!(deadline.is_some());
+        assert_eq!(flows.len(), 1);
+        let live = flows.values().next().unwrap();
+        assert_eq!(live.set, 1);
+        assert_eq!(sets[live.set].get::<TcpSocket>(live.handle).state(), tcp::State::Listen);
+        flows.values_mut().next().unwrap().last_active -= Duration::from_secs(17);
+        assert_eq!(pump_tcp_bridges(&mut sets, &mut flows), (None, false));
+        assert!(flows.is_empty());
+    }
+
+    #[test]
+    fn tcp_windows_stay_within_the_original_memory_budget() {
+        let bytes = (0..MAX_TUN_TCP).map(|i| 2 * tcp_buffer_size(i)).sum::<usize>();
+        let budget_mib = if crate::LOW_MEMORY { 2 } else { 64 };
+        assert!(bytes <= budget_mib * 1024 * 1024);
+        assert!(tcp_buffer_size(MAX_TUN_TCP - 1) >= 16384);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_input_preserves_order_and_stops_while_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let runtime = tokio::runtime::Handle::current();
+        let cancel = stop.clone();
+        let (armed, ready) = tokio::sync::oneshot::channel();
+        let reader = std::thread::spawn(move || {
+            for id in 0..1024u16 {
+                assert!(win::enqueue(&runtime, &cancel, &tx, id.to_be_bytes().to_vec()));
+            }
+            assert!(win::enqueue(&runtime, &cancel, &tx, vec![1]));
+            armed.send(()).unwrap();
+            win::enqueue(&runtime, &cancel, &tx, vec![2])
+        });
+        for id in 0..1024u16 {
+            let frame = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            assert_eq!(frame, id.to_be_bytes());
+        }
+        timeout(Duration::from_secs(2), ready).await.unwrap().unwrap();
+        stop.notify_one();
+        assert!(!reader.join().unwrap());
+        assert_eq!(rx.try_recv().unwrap(), [1]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_output_retries_only_buffer_pressure() {
+        use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        let mut sent = Vec::new();
+        let mut attempts = 0;
+        for i in 0..1024 {
+            let mut full = i % 4 == 0;
+            win::write_when_ready(|| {
+                attempts += 1;
+                if std::mem::take(&mut full) {
+                    return Err(io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32));
+                }
+                sent.push(i);
+                Ok(())
+            }).await.unwrap();
+        }
+        assert_eq!(sent, (0..1024).collect::<Vec<_>>());
+        assert_eq!(attempts, 1280);
+        let err = win::write_when_ready(|| Err(io::ErrorKind::BrokenPipe.into())).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn direct_receive_preserves_large_and_empty_datagrams() {
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = sender.local_addr().unwrap();
+        let dst = receiver.local_addr().unwrap();
+        receiver.connect(src).await.unwrap();
+        let socket = crate::tunnel::Datagram::Direct(receiver);
+        let mut scratch = Vec::new();
+        for len in [32768, 0, 13] {
+            let data = vec![0x5a; len];
+            sender.send_to(&data, dst).await.unwrap();
+            let (n, pkt) = timeout(
+                Duration::from_secs(2), receive_udp(&socket, &mut scratch, src, dst),
+            ).await.unwrap().unwrap();
+            assert_eq!(n, len);
+            assert_eq!(&pkt.unwrap()[28..], data);
+            assert_eq!(scratch.capacity(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_read_notifies_only_when_releasing_backpressure() {
+        let (tx, rx) = mpsc::channel(3);
+        let (wake, mut events) = mpsc::channel(1);
+        let mut stream = TunTcpStream {
+            rx, tx: tokio_util::sync::PollSender::new(mpsc::channel(1).0),
+            wake, read_buf: Vec::new(), read_pos: 0, shutdown: false,
+        };
+        tx.try_send(vec![0]).unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 0);
+        assert!(events.try_recv().is_err());
+        for n in 1..=3 {
+            tx.try_send(vec![n]).unwrap();
+        }
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+        assert!(events.try_recv().is_ok());
+        assert_eq!(stream.read_u8().await.unwrap(), 2);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_bursts_keep_order_and_account_once_under_backpressure() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let ip = Ipv4Addr::new(172, 19, 0, 1);
+        let dst = Ipv4Addr::new(198, 18, 0, 7);
+        let cfg = Config::read(&json!({
+            "proxies": [], "rules": ["MATCH,DIRECT"],
+            "dns": {"enable": true, "enhanced-mode": "fake-ip",
+                    "leases": [["127.0.0.1", u32::from(dst)]]}
+        })).unwrap();
+        let stats = Arc::new(Stats::default());
+        let (input, rx) = mpsc::channel(32);
+        let (tx, mut output) = mpsc::channel(1);
+        let stack = tokio::spawn(run_stack(rx, tx, Arc::new(cfg), stats.clone(), ip, 1500, true));
+        let burst = UDP_DEPTH.min(16);
+        let count = 1024;
+        let responder = tokio::spawn(async move {
+            let mut bytes = [0; 8];
+            for i in 0..count {
+                let (len, peer) = echo.recv_from(&mut bytes).await.unwrap();
+                assert_eq!(&bytes[..len], &(i as u32).to_be_bytes());
+                echo.send_to(&bytes[..len], peer).await.unwrap();
+            }
+        });
+        for base in (0..count).step_by(burst) {
+            for seq in base..base + burst {
+                let data = (seq as u32).to_be_bytes();
+                input.send(build_ipv4_udp(ip, 40000, dst, port, &data).unwrap()).await.unwrap();
+            }
+            for seq in base..base + burst {
+                let pkt = timeout(Duration::from_secs(3), output.recv()).await.unwrap().unwrap();
+                assert_eq!(&pkt[28..], &(seq as u32).to_be_bytes());
+            }
+        }
+        responder.await.unwrap();
+        assert_eq!(stats.udp_drops.load(Relaxed), 0);
+        assert_eq!(stats.total.up.load(Relaxed), 4 * count as u64);
+        assert_eq!(stats.total.down.load(Relaxed), 4 * count as u64);
+        drop(input);
+        timeout(Duration::from_secs(3), stack).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn saturated_stack_preserves_every_echo_in_order() {
+        let cfg = Arc::new(Config::read(&json!({
+            "proxies": [], "rules": ["MATCH,DIRECT"]
+        })).unwrap());
+        let (input, rx) = mpsc::channel(64);
+        let (tx, mut output) = mpsc::channel(1);
+        let ip = Ipv4Addr::new(172, 19, 0, 1);
+        let mut ping = vec![0u8; 28];
+        ping[0] = 0x45;
+        ping[2..4].copy_from_slice(&28u16.to_be_bytes());
+        ping[8] = 64;
+        ping[9] = 1;
+        ping[12..16].copy_from_slice(&ip.octets());
+        ping[16..20].copy_from_slice(&[198, 18, 0, 5]);
+        ping[20] = 8;
+        for seq in 0..64 {
+            ping[27] = seq;
+            input.try_send(ping.clone()).unwrap();
+        }
+        let stack = tokio::spawn(run_stack(rx, tx, cfg, Arc::default(), ip, 1500, true));
+        tokio::task::yield_now().await;
+        for seq in 0..64 {
+            let pkt = timeout(Duration::from_secs(2), output.recv()).await.unwrap().unwrap();
+            assert_eq!((pkt[20], pkt[27]), (0, seq));
+        }
+        drop(input);
+        timeout(Duration::from_secs(2), stack).await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn bridge_full_queue_parks_then_drains_before_eof() {
@@ -1810,11 +2208,11 @@ mod tests {
         let cnow = || SmolInstant::from_millis(cstart.elapsed().as_millis() as i64);
         let mut ciface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut cdev, cnow());
         ciface.update_ip_addrs(|a| {
-            let _ = a.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::from(tun_ip)), 8));
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(tun_ip), 8));
         });
         let _ = ciface
             .routes_mut()
-            .add_default_ipv4_route(Ipv4Address::from(fake_ip));
+            .add_default_ipv4_route(fake_ip);
         let mut csockets = SocketSet::new(Vec::new());
         let mut csock = TcpSocket::new(
             TcpBuffer::new(vec![0u8; 65536]),
@@ -1823,7 +2221,7 @@ mod tests {
         csock
             .connect(
                 ciface.context(),
-                IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(fake_ip)), tcp_port),
+                IpEndpoint::new(IpAddress::Ipv4(fake_ip), tcp_port),
                 45000,
             )
             .unwrap();
@@ -1857,9 +2255,9 @@ mod tests {
             }
             if let Ok(Some(in_pkt)) = timeout(Duration::from_millis(10), from_stack_rx.recv()).await
             {
-                cdev.rx.push_back(in_pkt);
+                cdev.rx.push_back((0, in_pkt));
                 while let Ok(more) = from_stack_rx.try_recv() {
-                    cdev.rx.push_back(more);
+                    cdev.rx.push_back((0, more));
                 }
             }
         }
@@ -1958,11 +2356,11 @@ mod tests {
         let cnow = || SmolInstant::from_millis(cstart.elapsed().as_millis() as i64);
         let mut ciface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut cdev, cnow());
         ciface.update_ip_addrs(|a| {
-            let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(tun_ip6)), 126));
+            let _ = a.push(IpCidr::new(IpAddress::Ipv6(tun_ip6), 126));
         });
         let _ = ciface
             .routes_mut()
-            .add_default_ipv6_route(Ipv6Address::from(dst_ip6));
+            .add_default_ipv6_route(dst_ip6);
         let mut csockets = SocketSet::new(Vec::new());
         let mut csock = TcpSocket::new(
             TcpBuffer::new(vec![0u8; 32768]),
@@ -1971,7 +2369,7 @@ mod tests {
         csock
             .connect(
                 ciface.context(),
-                IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::from(dst_ip6)), tcp_port),
+                IpEndpoint::new(IpAddress::Ipv6(dst_ip6), tcp_port),
                 51000,
             )
             .unwrap();
@@ -1989,9 +2387,9 @@ mod tests {
             }
             if let Ok(Some(in_pkt)) = timeout(Duration::from_millis(15), from_stack_rx.recv()).await
             {
-                cdev.rx.push_back(in_pkt);
+                cdev.rx.push_back((0, in_pkt));
                 while let Ok(more) = from_stack_rx.try_recv() {
-                    cdev.rx.push_back(more);
+                    cdev.rx.push_back((0, more));
                 }
             }
         }

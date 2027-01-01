@@ -68,6 +68,26 @@ struct WireCacheEntry {
     packet: bytes::Bytes,
     expires: Instant,
     tick: u64,
+    address_ttl: Option<usize>,
+}
+
+// Only patch a single terminal A/AAAA record if the full codec would reproduce
+// exactly these bytes. All other cache entries keep using the normal codec.
+fn address_ttl_offset(parsed: &Packet<'_>, raw: &[u8]) -> Option<usize> {
+    if parsed.answers.len() != 1 || !parsed.name_servers.is_empty()
+        || !parsed.additional_records.is_empty() || parsed.opt().is_some()
+    {
+        return None;
+    }
+    let size = match parsed.answers[0].rdata {
+        RData::A(_) => 4,
+        RData::AAAA(_) => 16,
+        _ => return None,
+    };
+    if parsed.build_bytes_vec_compressed().ok()? != raw {
+        return None;
+    }
+    raw.len().checked_sub(6 + size)
 }
 
 #[derive(Default)]
@@ -82,7 +102,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn cache_packet(&mut self, key: WireKey, packet: bytes::Bytes, expires: Instant) {
+    fn cache_packet(&mut self, key: WireKey, packet: bytes::Bytes, expires: Instant, address_ttl: Option<usize>) {
         // One index entry per live key. Evict the first expiry, including stale
         // entries, without scanning every cached response while holding a write lock.
         if let Some(old) = self.wire_cache.remove(&key) {
@@ -95,7 +115,7 @@ impl Pool {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         self.expiry.insert((expires, tick), key.clone());
-        self.wire_cache.insert(key, WireCacheEntry { packet, expires, tick });
+        self.wire_cache.insert(key, WireCacheEntry { packet, expires, tick, address_ttl });
     }
 }
 
@@ -471,6 +491,25 @@ impl Resolver {
         cached.build_bytes_vec_compressed().map(Some).map_err(|_| bad())
     }
 
+    fn cached_address(&self, host: &str, qtype: u16, buf: &mut [u8]) -> Option<usize> {
+        let pool = self.pool.read().unwrap();
+        let key = (host.to_owned(), qtype, pool.generation);
+        let entry = pool.wire_cache.get(&key)?;
+        let offset = entry.address_ttl?;
+        let now = Instant::now();
+        let len = entry.packet.len();
+        if now >= entry.expires || len > buf.len() {
+            return None;
+        }
+        let remaining = (entry.expires - now).as_secs() as u32;
+        // Retain the request's transaction ID and leave the cache immutable.
+        buf[2..len].copy_from_slice(&entry.packet[2..]);
+        let ttl = u32::from_be_bytes(buf[offset..offset + 4].try_into().ok()?);
+        buf[offset..offset + 4].copy_from_slice(&ttl.min(remaining).to_be_bytes());
+        self.hits.fetch_add(1, Relaxed);
+        Some(len)
+    }
+
     async fn exchange_wire(&self, host: &str, qtype: u16, raw_query: &[u8]) -> io::Result<Vec<u8>> {
         let key = (host.to_owned(), qtype, self.pool.read().unwrap().generation);
         let tx_id = [raw_query[0], raw_query[1]];
@@ -541,18 +580,19 @@ impl Resolver {
                     && matches!(parsed.rcode(), RCODE::NoError | RCODE::NameError)
                 {
                     let now = Instant::now();
+                    let address_ttl = address_ttl_offset(&parsed, &resp);
                     let mut p = self.pool.write().unwrap();
                     // A previous network's reply must not repopulate this cache.
                     if p.generation != key.2 {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    p.cache_packet(key, shared.clone(), now + Duration::from_secs(ttl as u64));
+                    p.cache_packet(key, shared.clone(), now + Duration::from_secs(ttl as u64), address_ttl);
                 }
             }
             if let Some(tx) = sender {
                 tx.send_replace(Some(shared));
             }
-            return Ok(resp);
+            Ok(resp)
         }
     }
 
@@ -618,9 +658,11 @@ impl Clone for PooledConn {
     }
 }
 
+type DohSlot = Arc<tokio::sync::Mutex<Option<PooledConn>>>;
+
 #[derive(Default)]
 struct DohPool {
-    slots: Mutex<HashMap<(String, u16, u32), Arc<tokio::sync::Mutex<Option<PooledConn>>>>>,
+    slots: Mutex<HashMap<(String, u16, u32), DohSlot>>,
     next_id: AtomicU64,
     #[cfg(test)]
     connector: Option<tokio_rustls::TlsConnector>,
@@ -630,7 +672,7 @@ impl DohPool {
     fn slot(
         &self,
         key: (String, u16, u32),
-    ) -> Arc<tokio::sync::Mutex<Option<PooledConn>>> {
+    ) -> DohSlot {
         self.slots
             .lock()
             .unwrap()
@@ -652,7 +694,7 @@ impl DohPool {
     }
 
     fn drive(
-        slot: &Arc<tokio::sync::Mutex<Option<PooledConn>>>,
+        slot: &DohSlot,
         id: u64,
         conn: h2::client::Connection<upstream::Pipe, bytes::Bytes>,
     ) {
@@ -728,7 +770,7 @@ impl DohPool {
     #[cfg(test)]
     async fn store_and_exchange(
         &self,
-        slot: &Arc<tokio::sync::Mutex<Option<PooledConn>>>,
+        slot: &DohSlot,
         stream: upstream::Pipe,
         uri: http::Uri,
         query: &[u8],
@@ -816,7 +858,7 @@ async fn query_single_upstream(
             s.write_u16(query.len() as u16).await?;
             s.write_all(query).await?;
             let len = s.read_u16().await? as usize;
-            if len < 12 || len > 4096 {
+            if !(12..=4096).contains(&len) {
                 return Err(bad());
             }
             let mut buf = vec![0u8; len];
@@ -831,7 +873,7 @@ async fn query_single_upstream(
             tls.write_all(query).await?;
             tls.flush().await?;
             let len = tls.read_u16().await? as usize;
-            if len < 12 || len > 4096 {
+            if !(12..=4096).contains(&len) {
                 return Err(bad());
             }
             let mut buf = vec![0u8; len];
@@ -953,16 +995,14 @@ async fn answer(c: &Config, input: &[u8]) -> io::Result<Vec<u8>> {
     reply.build_bytes_vec_compressed().map_err(|_| bad())
 }
 
-/// Common UDP case only: a single uncompressed IN A query with no EDNS,
+/// Common UDP case only: a single uncompressed IN address or service query with no EDNS,
 /// flags other than RD, or extra sections. All other packets use the full codec.
-fn fast_fake(c: &Config, buf: &mut [u8], len: usize, endpoint: &mut Endpoint) -> Option<usize> {
-    if !c.dns.fake
-        || len < 19
-        || len > 271
+fn fast_reply(c: &Config, buf: &mut [u8], len: usize, endpoint: &mut Endpoint) -> Option<usize> {
+    if !(19..=271).contains(&len)
         || len + 16 > buf.len()
         || buf[2] & !1 != 0
         || buf[3..12] != [0, 0, 1, 0, 0, 0, 0, 0, 0]
-        || buf[len - 5..len] != [0, 0, 1, 0, 1]
+        || !matches!(&buf[len - 5..len], [0, 0, 1 | 28 | 64 | 65, 0, 1])
     {
         return None;
     }
@@ -1001,20 +1041,47 @@ fn fast_fake(c: &Config, buf: &mut [u8], len: usize, endpoint: &mut Endpoint) ->
     if name.is_empty() || name.len() > 253 || all_numeric {
         return None;
     }
-    if c.route(endpoint).0 == Exit::Reject || c.dns.is_filtered(&endpoint.host) {
+    if c.route(endpoint).0 == Exit::Reject {
         return None;
     }
-    let IpAddr::V4(ip) = c.dns.allocate(&endpoint.host).ok()? else {
+    if !c.dns.fake || c.dns.is_filtered(&endpoint.host) {
+        let qtype = buf[len - 3] as u16;
+        if (qtype == 1 || (qtype == 28 && c.dns.ipv6)) && c.dns.has_wire_upstream() {
+            return c.dns.cached_address(&endpoint.host, qtype, buf);
+        }
         return None;
+    }
+    let ip = if buf[len - 3] == 1 {
+        let IpAddr::V4(ip) = c.dns.allocate(&endpoint.host).ok()? else {
+            return None;
+        };
+        Some(ip)
+    } else {
+        None
     };
     buf[2] |= 0x80;
     buf[3] = 0x80;
+    let Some(ip) = ip else { return Some(len) };
     buf[7] = 1;
     buf[len..len + 6].copy_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
     buf[len + 6..len + 10].copy_from_slice(&SYSTEM_TTL.to_be_bytes());
     buf[len + 10..len + 12].copy_from_slice(&[0, 4]);
     buf[len + 12..len + 16].copy_from_slice(&ip.octets());
     Some(len + 16)
+}
+
+pub(crate) fn local_reply<'a>(
+    c: &Config,
+    query: &[u8],
+    name: &mut Endpoint,
+    scratch: &'a mut [u8; 287],
+) -> Option<&'a [u8]> {
+    if query.len() > 271 {
+        return None;
+    }
+    scratch[..query.len()].copy_from_slice(query);
+    let len = fast_reply(c, scratch, query.len(), name)?;
+    Some(&scratch[..len])
 }
 
 pub async fn listen(c: Arc<Config>) -> io::Result<()> {
@@ -1039,7 +1106,7 @@ pub async fn listen(c: Arc<Config>) -> io::Result<()> {
                 let _ = timeout(Duration::from_secs(30), async {
                     loop {
                         let len = stream.read_u16().await? as usize;
-                        if len < 12 || len > 4096 {
+                        if !(12..=4096).contains(&len) {
                             return Err::<(), _>(bad());
                         }
                         let mut data = vec![0; len];
@@ -1067,7 +1134,7 @@ pub async fn listen(c: Arc<Config>) -> io::Result<()> {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => continue,
                 };
-                if let Some(size) = fast_fake(&c, &mut buf, n, &mut endpoint) {
+                if let Some(size) = fast_reply(&c, &mut buf, n, &mut endpoint) {
                     if let Err(e) = udp.try_send_to(&buf[..size], peer) {
                         if e.kind() == io::ErrorKind::WouldBlock {
                             let _ = udp.send_to(&buf[..size], peer).await;
@@ -1101,12 +1168,12 @@ mod tests {
         let now = Instant::now();
         let key = |n| (format!("host{n}.test"), 1, 0);
         for n in 0..MAX_CACHE {
-            pool.cache_packet(key(n), bytes::Bytes::new(), now);
+            pool.cache_packet(key(n), bytes::Bytes::new(), now, None);
         }
         for _ in 0..16 {
-            pool.cache_packet(key(0), bytes::Bytes::new(), now + Duration::from_secs(10));
+            pool.cache_packet(key(0), bytes::Bytes::new(), now + Duration::from_secs(10), None);
         }
-        pool.cache_packet(key(MAX_CACHE), bytes::Bytes::new(), now);
+        pool.cache_packet(key(MAX_CACHE), bytes::Bytes::new(), now, None);
         assert_eq!(pool.expiry.len(), MAX_CACHE);
         assert_eq!(pool.wire_cache.len(), MAX_CACHE);
         assert!(!pool.wire_cache.contains_key(&key(1)));
@@ -1124,7 +1191,7 @@ mod tests {
         ));
         let raw = bytes::Bytes::from(packet.build_bytes_vec_compressed().unwrap());
         c.dns.pool.write().unwrap().cache_packet(
-            key.clone(), raw, Instant::now() + Duration::from_secs(15),
+            key.clone(), raw, Instant::now() + Duration::from_secs(15), None,
         );
         let reply = c.dns.cached_reply(&key, [0x12, 0x34]).unwrap().unwrap();
         let parsed = Packet::parse(&reply).unwrap();
@@ -1133,6 +1200,58 @@ mod tests {
         c.dns.clear_cache();
         assert!(c.dns.cached_reply(&key, [0, 0]).unwrap().is_none());
         assert!(c.dns.pool.read().unwrap().expiry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cached_address_fast_reply_matches_full_codec_and_checks_policy() {
+        let c = Config::read(&json!({
+            "proxies": [], "rules": ["MATCH,DIRECT"],
+            "dns": {"enable":true,"nameserver":["127.0.0.1:12345"]}
+        })).unwrap();
+        let mut name = Endpoint { host: String::new(), port: 53 };
+        let mut scratch = [0; 287];
+        for kind in [1u8, 28] {
+            let mut input = *b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x04host\x04test\0\0\x01\0\x01";
+            input[24] = kind;
+            let mut packet = Packet::parse(&input).unwrap().into_reply();
+            packet.set_flags(PacketFlag::RECURSION_AVAILABLE);
+            let addr = if kind == 1 {
+                RData::A(Ipv4Addr::LOCALHOST.into())
+            } else {
+                RData::AAAA(std::net::Ipv6Addr::LOCALHOST.into())
+            };
+            let record = ResourceRecord::new(packet.questions[0].qname.clone(), CLASS::IN, 300, addr);
+            packet.answers.push(record.clone());
+            let raw = packet.build_bytes_vec_compressed().unwrap();
+            let offset = address_ttl_offset(&packet, &raw).unwrap();
+            packet.answers.push(record);
+            assert!(address_ttl_offset(&packet, &packet.build_bytes_vec_compressed().unwrap()).is_none());
+            packet.answers.pop();
+            let mut trailing = raw.clone();
+            trailing.push(0);
+            assert!(address_ttl_offset(&packet, &trailing).is_none());
+            let key = ("host.test".into(), kind as u16, 0);
+            let until = Instant::now() + Duration::from_secs(20);
+            c.dns.pool.write().unwrap().cache_packet(key.clone(), raw.into(), until, Some(offset));
+            let mut query = input;
+            query[..2].copy_from_slice(&[0x45, 0x67]);
+            let expected = answer(&c, &query).await.unwrap();
+            let got = local_reply(&c, &query, &mut name, &mut scratch).unwrap();
+            assert_eq!(got, expected);
+            let parsed = Packet::parse(got).unwrap();
+            assert_eq!(parsed.id(), 0x4567);
+            assert!(parsed.answers[0].ttl <= 20);
+            c.dns.pool.write().unwrap().wire_cache.get_mut(&key).unwrap().expires = Instant::now();
+            assert!(local_reply(&c, &query, &mut name, &mut scratch).is_none());
+            c.dns.pool.write().unwrap().wire_cache.get_mut(&key).unwrap().expires = until;
+        }
+        let q = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x04host\x04test\0\0\x01\0\x01";
+        c.reload_rules(&json!(["MATCH,REJECT"])).unwrap();
+        assert!(local_reply(&c, q, &mut name, &mut scratch).is_none());
+        assert_eq!(answer(&c, q).await.unwrap()[3] & 15, 5);
+        c.reload_rules(&json!(["MATCH,DIRECT"])).unwrap();
+        c.dns.clear_cache();
+        assert!(local_reply(&c, q, &mut name, &mut scratch).is_none());
     }
 
     #[tokio::test]
@@ -1149,18 +1268,35 @@ mod tests {
         for rd in [0, 1] {
             msg[..query.len()].copy_from_slice(query);
             msg[2] = rd;
-            let reference = answer(&c, &msg[..query.len()]).await.unwrap();
-            let n = fast_fake(&c, &mut msg, query.len(), &mut endpoint).unwrap();
-            assert_eq!(&msg[..n], reference);
+            for qtype in [1, 28, 64, 65] {
+                msg[query.len() - 3] = qtype;
+                let request = &msg[..query.len()];
+                let reference = answer(&c, request).await.unwrap();
+                let mut scratch = [0; 287];
+                let reply = local_reply(&c, request, &mut endpoint, &mut scratch).unwrap();
+                assert_eq!(reply, reference);
+            }
         }
+        assert_eq!(c.dns.metrics()["fakeAllocs"], 1);
+        let mut scratch = [0; 287];
+        for host in [b"\x04host\x05local".as_slice(), b"\x04deny\x04test", b"\x03123\x0245"] {
+            let mut input = query[..12].to_vec();
+            input.extend_from_slice(host);
+            input.extend_from_slice(&[0, 0, 1, 0, 1]);
+            assert!(local_reply(&c, &input, &mut endpoint, &mut scratch).is_none());
+        }
+        let mut extended = query.to_vec();
+        extended[11] = 1;
+        extended.extend_from_slice(&[0, 0, 41, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(local_reply(&c, &extended, &mut endpoint, &mut scratch).is_none());
         for i in [2, 3, 5, 7, 11, 12, 16, query.len() - 3, query.len() - 1] {
             msg[..query.len()].copy_from_slice(query);
             msg[i] = 0xff;
-            assert!(fast_fake(&c, &mut msg, query.len(), &mut endpoint).is_none());
+            assert!(fast_reply(&c, &mut msg, query.len(), &mut endpoint).is_none());
         }
         msg[..query.len()].copy_from_slice(query);
         msg[13..17].copy_from_slice(b"deny");
-        assert!(fast_fake(&c, &mut msg, query.len(), &mut endpoint).is_none());
+        assert!(fast_reply(&c, &mut msg, query.len(), &mut endpoint).is_none());
         assert_eq!(answer(&c, &msg[..query.len()]).await.unwrap()[3] & 15, 5);
     }
 

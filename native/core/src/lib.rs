@@ -201,6 +201,10 @@ fn relay_sizes(direct: bool, block: usize) -> (usize, usize) {
     (up, block)
 }
 
+const ACTIVE_SHARDS: usize = 16;
+type FlowTable = HashMap<u64, Flow>;
+type ClosedFlow = (u64, String, String, u64, u64);
+
 struct Stats {
     total: Traffic,
     seq: AtomicU64,
@@ -211,12 +215,13 @@ struct Stats {
     dial_errors: Mutex<HashMap<&'static str, u64>>,
     udp_drops: AtomicU64,
     started: Instant,
-    active: Mutex<HashMap<u64, Flow>>,
+    active: [Mutex<FlowTable>; ACTIVE_SHARDS],
+    active_count: AtomicU64,
     settled: Mutex<ExitTotals>,
     pending: Mutex<Destinations>,
     large_relays: tokio::sync::Semaphore,
     medium_relays: tokio::sync::Semaphore,
-    closed: Mutex<Vec<(u64, String, String, u64, u64)>>,
+    closed: Mutex<Vec<ClosedFlow>>,
     incidents: Mutex<VecDeque<Incident>>,
 }
 
@@ -232,7 +237,8 @@ impl Default for Stats {
             dial_errors: Mutex::default(),
             udp_drops: AtomicU64::new(0),
             started: Instant::now(),
-            active: Mutex::new(HashMap::new()),
+            active: Default::default(),
+            active_count: AtomicU64::new(0),
             settled: Mutex::default(),
             pending: Mutex::default(),
             large_relays: tokio::sync::Semaphore::new(LARGE_RELAYS),
@@ -347,13 +353,26 @@ impl Stats {
         result
     }
 
+    fn shard(&self, id: u64) -> std::sync::MutexGuard<'_, FlowTable> {
+        self.active[id as usize % ACTIVE_SHARDS].lock().unwrap()
+    }
+
+    // Snapshot all shards in index order before reading settled counters.
+    // A concurrent close must appear exactly once, either live or settled.
+    fn all_flows(&self) -> [std::sync::MutexGuard<'_, FlowTable>; ACTIVE_SHARDS] {
+        self.active.each_ref().map(|table| table.lock().unwrap())
+    }
+
     fn insert(&self, id: u64, meta: ConnMeta, traffic: Arc<Traffic>) -> bool {
-        let mut active = self.active.lock().unwrap();
-        if active.len() >= MAX_ACTIVE_CONNS {
+        let meta = Arc::new(meta);
+        let mut active = self.shard(id);
+        let Ok(previous) = self.active_count.fetch_update(Relaxed, Relaxed, |n| {
+            (n < MAX_ACTIVE_CONNS as u64).then_some(n + 1)
+        }) else {
             return false;
-        }
-        active.insert(id, Flow { meta: Arc::new(meta), traffic, base: (0, 0), reported: (0, 0) });
-        let len = active.len() as u64;
+        };
+        active.insert(id, Flow { meta, traffic, base: (0, 0), reported: (0, 0) });
+        let len = previous + 1;
         drop(active);
         self.total_conns.fetch_add(1, Relaxed);
         self.peak_active.fetch_max(len, Relaxed);
@@ -361,7 +380,7 @@ impl Stats {
     }
 
     fn update_chain(&self, id: u64, chain: String) {
-        if let Some(flow) = self.active.lock().unwrap().get_mut(&id) {
+        if let Some(flow) = self.shard(id).get_mut(&id) {
             if flow.meta.chain != chain {
                 flow.base = flow.account(&mut self.settled.lock().unwrap());
                 flow.report(&mut self.pending.lock().unwrap(), flow.base);
@@ -371,8 +390,9 @@ impl Stats {
     }
 
     fn remove(&self, id: u64) {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.shard(id);
         if let Some(mut flow) = active.remove(&id) {
+            self.active_count.fetch_sub(1, Relaxed);
             let (up, down) = flow.account(&mut self.settled.lock().unwrap());
             flow.report(&mut self.pending.lock().unwrap(), (up, down));
             drop(active);
@@ -387,9 +407,9 @@ impl Stats {
     }
 
     fn usage(&self) -> ExitTotals {
-        let active = self.active.lock().unwrap();
+        let active = self.all_flows();
         let mut totals = self.settled.lock().unwrap().clone();
-        for flow in active.values() {
+        for flow in active.iter().flat_map(|table| table.values()) {
             flow.account(&mut totals);
         }
         totals
@@ -417,19 +437,20 @@ impl Stats {
             })
             .collect();
         // Drop the registry lock before serializing thousands of rows.
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.all_flows();
         let mut totals = self.settled.lock().unwrap().clone();
         let mut pending = Destinations::default();
         if details {
             pending = std::mem::take(&mut *self.pending.lock().unwrap());
         }
-        let sample: Vec<_> = active.iter_mut().map(|(&id, flow)| {
+        let mut sample = Vec::with_capacity(active.iter().map(|table| table.len()).sum());
+        for (&id, flow) in active.iter_mut().flat_map(|table| table.iter_mut()) {
             let (up, down) = flow.account(&mut totals);
             if details {
                 flow.report(&mut pending, (up, down));
             }
-            (id, flow.meta.clone(), up, down)
-        }).collect();
+            sample.push((id, flow.meta.clone(), up, down));
+        }
         drop(active);
         let destinations: Vec<_> = pending.into_iter()
             .map(|((chain, host, process), [up, down])| (chain, host, process, up, down))
@@ -483,9 +504,15 @@ impl Stats {
     }
 
     fn metrics(&self, c: &Config) -> Value {
-        let active = self.active.lock().unwrap();
-        let tcp_active = active.values().filter(|flow| flow.meta.network == "tcp").count();
-        let udp_active = active.values().filter(|flow| flow.meta.network == "udp").count();
+        let active = self.all_flows();
+        let (mut tcp_active, mut udp_active) = (0usize, 0usize);
+        for flow in active.iter().flat_map(|table| table.values()) {
+            match flow.meta.network {
+                "tcp" => tcp_active += 1,
+                "udp" => udp_active += 1,
+                _ => {}
+            }
+        }
         drop(active);
         json!({
             "uptimeSec": self.started.elapsed().as_secs(),
@@ -659,6 +686,34 @@ fn is_public_domain_host(host: &str) -> bool {
         && !host.ends_with(".arpa")
 }
 
+// Keep the full read window: shrinking it could split a pipelined payload
+// exactly after ClientHello and incorrectly make that read replayable.
+// A pending read returns the scratch space before yielding to another task.
+const FLIGHT_WINDOW: usize = 16 * 1024;
+thread_local! {
+    static SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+struct Flight(Vec<u8>);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        if self.0.capacity() == FLIGHT_WINDOW {
+            self.0.clear();
+            let _ = SCRATCH.try_with(|slot| slot.set(std::mem::take(&mut self.0)));
+        }
+    }
+}
+
+async fn read_flight<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Flight> {
+    std::future::poll_fn(|cx| {
+        let mut buf = Flight(SCRATCH.take());
+        buf.0.reserve_exact(FLIGHT_WINDOW);
+        std::task::ready!(tokio_util::io::poll_read_buf(Pin::new(&mut *reader), cx, &mut buf.0))?;
+        Poll::Ready(Ok(buf))
+    }).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_with_handshake_failover<C>(
     client: &mut C,
@@ -692,24 +747,21 @@ where
         }
     };
 
-    let mut rbuf = vec![0u8; 16 * 1024];
     let mut first_flight = if !initial.is_empty() {
-        initial
+        Flight(initial)
     } else {
-        let mut cbuf = vec![0u8; 16 * 1024];
         tokio::select! {
-            res = client.read(&mut cbuf) => match res {
-                Ok(0) => return Ok(()),
-                Ok(n) => { cbuf.truncate(n); cbuf },
-                Err(e) => return Err(e),
+            res = read_flight(client) => {
+                let data = res?;
+                if data.0.is_empty() { return Ok(()); }
+                data
             },
-            res = remote.read(&mut rbuf) => match res {
-                Ok(0) => return Ok(()),
-                Ok(n) => {
+            res = read_flight(remote) => match res {
+                Ok(data) => {
+                    if data.0.is_empty() { return Ok(()); }
                     plan.delivered(c, d);
-                    client.write_all(&rbuf[..n]).await?;
-                    drop(cbuf);
-                    drop(rbuf);
+                    client.write_all(&data.0).await?;
+                    drop(data);
                     return relay_stream(client, remote, active_idx.is_none()).await;
                 }
                 Err(e) => {
@@ -721,33 +773,30 @@ where
     };
 
     // Reassemble fragmented TLS ClientHello records (e.g. Chrome/Edge post-quantum ML-KEM).
-    if let Some(expected) = tls_client_hello_expected_len(&first_flight) {
-        if first_flight.len() < expected {
-            let mut rem = expected - first_flight.len();
-            let fill_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-            let mut extra = vec![0u8; 4096];
-            while rem > 0 {
-                let left = fill_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Some(expected) = tls_client_hello_expected_len(&first_flight.0) {
+        let mut filled = first_flight.0.len();
+        if filled < expected {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            first_flight.0.resize(expected, 0);
+            while filled < expected {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if left.is_zero() {
                     break;
                 }
-                let want = rem.min(extra.len());
-                match timeout(left, client.read(&mut extra[..want])).await {
+                let end = expected.min(filled + 4096);
+                match timeout(left, client.read(&mut first_flight.0[filled..end])).await {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(n)) => {
-                        first_flight.extend_from_slice(&extra[..n]);
-                        rem -= n;
-                    }
+                    Ok(Ok(n)) => filled += n,
                 }
             }
+            first_flight.0.truncate(filled);
         }
     }
 
-    if !is_replayable_first_flight(&first_flight) {
+    if !is_replayable_first_flight(&first_flight.0) {
         remote.monitor(&mut plan, c, d);
-        remote.write_all(&first_flight).await?;
+        remote.write_all(&first_flight.0).await?;
         drop(first_flight);
-        drop(rbuf);
         return relay_stream(client, remote, active_idx.is_none()).await;
     }
 
@@ -763,15 +812,15 @@ where
         let remaining = plan.remaining;
         let wait = remaining.min(Duration::from_secs(6));
         let first_resp = timeout(wait, async {
-            remote.write_all(&first_flight).await?;
+            remote.write_all(&first_flight.0).await?;
             remote.flush().await?;
-            remote.read(&mut rbuf).await
+            read_flight(remote).await
         })
         .await;
 
         plan.remaining = remaining.saturating_sub(attempt_started.elapsed());
         match first_resp {
-            Ok(Ok(n)) if n > 0 => {
+            Ok(Ok(data)) if !data.0.is_empty() => {
                 if let Some(attempt) = &plan.current {
                     c.failover.observe(attempt, attempt_started.elapsed(), true);
                     plan.delivered(c, d);
@@ -791,9 +840,9 @@ where
                         total_started.elapsed().as_millis() as u64,
                     );
                 }
-                client.write_all(&rbuf[..n]).await?;
+                client.write_all(&data.0).await?;
+                drop(data);
                 drop(first_flight);
-                drop(rbuf);
                 return relay_stream(client, remote, active_idx.is_none()).await;
             }
             outcome => {
@@ -1062,6 +1111,44 @@ mod stats_tests {
     }
 
     #[test]
+    fn concurrent_registry_preserves_global_capacity_and_byte_totals() {
+        let stats = Stats::default();
+        let add = |id| {
+            let meta = ConnMeta {
+                host: "test.example".into(), dst_port: 443, src_ip: "127.0.0.1".into(),
+                src_port: 42, network: "tcp", rule: "MATCH", rule_index: 0,
+                requested: Exit::Node(0), chain: "N0".into(), process: Default::default(),
+            };
+            let t = Arc::new(Traffic::default());
+            t.up.store(1, Relaxed);
+            stats.insert(id, meta, t)
+        };
+        std::thread::scope(|s| {
+            for lane in 0..8 {
+                let add = &add;
+                s.spawn(move || {
+                    for id in (lane..MAX_ACTIVE_CONNS).step_by(8) {
+                        assert!(add(id as u64));
+                    }
+                });
+            }
+        });
+        assert!(!add(9999));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for id in 0..MAX_ACTIVE_CONNS {
+                    stats.remove(id as u64);
+                }
+            });
+            for _ in 0..8 {
+                assert_eq!(stats.usage()["N0"][0], MAX_ACTIVE_CONNS as u64);
+            }
+        });
+        assert_eq!(stats.active_count.load(Relaxed), 0);
+        assert!(add(9999));
+    }
+
+    #[test]
     fn compact_and_full_samples_share_a_cursor() {
         let stats = Stats::default();
         let mut streams = Vec::new();
@@ -1166,6 +1253,22 @@ mod stats_tests {
         assert!(maximum <= 46 * 1024 * 1024);
     }
 
+    #[tokio::test]
+    async fn flight_window_reuses_storage_without_truncating_following_bytes() {
+        let mut data = vec![0; FLIGHT_WINDOW + 1];
+        data[..9].copy_from_slice(&[22, 3, 3, 7, 251, 1, 0, 7, 247]);
+        assert!(is_replayable_first_flight(&data[..2048]));
+        let mut input = data.as_slice();
+        let first = read_flight(&mut input).await.unwrap();
+        assert_eq!(first.0.len(), FLIGHT_WINDOW);
+        assert!(!is_replayable_first_flight(&first.0));
+        let ptr = first.0.as_ptr();
+        drop(first);
+        let last = read_flight(&mut input).await.unwrap();
+        assert_eq!(last.0, &[0]);
+        assert_eq!(last.0.as_ptr(), ptr);
+    }
+
     #[test]
     fn replayable_first_flight_classifier() {
         let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x08, 0x01, 0, 0, 4, 3, 3, 1, 2];
@@ -1191,6 +1294,15 @@ mod stats_tests {
 
     #[tokio::test]
     async fn tls_handshake_reset_transparently_fails_over_without_client_reset() {
+        check_fragmented_failover(69, 20).await;
+    }
+
+    #[tokio::test]
+    async fn large_fragmented_hello_replays_the_complete_record() {
+        check_fragmented_failover(6144, 1460).await;
+    }
+
+    async fn check_fragmented_failover(size: usize, split: usize) {
         // Node 0: accepts CONNECT, reads ClientHello, and immediately drops with 0 response bytes.
         let bad_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let bad_port = bad_node.local_addr().unwrap().port();
@@ -1201,16 +1313,19 @@ mod stats_tests {
             let _ = s
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await;
-            let mut ch = [0u8; 2048];
-            let _ = s.read(&mut ch).await;
+            let mut ch = vec![0u8; size];
+            s.read_exact(&mut ch).await.unwrap();
             drop(s);
         });
 
         // Node 1: accepts CONNECT, verifies replayed ClientHello, replies with TLS ServerHello.
         let good_node = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let good_port = good_node.local_addr().unwrap().port();
-        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0, 0, 60];
-        client_hello.resize(5 + 0x40, 0x5a);
+        let mut client_hello = vec![0x16, 0x03, 0x01];
+        client_hello.extend_from_slice(&((size - 5) as u16).to_be_bytes());
+        client_hello.extend_from_slice(&[0x01, 0]);
+        client_hello.extend_from_slice(&((size - 9) as u16).to_be_bytes());
+        client_hello.resize(size, 0x5a);
         let expected_hello = client_hello.clone();
         let server_hello = b"\x16\x03\x03\x00\x06\x02ok!!".to_vec();
         let reply_bytes = server_hello.clone();
@@ -1258,9 +1373,9 @@ mod stats_tests {
         assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
 
         // Send ClientHello split across two writes to verify fragment reassembly.
-        client.write_all(&client_hello[..20]).await.unwrap();
+        client.write_all(&client_hello[..split]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        client.write_all(&client_hello[20..]).await.unwrap();
+        client.write_all(&client_hello[split..]).await.unwrap();
 
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).await.unwrap();

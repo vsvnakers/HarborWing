@@ -137,7 +137,7 @@ pub fn decode_public_key(s: &str) -> io::Result<[u8; 32]> {
 
 pub fn decode_short_id(s: &str) -> io::Result<[u8; 8]> {
     let trimmed = s.trim();
-    if trimmed.len() > 16 || trimmed.len() % 2 != 0 {
+    if trimmed.len() > 16 || !trimmed.len().is_multiple_of(2) {
         return Err(bad());
     }
     let mut out = [0u8; 8];
@@ -343,7 +343,7 @@ impl TrafficCipher {
         Ok(())
     }
 
-    fn decrypt_record(&mut self, hdr: &[u8; 5], body: &mut Vec<u8>) -> io::Result<(u8, usize)> {
+    fn decrypt_record(&mut self, hdr: &[u8; 5], body: &mut [u8]) -> io::Result<(u8, usize)> {
         if body.len() < 17 {
             return Err(bad());
         }
@@ -649,7 +649,7 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(Suite, [u8; 32])> {
     if body.len() < 38 {
         return Err(bad());
     }
-    if &body[2..34] == &HELLO_RETRY_RANDOM {
+    if body[2..34] == HELLO_RETRY_RANDOM {
         return Err(bad());
     }
     let sid_len = body[34] as usize;
@@ -1396,10 +1396,10 @@ impl VisionStream {
         }
         // TLS ServerHello record: 0x16, 0x03, 0x03, len(2), 0x02 ...
         // Look for supported_versions extension (0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
-        if data.len() >= 48 && data[0] == 0x16 && data[1] == 0x03 && data[2] == 0x03 && data[5] == 0x02 {
-            if data.windows(6).any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]) {
-                self.inner_tls13_server_hello = true;
-            }
+        if data.len() >= 48 && data[0] == 0x16 && data[1] == 0x03 && data[2] == 0x03 && data[5] == 0x02
+            && data.windows(6).any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
+        {
+            self.inner_tls13_server_hello = true;
         }
     }
 

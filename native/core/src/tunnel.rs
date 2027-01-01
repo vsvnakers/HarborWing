@@ -311,15 +311,14 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
     rk[0] = *key;
     for r in 1..=10 {
         let prev = rk[r - 1];
-        let mut t = [
+        let t = [
             AES_SBOX[prev[13] as usize] ^ RCON[r - 1],
             AES_SBOX[prev[14] as usize],
             AES_SBOX[prev[15] as usize],
             AES_SBOX[prev[12] as usize],
         ];
         for i in 0..4 {
-            t[i] ^= prev[i];
-            rk[r][i] = t[i];
+            rk[r][i] = t[i] ^ prev[i];
         }
         for c in 1..4 {
             for i in 0..4 {
@@ -337,7 +336,7 @@ fn aes128_encrypt_block(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
     for i in 0..16 {
         s[i] ^= rk[0][i];
     }
-    for r in 1..=10 {
+    for (r, round_key) in rk.iter().enumerate().skip(1) {
         for b in &mut s {
             *b = AES_SBOX[*b as usize];
         }
@@ -357,7 +356,7 @@ fn aes128_encrypt_block(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
             }
         }
         for i in 0..16 {
-            s[i] ^= rk[r][i];
+            s[i] ^= round_key[i];
         }
     }
     s
@@ -1210,6 +1209,11 @@ pub(crate) struct VmessUdpRx {
     buf: Vec<u8>,
 }
 
+pub(crate) struct VmessUdpState {
+    tx: tokio::sync::Mutex<VmessUdpTx>,
+    rx: tokio::sync::Mutex<VmessUdpRx>,
+}
+
 pub enum Datagram {
     Direct(UdpSocket),
     Shadowsocks {
@@ -1218,10 +1222,7 @@ pub enum Datagram {
         session_id: u64,
         packet_id: AtomicU64,
     },
-    VmessUdp(
-        tokio::sync::Mutex<VmessUdpTx>,
-        tokio::sync::Mutex<VmessUdpRx>,
-    ),
+    VmessUdp(Box<VmessUdpState>),
     Stream(
         tokio::sync::Mutex<tokio::io::WriteHalf<Pipe>>,
         tokio::sync::Mutex<BufReader<tokio::io::ReadHalf<Pipe>>>,
@@ -1350,8 +1351,8 @@ async fn udp_on(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                         random()?,
                     );
                     let (r, w) = tokio::io::split(pipe);
-                    Ok(Datagram::VmessUdp(
-                        tokio::sync::Mutex::new(VmessUdpTx {
+                    Ok(Datagram::VmessUdp(Box::new(VmessUdpState {
+                        tx: tokio::sync::Mutex::new(VmessUdpTx {
                             batch_ws: n["network"] == "ws",
                             writer: w,
                             encoder,
@@ -1359,13 +1360,13 @@ async fn udp_on(c: &Config, d: &Endpoint, exit: Exit) -> io::Result<Datagram> {
                             chunk_tmp: Vec::with_capacity(2048),
                             out: Vec::with_capacity(2048),
                         }),
-                        tokio::sync::Mutex::new(VmessUdpRx {
+                        rx: tokio::sync::Mutex::new(VmessUdpRx {
                             reader: BufReader::with_capacity(8192, r),
                             req,
                             decoder: None,
                             buf: Vec::with_capacity(2048),
                         }),
-                    ))
+                    })))
                 }
                 Some("vless") => {
                     let mut pipe = open_node_idx(c, Some(i), n).await?;
@@ -1479,11 +1480,11 @@ impl Datagram {
                     .await
                     .map_err(|_| bad())?;
             }
-            Self::VmessUdp(tx, _) => {
+            Self::VmessUdp(state) => {
                 if data.is_empty() || data.len() > vm::CHUNK_PLAINTEXT_MAX {
                     return Err(bad());
                 }
-                let mut tx = tx.lock().await;
+                let mut tx = state.tx.lock().await;
                 let VmessUdpTx {
                     batch_ws,
                     writer,
@@ -1568,8 +1569,8 @@ impl Datagram {
             Self::Shadowsocks { socket, .. } => {
                 socket.recv(buf).await.map(|v| v.0).map_err(|_| bad())
             }
-            Self::VmessUdp(_, rx) => {
-                let mut rx = rx.lock().await;
+            Self::VmessUdp(state) => {
+                let mut rx = state.rx.lock().await;
                 let VmessUdpRx {
                     reader,
                     req,
@@ -1853,8 +1854,8 @@ mod tests {
                 random().unwrap(),
             );
             let (r, w) = tokio::io::split(Box::new(local) as Pipe);
-            let dgram = Datagram::VmessUdp(
-                tokio::sync::Mutex::new(VmessUdpTx {
+            let dgram = Datagram::VmessUdp(Box::new(VmessUdpState {
+                tx: tokio::sync::Mutex::new(VmessUdpTx {
                     batch_ws: true,
                     writer: w,
                     encoder,
@@ -1862,13 +1863,13 @@ mod tests {
                     chunk_tmp: Vec::with_capacity(2048),
                     out: Vec::with_capacity(2048),
                 }),
-                tokio::sync::Mutex::new(VmessUdpRx {
+                rx: tokio::sync::Mutex::new(VmessUdpRx {
                     reader: BufReader::with_capacity(8192, r),
                     req: req.into(),
                     decoder: None,
                     buf: Vec::with_capacity(2048),
                 }),
-            );
+            }));
             let packets = [
                 format!("pkt-first-{session_idx}-{}", "a".repeat(900)).into_bytes(),
                 format!("pkt-second-{session_idx}-{}", "b".repeat(400)).into_bytes(),

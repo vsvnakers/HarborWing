@@ -335,13 +335,12 @@ pub async fn connect(pipe: Pipe, opts: &WsOptions) -> io::Result<Pipe> {
             if std::str::from_utf8(h.value).ok().map(str::trim) == Some(expected.as_str()) {
                 got_accept = true;
             }
-        } else if h.name.eq_ignore_ascii_case("upgrade") {
-            if std::str::from_utf8(h.value)
+        } else if h.name.eq_ignore_ascii_case("upgrade")
+            && std::str::from_utf8(h.value)
                 .ok()
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
-            {
-                got_upgrade = true;
-            }
+        {
+            got_upgrade = true;
         }
     }
     if !got_accept || !got_upgrade {
@@ -467,7 +466,7 @@ impl WsStream {
             let end = start + payload_len;
             self.read_pos = end;
             match opcode {
-                0x0 | 0x1 | 0x2 => {
+                0x0..=0x2 => {
                     if start != end {
                         if let Some(mask) = mask_key {
                             mask_bytes(&mut self.read_raw[start..end], mask);

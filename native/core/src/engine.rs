@@ -36,15 +36,17 @@ impl PacketPort {
         {
             return Err(bad());
         }
-        self.input
-            .try_send(bytes.to_vec())
+        let slot = self.input
+            .try_reserve()
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => {
                     self.drops.fetch_add(1, Relaxed);
-                    io::ErrorKind::WouldBlock.into()
+                    io::ErrorKind::WouldBlock
                 }
-                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
-            })
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe,
+            })?;
+        slot.send(bytes.to_vec());
+        Ok(())
     }
 
     pub fn dropped(&self) -> u64 {
@@ -65,6 +67,13 @@ impl PacketPort {
         }
         // Hold the timer driver for this bounded read, including during concurrent shutdown.
         let rt = self.rt.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        // A queued reply needs neither a runtime entry nor a timer. Poll
+        // once so an in-flight producer cannot block a zero-timeout read.
+        if !out.is_empty() {
+            if let Some(packet) = futures_util::FutureExt::now_or_never(out.recv()) {
+                return packet.map(Some).ok_or_else(|| io::ErrorKind::BrokenPipe.into());
+            }
+        }
         rt.block_on(async {
             match timeout(wait.min(Duration::from_secs(30)), out.recv()).await {
                 Ok(Some(packet)) => Ok(Some(packet)),
@@ -274,5 +283,37 @@ impl Drop for Core {
                 rt.shutdown_timeout(Duration::from_millis(300));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_replies_respect_read_order_and_shutdown() {
+        let rt = Arc::new(tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap());
+        let (input, rx) = mpsc::channel(1);
+        let (tx, output) = mpsc::channel(3);
+        let port = PacketPort {
+            input,
+            output: Mutex::new(output),
+            mtu: 1500,
+            rt: Arc::downgrade(&rt),
+            drops: AtomicU64::new(0),
+        };
+        assert_eq!(port.receive(Duration::ZERO).unwrap(), None);
+        for id in 0..3 {
+            tx.try_send(vec![id]).unwrap();
+        }
+        {
+            let _guard = rt.enter();
+            assert_eq!(port.receive(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        for id in 0..2 {
+            assert_eq!(port.receive(Duration::ZERO).unwrap(), Some(vec![id]));
+        }
+        drop(rx);
+        assert_eq!(port.receive(Duration::ZERO).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }

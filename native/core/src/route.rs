@@ -42,6 +42,7 @@ pub struct Attempt {
     generation: u64,
     pub network: u64,
     _probe: Option<Arc<()>>,
+    needs_recovery: bool,
 }
 
 // Milliseconds of latency, variation and a decaying failure penalty.
@@ -59,38 +60,52 @@ impl Quality {
     }
 }
 
+#[derive(Default)]
+struct NodeStatus {
+    health: Health,
+    quality: Option<Quality>,
+}
+
 /// Per-host bad-node short-term cooldown memory so requests that failed on one proxy IP
 /// immediately route around it for 5 minutes without stalling other hosts.
 #[derive(Default)]
 pub struct FailoverMemory {
-    failures: Mutex<HashMap<usize, Health>>,
+    nodes: Box<[Mutex<NodeStatus>]>,
     network: AtomicU64,
     pub opened: AtomicU64,
     pub coalesced: AtomicU64,
     cooling: RwLock<HashMap<(String, usize), Instant>>,
-    // Bounded by the configured node count, independent of destination count.
-    quality: RwLock<HashMap<usize, Quality>>,
+    cooling_count: AtomicUsize,
     pub attempts: AtomicU64,
     pub recovered: AtomicU64,
 }
 
 impl FailoverMemory {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            nodes: (0..count).map(|_| Mutex::default()).collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn clear(&self) {
+        // Always acquire cooling before any node locks.
         let mut cooling = self.cooling.write().unwrap();
-        let mut states = self.failures.lock().unwrap();
+        let mut nodes: Vec<_> = self.nodes.iter().map(|n| n.lock().unwrap()).collect();
         self.network.fetch_add(1, Ordering::Relaxed);
-        states.clear();
-        drop(states);
+        for state in &mut nodes {
+            **state = NodeStatus::default();
+        }
         cooling.clear();
-        self.quality.write().unwrap().clear();
+        self.cooling_count.store(0, Ordering::Release);
     }
 
     pub fn observe(&self, attempt: &Attempt, elapsed: Duration, success: bool) {
         let ms = elapsed.as_millis().clamp(1, 6000) as u64;
         let now = Instant::now();
-        let mut scores = self.quality.write().unwrap();
+        let mut node = self.nodes[attempt.index].lock().unwrap();
         if attempt.network != self.network.load(Ordering::Relaxed) { return; }
-        let old = scores.get(&attempt.index).filter(|q| q.until > now);
+        let old = node.quality.as_ref().filter(|q| q.until > now);
         let (mean, jitter, penalty) = if success {
             old.map_or((ms, 0, 0), |q| (
                 (3 * q.mean + ms) / 4,
@@ -100,7 +115,7 @@ impl FailoverMemory {
         } else {
             old.map_or((1000, 0, 1500), |q| (q.mean, q.jitter, (q.penalty + 1500).min(6000)))
         };
-        scores.insert(attempt.index, Quality { mean, jitter, penalty, until: now + Duration::from_secs(300) });
+        node.quality = Some(Quality { mean, jitter, penalty, until: now + Duration::from_secs(300) });
     }
 
     #[cfg(test)]
@@ -112,8 +127,8 @@ impl FailoverMemory {
     }
 
     pub fn begin(&self, index: usize, strict: bool) -> Option<Attempt> {
-        let mut states = self.failures.lock().unwrap();
-        let state = states.entry(index).or_default();
+        let mut node = self.nodes.get(index)?.lock().unwrap();
+        let state = &mut node.health;
         let started = Instant::now();
         let mut probe = None;
         if let Some(until) = state.open_until {
@@ -131,38 +146,47 @@ impl FailoverMemory {
             generation: state.generation,
             network: self.network.load(Ordering::Relaxed),
             _probe: probe,
+            needs_recovery: state.last_failure.is_some() || state.open_until.is_some(),
         })
     }
 
     pub fn success(&self, host: &str, attempt: &Attempt) {
-        let mut states = self.failures.lock().unwrap();
+        // A later strike advances generation, so a clean attempt can never
+        // repair a failure that occurred after it began.
+        let key = (self.cooling_count.load(Ordering::Acquire) != 0)
+            .then(|| (host.to_owned(), attempt.index))
+            .filter(|key| self.cooling.read().unwrap().contains_key(key));
+        if !attempt.needs_recovery && key.is_none() {
+            return;
+        }
+        // Recheck both generations under the locks before removing a cooldown.
+        let cooling = key.map(|key| (self.cooling.write().unwrap(), key));
+        let mut node = self.nodes[attempt.index].lock().unwrap();
         if attempt.network != self.network.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(state) = states.get_mut(&attempt.index) {
-            if state.generation != attempt.generation {
-                return;
-            }
-            if state.last_failure.is_some() || state.open_until.is_some() {
-                *state = Health {
-                    generation: state.generation.wrapping_add(1),
-                    ..Health::default()
-                };
-            }
+        let state = &mut node.health;
+        if state.generation != attempt.generation {
+            return;
         }
-        drop(states);
-        let mut cooling = self.cooling.write().unwrap();
-        if attempt.network == self.network.load(Ordering::Relaxed) {
-            cooling.remove(&(host.to_owned(), attempt.index));
+        if state.last_failure.is_some() || state.open_until.is_some() {
+            *state = Health {
+                generation: state.generation.wrapping_add(1),
+                ..Health::default()
+            };
+        }
+        if let Some((mut cooling, key)) = cooling {
+            cooling.remove(&key);
+            self.cooling_count.store(cooling.len(), Ordering::Release);
         }
     }
 
     fn strike(&self, attempt: &Attempt) -> bool {
-        let mut states = self.failures.lock().unwrap();
+        let mut node = self.nodes[attempt.index].lock().unwrap();
         if attempt.network != self.network.load(Ordering::Relaxed) {
             return false;
         }
-        let state = states.entry(attempt.index).or_default();
+        let state = &mut node.health;
         if state.generation != attempt.generation {
             self.coalesced.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -184,11 +208,8 @@ impl FailoverMemory {
     }
 
     pub fn open_count(&self) -> usize {
-        self.failures
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|h| h.open_until.is_some())
+        self.nodes.iter()
+            .filter(|n| n.lock().unwrap().health.open_until.is_some())
             .count()
     }
 
@@ -219,6 +240,7 @@ impl FailoverMemory {
             (host.to_owned(), idx),
             now + Duration::from_secs(FAILOVER_COOLDOWN_SECS),
         );
+        self.cooling_count.store(map.len(), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -238,26 +260,25 @@ impl FailoverMemory {
     ) -> Vec<usize> {
         let now = Instant::now();
         let cooling = self.cooling.read().unwrap();
-        let quality = self.quality.read().unwrap();
-        let health = self.failures.lock().unwrap();
         let mut best = Vec::with_capacity(4);
-        let mut key = (host.to_owned(), 0);
+        let mut key = (!cooling.is_empty()).then(|| (host.to_owned(), 0));
         for &idx in eligible {
             let preferred = idx == primary || peers.binary_search(&idx).is_ok();
             if regional && !preferred {
                 continue;
             }
-            key.1 = idx;
-            let stale = cooling.get(&key).filter(|&&until| until > now).copied();
-            let state = health.get(&idx);
-            let open = state.is_some_and(|h| {
-                h.open_until
-                    .is_some_and(|until| until > now || h.probes.strong_count() > 0)
+            let stale = key.as_mut().and_then(|key| {
+                key.1 = idx;
+                cooling.get(key).filter(|&&until| until > now).copied()
             });
-            let cost = quality
-                .get(&idx)
+            let node = self.nodes[idx].lock().unwrap();
+            let state = &node.health;
+            let open = state.open_until
+                .is_some_and(|until| until > now || state.probes.strong_count() > 0);
+            let cost = node.quality.as_ref()
                 .filter(|q| q.until > now)
                 .map_or(1000, Quality::cost);
+            drop(node);
             let rank = (open, stale, idx != primary, !preferred, cost, idx);
             let pos = best.partition_point(|entry| entry < &rank);
             if pos < 4 {
@@ -539,6 +560,7 @@ impl Config {
         let outbound_if = dns.outbound_if.clone();
         Ok(Self {
             port,
+            failover: Arc::new(FailoverMemory::new(nodes.len())),
             owners: Default::default(),
             nodes,
             dns,
@@ -547,7 +569,6 @@ impl Config {
             hy2: crate::hysteria2::Hy2Pool::default(),
             grpc: crate::grpc::GrpcPool::default(),
             fallback,
-            failover: Arc::default(),
             node_peers,
             ai_nodes,
             eligible,
@@ -1262,8 +1283,45 @@ mod tests {
     }
 
     #[test]
+    fn cooling_count_tracks_overwrite_success_and_network_change() {
+        let f = FailoverMemory::new(2);
+        f.mark_bad("a.test", 0);
+        f.mark_bad("a.test", 0);
+        f.mark_bad("b.test", 1);
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), 2);
+        f.mark_good("a.test", 0);
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), 1);
+        let old = f.begin(1, false).unwrap();
+        f.clear();
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), 0);
+        f.mark_bad("b.test", 1);
+        f.success("b.test", &old);
+        assert!(f.is_cooling("b.test", 1));
+        f.mark_good("b.test", 1);
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn success_fast_path_cannot_undo_new_strikes_or_skip_recovery() {
+        let f = FailoverMemory::new(1);
+        let clean = f.begin(0, false).unwrap();
+        assert!(!f.strike(&clean));
+        f.success("a.test", &clean);
+        let retry = f.begin(0, false).unwrap();
+        assert!(retry.needs_recovery);
+        f.success("a.test", &retry);
+        let fresh = f.begin(0, false).unwrap();
+        assert!(!fresh.needs_recovery);
+        assert!(!f.strike(&fresh));
+        assert!(f.strike(&f.begin(0, false).unwrap()));
+        let probe = f.begin(0, true).unwrap();
+        f.success("a.test", &probe);
+        assert_eq!(f.open_count(), 0);
+    }
+
+    #[test]
     fn half_open_is_exclusive_and_stale_failures_are_coalesced() {
-        let f = FailoverMemory::default();
+        let f = FailoverMemory::new(3);
         let wave: Vec<_> = (0..100).map(|_| f.begin(0, false).unwrap()).collect();
         for attempt in &wave {
             assert!(!f.strike(attempt));
@@ -1273,12 +1331,12 @@ mod tests {
         assert!(f.begin(0, false).is_none());
         assert!(f.begin(1, false).is_some());
         for _ in 0..300 {
-            f.failures.lock().unwrap().get_mut(&0).unwrap().open_until = Some(Instant::now());
+            f.nodes[0].lock().unwrap().health.open_until = Some(Instant::now());
             let probe = f.begin(0, false).unwrap();
             assert!(f.begin(0, false).is_none());
             assert!(f.strike(&probe));
         }
-        f.failures.lock().unwrap().get_mut(&0).unwrap().open_until = Some(Instant::now());
+        f.nodes[0].lock().unwrap().health.open_until = Some(Instant::now());
         drop(f.begin(0, false).unwrap());
         let probe = f.begin(0, false).unwrap();
         f.success("probe.test", &probe);
@@ -1368,7 +1426,7 @@ mod tests {
 
     #[test]
     fn quality_penalizes_jitter_and_discards_old_network_samples() {
-        let f = FailoverMemory::default();
+        let f = FailoverMemory::new(3);
         let a = f.begin(1, true).unwrap();
         let b = f.begin(2, true).unwrap();
         for ms in [10, 180, 10, 180, 10] {
@@ -1378,7 +1436,7 @@ mod tests {
         assert_eq!(f.candidates("x", 0, &[0,1,2], &[], false), [0,2,1]);
         f.clear();
         f.observe(&b, Duration::from_millis(20), true);
-        assert!(f.quality.read().unwrap().is_empty());
+        assert!(f.nodes.iter().all(|n| n.lock().unwrap().quality.is_none()));
     }
 
     #[test]
