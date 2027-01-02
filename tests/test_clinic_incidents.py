@@ -189,31 +189,33 @@ class TestClinicGroupedIncidents(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(b, "save", lambda data: None), \
              mock.patch.object(b, "autostart_get", lambda: False):
             s = service.Service(events.append)
-            self.addAsyncCleanup(s.shutdown)
-            s.core = rc
-            s.names = {"N0": "JP-01"}
+            try:
+                s.core = rc
+                s.names = {"N0": "JP-01"}
 
-            # Grouped fetch via execute() must not toggle busy/state
-            await s.execute({"cmd": "incidents", "grouped": True})
-            evt_g = [e for e in events if e.get("event") == "incidents"][-1]
-            self.assertTrue(evt_g["grouped"])
-            self.assertTrue(evt_g["kernelGrouped"])
-            self.assertEqual(evt_g["capacity"], 48)
-            self.assertEqual(evt_g["rows"][0]["count"], 4)
-            self.assertEqual(evt_g["rows"][0]["firstTs"], 180)
+                # Grouped fetch via execute() must not toggle busy/state
+                await s.execute({"cmd": "incidents", "grouped": True})
+                evt_g = [e for e in events if e.get("event") == "incidents"][-1]
+                self.assertTrue(evt_g["grouped"])
+                self.assertTrue(evt_g["kernelGrouped"])
+                self.assertEqual(evt_g["capacity"], 48)
+                self.assertEqual(evt_g["rows"][0]["count"], 4)
+                self.assertEqual(evt_g["rows"][0]["firstTs"], 180)
 
-            # Raw fetch on demand
-            await s.execute({"cmd": "incidents", "grouped": False})
-            evt_r = [e for e in events if e.get("event") == "incidents"][-1]
-            self.assertFalse(evt_r["grouped"])
-            self.assertEqual(evt_r["rows"][0]["count"], 1)
-            self.assertEqual(inc_calls, [True, False])
+                # Raw fetch on demand
+                await s.execute({"cmd": "incidents", "grouped": False})
+                evt_r = [e for e in events if e.get("event") == "incidents"][-1]
+                self.assertFalse(evt_r["grouped"])
+                self.assertEqual(evt_r["rows"][0]["count"], 1)
+                self.assertEqual(inc_calls, [True, False])
 
-            # Clinic view lease lifecycle
-            await s.execute({"cmd": "clinicActive", "view": "v1", "active": True})
-            self.assertIn("v1", s.clinic_views)
-            await s.execute({"cmd": "clinicIdle", "view": "v1"})
-            self.assertNotIn("v1", s.clinic_views)
+                # Clinic view lease lifecycle
+                await s.execute({"cmd": "clinicActive", "view": "v1", "active": True})
+                self.assertIn("v1", s.clinic_views)
+                await s.execute({"cmd": "clinicIdle", "view": "v1"})
+                self.assertNotIn("v1", s.clinic_views)
+            finally:
+                await s.shutdown()
 
 
 if __name__ == "__main__":

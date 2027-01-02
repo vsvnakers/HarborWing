@@ -2,9 +2,12 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import apphost
 import bridge
@@ -43,6 +46,8 @@ class AppHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(app["hosted"])
         self.assertTrue(app["chromium"])
         self.assertTrue(app["injectEnv"])
+        self.assertFalse(app["includeAllProxy"])
+        self.assertEqual(app["extraArgs"], "--remote-debugging-port=0")
         self.assertEqual(app["exeName"], "Antigravity.exe")
 
         # Verify shortcut points to wscript.exe while preserving original icon
@@ -51,18 +56,40 @@ class AppHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("//B //NoLogo", hosted_lnk["args"])
         self.assertIn("Antigravity.exe", hosted_lnk["icon"])
 
-        # Verify VBS script includes dynamic port check, env vars, and Chromium flag
+        # Verify VBS script includes dynamic port check, HTTP/HTTPS env vars (no ALL_PROXY by default),
+        # Antigravity preset flag, Chromium flag, and runtime CLI argument forwarding
         vbs = (self.root / "launchers" / f"{app['id']}.vbs").read_text(encoding="utf-16")
         self.assertIn("runtime-port.txt", vbs)
         self.assertIn('env("HTTP_PROXY")', vbs)
+        self.assertNotIn('env("ALL_PROXY")', vbs)
         self.assertIn("--proxy-server=", vbs)
         self.assertIn("--existing-flag", vbs)
+        self.assertIn("--remote-debugging-port=0", vbs)
+        self.assertIn("WScript.Arguments", vbs)
 
-        # Update options regenerates VBS
-        apphost.update_app(app["id"], extra_args="--gpu-test", no_proxy="localhost,corp.internal")
+        # Update options regenerates VBS and supports opt-in ALL_PROXY + custom plugin flags
+        apphost.update_app(
+            app["id"],
+            extra_args="--remote-debugging-port=0 --enable-proposed-api=demo.plugin",
+            no_proxy="localhost,corp.internal",
+            include_all_proxy=True,
+        )
         vbs2 = (self.root / "launchers" / f"{app['id']}.vbs").read_text(encoding="utf-16")
-        self.assertIn("--gpu-test", vbs2)
+        self.assertIn("--enable-proposed-api=demo.plugin", vbs2)
         self.assertIn("corp.internal", vbs2)
+        self.assertIn('env("ALL_PROXY")', vbs2)
+
+        # Dynamic .cmd script reads runtime-port.txt, includes extraArgs and forwards %*
+        cmd_script, fname = apphost.preview_cmd_script(app["id"])
+        self.assertEqual(fname, "Antigravity (HarborWing).cmd")
+        self.assertIn("runtime-port.txt", cmd_script)
+        self.assertIn("HTTP_PROXY=http://127.0.0.1:%HW_PORT%", cmd_script)
+        self.assertIn("ALL_PROXY=socks5h://127.0.0.1:%HW_PORT%", cmd_script)
+        self.assertIn("--enable-proposed-api=demo.plugin", cmd_script)
+        self.assertIn("%*", cmd_script)
+        exported_name = apphost.export_cmd_script(app["id"])
+        self.assertEqual(exported_name, fname)
+        self.assertTrue((self.root / "desktop" / fname).is_file())
 
         # Restore shortcut puts exact original target/args back and deletes VBS
         apphost.toggle_host(app["id"], False)
@@ -78,22 +105,34 @@ class AppHostTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(apphost.subprocess, "Popen") as popen:
             apphost.set_runtime_port(7899)
-            apphost.launch_now(app["id"])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ALL_PROXY", None)
+                apphost.launch_now(app["id"])
             cmd = popen.call_args[0][0]
             env = popen.call_args[1]["env"]
             self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:7899")
-            self.assertEqual(env["ALL_PROXY"], "socks5h://127.0.0.1:7899")
+            self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7899")
+            self.assertNotIn("ALL_PROXY", env)
             self.assertIn("--proxy-server=http://127.0.0.1:7899", cmd)
+
+            # Opt-in ALL_PROXY injects socks5h:// when explicitly enabled
+            popen.reset_mock()
+            apphost.update_app(app["id"], include_all_proxy=True)
+            apphost.launch_now(app["id"])
+            env_all = popen.call_args[1]["env"]
+            self.assertEqual(env_all["ALL_PROXY"], "socks5h://127.0.0.1:7899")
 
             # When HarborWing stops, runtime-port.txt is cleared and launch injects no dead proxy
             popen.reset_mock()
             apphost.clear_runtime_port()
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("HTTP_PROXY", None)
+                os.environ.pop("ALL_PROXY", None)
                 apphost.launch_now(app["id"])
                 cmd2 = popen.call_args[0][0]
                 env2 = popen.call_args[1]["env"]
                 self.assertNotIn("HTTP_PROXY", env2)
+                self.assertNotIn("ALL_PROXY", env2)
                 self.assertFalse(any("--proxy-server=" in a for a in cmd2))
 
     def test_user_env_sync_and_autoclear_on_stop(self):
@@ -115,18 +154,33 @@ class AppHostTests(unittest.IsolatedAsyncioTestCase):
              patch.object(bridge, "write", side_effect=fake_write):
             apphost.set_user_env(True, 7890, no_proxy="localhost,127.0.0.1", auto_clear=True)
             self.assertEqual(fake_reg["HTTP_PROXY"][0], "http://127.0.0.1:7890")
+            self.assertEqual(fake_reg["HTTPS_PROXY"][0], "http://127.0.0.1:7890")
+            # Clean default: no ALL_PROXY=socks5h:// breaking Go/Node/Antigravity sidecars
+            self.assertNotIn("ALL_PROXY", fake_reg)
+
+            # Opt-in ALL_PROXY can be toggled on and cleanly cleared back off
+            apphost.set_user_env(True, 7890, include_all_proxy=True)
             self.assertEqual(fake_reg["ALL_PROXY"][0], "socks5h://127.0.0.1:7890")
+            apphost.set_user_env(True, 7890, include_all_proxy=False)
+            self.assertNotIn("ALL_PROXY", fake_reg)
 
             # Active port sync updates env automatically
             apphost.sync_active_port(7895)
             self.assertEqual(fake_reg["HTTP_PROXY"][0], "http://127.0.0.1:7895")
             self.assertEqual(apphost.get_runtime_port(), 7895)
 
-            # Service stop clears runtime port and restores original NO_PROXY!
+            # Service stop clears runtime port and restores original NO_PROXY,
+            # while keeping enabled=True so next HarborWing start auto-restores!
             apphost.on_service_stop()
             self.assertFalse((self.root / "runtime-port.txt").exists())
             self.assertNotIn("HTTP_PROXY", fake_reg)
             self.assertEqual(fake_reg["NO_PROXY"][0], "existing.local")
+            self.assertTrue(apphost.public_state()["env"]["enabled"])
+
+            # Next HarborWing start automatically re-applies live port!
+            apphost.sync_active_port(7896)
+            self.assertEqual(fake_reg["HTTP_PROXY"][0], "http://127.0.0.1:7896")
+            self.assertNotIn("ALL_PROXY", fake_reg)
 
     def test_npm_and_ide_settings_sync_and_restore(self):
         npmrc = self.root / ".npmrc"
@@ -185,3 +239,11 @@ class AppHostTests(unittest.IsolatedAsyncioTestCase):
             # Ensure no absolute host path leaked into public_state
             self.assertNotIn("exe", pub["apps"][0])
             self.assertNotIn("shortcut", pub["apps"][0])
+
+    def test_powershell_utf8_roundtrip_preserves_cjk(self):
+        if not apphost.WINDOWS:
+            self.skipTest("Windows only")
+        res = apphost._run_ps_json(
+            "[PSCustomObject]@{src='桌面';menu='开始菜单';title='中文快捷方式'} | ConvertTo-Json -Compress"
+        )
+        self.assertEqual(res, {"src": "桌面", "menu": "开始菜单", "title": "中文快捷方式"})

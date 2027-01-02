@@ -309,7 +309,276 @@ def freeport():
             return addr[1]
     raise OSError("无法分配本机 TCP / UDP 端口")
 
-def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False,bypass=(),dynamic_group=None):
+DEFAULT_ADVANCED = {
+    "network": {
+        "enabled": False,
+        "allowLan": False,
+        "ipv6": False,
+        "tcpConcurrent": False,
+        "findProcessMode": "always",
+        "keepAliveIdle": 15,
+        "keepAliveInterval": 15,
+        "logLevel": "warning",
+    },
+    "dns": {
+        "enabled": False,
+        "enhancedMode": "fake-ip",
+        "fakeIpRange": "198.18.0.1/16",
+        "nameservers": "223.5.5.5\n119.29.29.29",
+        "fallback": "https://dns.google/dns-query\nhttps://cloudflare-dns.com/dns-query",
+        "fakeIpFilter": "",
+    },
+    "ntp": {
+        "enabled": False,
+        "server": "time.apple.com",
+        "port": 123,
+        "interval": 30,
+        "writeToSystem": False,
+    },
+    "extraRules": {
+        "enabled": False,
+        "prepend": "",
+        "append": "",
+    },
+    "override": {
+        "enabled": False,
+        "content": "",
+    },
+}
+
+_SAFE_OVERRIDE_KEYS = frozenset({
+    "allow-lan", "ipv6", "tcp-concurrent", "unified-delay",
+    "find-process-mode", "keep-alive-idle", "keep-alive-interval",
+    "log-level", "geodata-mode", "geo-auto-update", "geo-update-interval",
+    "dns", "ntp", "hosts", "sniffer", "tun", "profile", "experimental",
+})
+_CLASH_RULE_TYPES = frozenset({
+    "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
+    "GEOSITE", "GEOIP", "IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR",
+    "DST-PORT", "SRC-PORT", "PROCESS-NAME", "PROCESS-PATH", "NETWORK",
+})
+
+
+def _clean_lines(text, limit=120):
+    out = []
+    for raw in str(text or "").splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        out.append(ln)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _compile_extra_rules(text, actions, nodes=(), delays=None, stats=None):
+    rules = []
+    for ln in _clean_lines(text, limit=200):
+        if "," in ln:
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) < 3 or len(parts) > 4:
+                raise ValueError(f"附加规则格式无效：{ln[:60]}")
+            rtype = parts[0].upper()
+            if rtype not in _CLASH_RULE_TYPES:
+                raise ValueError(f"不支持的附加规则类型：{rtype}")
+            if not parts[1]:
+                raise ValueError(f"附加规则缺少匹配值：{ln[:60]}")
+            act = parts[2].upper()
+            if act == "PROXY":
+                mapped = actions.get("PROXY", "PROXY")
+            elif act == "DIRECT":
+                mapped = "DIRECT"
+            elif act in ("REJECT", "BLOCK"):
+                mapped = "REJECT"
+            else:
+                raise ValueError(f"附加规则出口仅支持 PROXY / DIRECT / REJECT：{act}")
+            tail = [rtype, parts[1], mapped]
+            if len(parts) == 4:
+                if parts[3].lower() != "no-resolve":
+                    raise ValueError(f"不支持的附加规则标志：{parts[3]}")
+                tail.append("no-resolve")
+            rules.append(",".join(tail))
+        else:
+            rules.extend(compile_rules(ln, actions, nodes, delays=delays, stats=stats))
+    return rules
+
+
+def _parse_override_yaml(content):
+    raw = str(content or "").strip()
+    if not raw:
+        return {}
+    import yaml
+    try:
+        parsed = yaml.safe_load(raw)
+    except Exception as exc:
+        raise ValueError(f"覆写配置 YAML / JSON 语法错误：{str(exc).splitlines()[0][:80]}") from None
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError("覆写配置顶层必须是键值对对象（YAML / JSON mapping）")
+    bad = [str(k) for k in parsed if str(k) not in _SAFE_OVERRIDE_KEYS]
+    if bad:
+        raise ValueError("覆写配置包含不支持或受保护的键：" + ", ".join(bad[:5]))
+    return parsed
+
+
+def _deep_merge(dst, src):
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+
+
+def normalize_advanced(raw, *, strict=False):
+    import copy, ipaddress
+    base = copy.deepcopy(DEFAULT_ADVANCED)
+    if not isinstance(raw, dict):
+        return base
+    net = raw.get("network")
+    if isinstance(net, dict):
+        bnet = base["network"]
+        bnet["enabled"] = bool(net.get("enabled", False))
+        bnet["allowLan"] = bool(net.get("allowLan", False))
+        bnet["ipv6"] = bool(net.get("ipv6", False))
+        bnet["tcpConcurrent"] = bool(net.get("tcpConcurrent", False))
+        fpm = str(net.get("findProcessMode") or "always").lower()
+        if fpm in ("always", "strict", "off"):
+            bnet["findProcessMode"] = fpm
+        elif strict:
+            raise ValueError("无效的进程识别模式")
+        ll = str(net.get("logLevel") or "warning").lower()
+        if ll in ("silent", "error", "warning", "info", "debug"):
+            bnet["logLevel"] = ll
+        elif strict:
+            raise ValueError("无效的日志级别")
+        for key in ("keepAliveIdle", "keepAliveInterval"):
+            try:
+                val = int(net.get(key, 15))
+                bnet[key] = max(5, min(600, val))
+            except (TypeError, ValueError):
+                if strict:
+                    raise ValueError("保活时间必须为 5–600 的整数秒") from None
+    dn = raw.get("dns")
+    if isinstance(dn, dict):
+        bdns = base["dns"]
+        bdns["enabled"] = bool(dn.get("enabled", False))
+        em = str(dn.get("enhancedMode") or "fake-ip").lower()
+        if em in ("fake-ip", "redir-host"):
+            bdns["enhancedMode"] = em
+        elif strict:
+            raise ValueError("无效的 DNS 模式")
+        rng = str(dn.get("fakeIpRange") or "198.18.0.1/16").strip()
+        if rng:
+            try:
+                ipaddress.IPv4Network(rng, strict=False)
+                bdns["fakeIpRange"] = rng
+            except ValueError:
+                if strict:
+                    raise ValueError("Fake-IP 网段格式无效，例如 198.18.0.1/16") from None
+        bdns["nameservers"] = str(dn.get("nameservers") or "")[:2000]
+        bdns["fallback"] = str(dn.get("fallback") or "")[:2000]
+        bdns["fakeIpFilter"] = str(dn.get("fakeIpFilter") or "")[:2000]
+    nt = raw.get("ntp")
+    if isinstance(nt, dict):
+        bntp = base["ntp"]
+        bntp["enabled"] = bool(nt.get("enabled", False))
+        srv = str(nt.get("server") or "time.apple.com").strip()[:120]
+        if srv and not any(c.isspace() for c in srv):
+            bntp["server"] = srv
+        elif strict:
+            raise ValueError("NTP 服务器地址无效")
+        try:
+            bntp["port"] = max(1, min(65535, int(nt.get("port", 123))))
+        except (TypeError, ValueError):
+            if strict:
+                raise ValueError("NTP 端口必须在 1–65535 之间") from None
+        try:
+            bntp["interval"] = max(1, min(1440, int(nt.get("interval", 30))))
+        except (TypeError, ValueError):
+            if strict:
+                raise ValueError("NTP 间隔必须在 1–1440 分钟之间") from None
+        bntp["writeToSystem"] = bool(nt.get("writeToSystem", False))
+    er = raw.get("extraRules")
+    if isinstance(er, dict):
+        ber = base["extraRules"]
+        ber["enabled"] = bool(er.get("enabled", False))
+        ber["prepend"] = str(er.get("prepend") or "")[:8000]
+        ber["append"] = str(er.get("append") or "")[:8000]
+        if strict and ber["enabled"]:
+            dummy = {"PROXY": "PROXY", "DIRECT": "DIRECT", "BLOCK": "REJECT"}
+            _compile_extra_rules(ber["prepend"], dummy)
+            _compile_extra_rules(ber["append"], dummy)
+    ov = raw.get("override")
+    if isinstance(ov, dict):
+        bov = base["override"]
+        bov["enabled"] = bool(ov.get("enabled", False))
+        bov["content"] = str(ov.get("content") or "")[:16000]
+        if strict and bov["enabled"]:
+            _parse_override_yaml(bov["content"])
+    return base
+
+
+def _apply_advanced(data, advanced, actions, nodes, delays=None, stats=None):
+    if not isinstance(advanced, dict):
+        return
+    adv = normalize_advanced(advanced)
+    net = adv["network"]
+    if net["enabled"]:
+        data["allow-lan"] = bool(net["allowLan"])
+        data["bind-address"] = "*" if net["allowLan"] else "127.0.0.1"
+        data["ipv6"] = bool(net["ipv6"])
+        if net["tcpConcurrent"]:
+            data["tcp-concurrent"] = True
+        data["find-process-mode"] = net["findProcessMode"]
+        data["keep-alive-idle"] = net["keepAliveIdle"]
+        data["keep-alive-interval"] = net["keepAliveInterval"]
+        data["log-level"] = net["logLevel"]
+    dn = adv["dns"]
+    if dn["enabled"]:
+        dns_obj = dict(data.get("dns") or {})
+        dns_obj["enable"] = True
+        dns_obj["enhanced-mode"] = dn["enhancedMode"]
+        dns_obj["fake-ip-range"] = dn["fakeIpRange"]
+        ns = _clean_lines(dn["nameservers"], limit=20)
+        if ns:
+            dns_obj["nameserver"] = ns
+        fb = _clean_lines(dn["fallback"], limit=20)
+        if fb:
+            dns_obj["fallback"] = fb
+        extra_flt = _clean_lines(dn["fakeIpFilter"], limit=80)
+        if extra_flt:
+            base_flt = list(dns_obj.get("fake-ip-filter") or [])
+            for item in extra_flt:
+                if item not in base_flt:
+                    base_flt.append(item)
+            dns_obj["fake-ip-filter"] = base_flt
+        data["dns"] = dns_obj
+    nt = adv["ntp"]
+    if nt["enabled"]:
+        data["ntp"] = {
+            "enable": True,
+            "server": nt["server"],
+            "port": nt["port"],
+            "interval": nt["interval"],
+            "write-to-system": nt["writeToSystem"],
+        }
+    er = adv["extraRules"]
+    if er["enabled"]:
+        pre = _compile_extra_rules(er["prepend"], actions, nodes, delays=delays, stats=stats)
+        app = _compile_extra_rules(er["append"], actions, nodes, delays=delays, stats=stats)
+        if pre or app:
+            rules = list(data.get("rules") or [])
+            match_tail = [rules.pop()] if rules and rules[-1].startswith("MATCH,") else []
+            data["rules"] = pre + rules + app + match_tail
+    ov = adv["override"]
+    if ov["enabled"] and ov["content"].strip():
+        patch_obj = _parse_override_yaml(ov["content"])
+        if patch_obj:
+            _deep_merge(data, patch_obj)
+
+
+def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,stats=None,rule_sources=(),strict_exits=False,bypass=(),dynamic_group=None,advanced=None):
     import geodata, inherit
     if default not in ("PROXY","DIRECT","BLOCK"): raise ValueError("未知默认出口")
     needs_node = default=="PROXY" or any(a not in ("DIRECT","BLOCK") for _,a,_ in parse_rules(lines)) or any(
@@ -353,8 +622,11 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
                          "+.srv.nintendo.net","+.stun.playstation.net","xbox.*.microsoft.com",
                          "+.battlenet.com.cn","+.wotgame.cn","+.wggames.cn","+.wegame.com",
                          "+.douyincdn.com","+.douyinliving.com","+.zjcdn.com","+.bytefcdnrd.com",
-                         "+.bilivideo.com","+.bilivideo.cn","+.douyucdn.cn","+.msstatic.com"
+                         "+.bilivideo.com","+.bilivideo.cn","+.douyucdn.cn","+.msstatic.com",
+                         "+.alicloudccp.com","+.myquark.cn","+.uc.cn","+.baidupcs.com",
+                         "+.115cdn.com","+.123pan.cn","+.xycdn.com"
                      ]}
+    _apply_advanced(data,advanced,actions,nodes,delays=delays,stats=stats)
     return data
 
 def attach_job(pid):

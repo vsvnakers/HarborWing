@@ -403,32 +403,33 @@ class Phase6LiveRustTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(service.apphost, "sync_active_port"), \
                  patch.object(service.apphost, "on_service_stop"):
                 svc = service.Service(events.append)
-                self.addAsyncCleanup(svc.stop)
-                svc.data.update(port=occupied, engine="rust", lines="", default="DIRECT")
-                await svc.start("local", svc.data)
-                self.assertNotEqual(svc.port, occupied)
-                system_on.assert_not_called()
-                svc.state()
-                state = [e for e in events if e.get("event") == "state"][-1]
-                self.assertTrue(state["portShifted"])
-                self.assertEqual(state["port"], svc.port)
-                self.assertEqual(state["preferredPort"], occupied)
-                r, w = await aio.open_connection("127.0.0.1", svc.port)
-                w.write(f"GET http://127.0.0.1:{target_port}/x HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n".encode())
-                await w.drain()
-                resp = await aio.wait_for(r.read(4096), 5)
-                w.close()
-                await w.wait_closed()
-                self.assertIn(b"200", resp)
-                self.assertIn(b"direct-ok!", resp)
-                system_on.side_effect = b.ProxyOccupied("PAC")
-                await svc.start("system", svc.data)
-                self.assertEqual(svc.mode, "local")
-                self.assertFalse(svc.system)
-                self.assertTrue(svc.core)
-                self.assertNotEqual(svc.port, occupied)
-                await svc.stop()
+                try:
+                    svc.data.update(port=occupied, engine="rust", lines="", default="DIRECT")
+                    await svc.start("local", svc.data)
+                    self.assertNotEqual(svc.port, occupied)
+                    system_on.assert_not_called()
+                    svc.state()
+                    state = [e for e in events if e.get("event") == "state"][-1]
+                    self.assertTrue(state["portShifted"])
+                    self.assertEqual(state["port"], svc.port)
+                    self.assertEqual(state["preferredPort"], occupied)
+                    r, w = await aio.open_connection("127.0.0.1", svc.port)
+                    w.write(f"GET http://127.0.0.1:{target_port}/x HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n".encode())
+                    await w.drain()
+                    resp = await aio.wait_for(r.read(4096), 5)
+                    w.close()
+                    await w.wait_closed()
+                    self.assertIn(b"200", resp)
+                    self.assertIn(b"direct-ok!", resp)
+                    system_on.side_effect = b.ProxyOccupied("PAC")
+                    await svc.start("system", svc.data)
+                    self.assertEqual(svc.mode, "local")
+                    self.assertFalse(svc.system)
+                    self.assertTrue(svc.core)
+                    self.assertNotEqual(svc.port, occupied)
+                finally:
+                    await svc.stop()
 
     async def test_live_process_route_to_selected_node(self):
         if not cores.rust_binary() or not cores.process_tables_available():

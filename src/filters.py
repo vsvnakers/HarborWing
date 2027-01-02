@@ -266,6 +266,31 @@ _DOWNLOAD_DOMAINS = (
     "nyaa.si", "mikanani.me", "dmhy.org", "bangumi.moe", "acgrip.com",
     "1337x.to", "thepiratebay.org", "opentrackr.org", "tracker.openbittorrent.com",
 )
+_CLOUD_DRIVE_DOMAINS = (
+    "quark.cn", "myquark.cn", "uc.cn", "ucweb.com", "uczzd.cn",
+    "alicloudccp.com", "aliyundrive.com", "aliyundrive.net", "alipan.com",
+    "pan.baidu.com", "baidupcs.com", "baidupcs.cn", "baiduyun.com", "yun.baidu.com",
+    "115.com", "115cdn.com", "115cdn.net", "123pan.com", "123pan.cn", "123684.com", "123865.com",
+    "cloud.189.cn", "weiyun.com", "xunlei.com", "sandai.net", "xycdn.com",
+    "lanzou.com", "lanzoui.com", "lanzoux.com", "lanzouw.com", "jianguoyun.com", "ctfile.com",
+)
+CHANNEL_PROCESSES = {
+    "antigravity": (
+        "Antigravity.exe",
+        "Antigravity Helper.exe",
+        "language_server.exe",
+        "language_server_windows_x64.exe",
+    ),
+    "cloud_drive": (
+        "QuarkCloudDrive.exe", "Quark.exe",
+        "baidunetdisk.exe", "baidunetdiskhost.exe", "BaiduNetdiskRender.exe", "yundetectservice.exe",
+        "aDrive.exe",
+        "Thunder.exe", "ThunderStart.exe", "DownloadSDKServer.exe", "Xunlei.exe",
+        "115Chrome.exe", "115Desktop.exe", "123pan.exe", "eCloud.exe", "weiyun.exe",
+        "qbittorrent.exe", "BitComet.exe", "uTorrent.exe", "aria2c.exe", "Motrix.exe",
+        "IDMan.exe", "FDM.exe", "ndm.exe", "NeatDM.exe",
+    ),
+}
 CHANNEL_DOMAINS = {
     "antigravity": ANTIGRAVITY_DOMAINS,
     "gemini": _GEMINI_DOMAINS,
@@ -287,6 +312,7 @@ CHANNEL_DOMAINS = {
     "apple": _APPLE_DOMAINS,
     "google": _GOOGLE_DOMAINS,
     "download": _DOWNLOAD_DOMAINS,
+    "cloud_drive": _CLOUD_DRIVE_DOMAINS,
 }
 
 # Ordered specific-before-broad so e.g. Gemini / YouTube / Copilot match before Google / Microsoft.
@@ -311,6 +337,7 @@ DEFAULT_CHANNELS = (
     {"id": "apple", "name": "苹果服务", "preset": "apple", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "google", "name": "谷歌服务", "preset": "google", "domains": "", "exit": "PROXY", "enabled": False},
     {"id": "download", "name": "磁力下载", "preset": "download", "domains": "", "exit": "PROXY", "enabled": False},
+    {"id": "cloud_drive", "name": "网盘与下载", "preset": "cloud_drive", "domains": "", "exit": "DIRECT", "enabled": True},
 )
 
 
@@ -382,6 +409,8 @@ def compile_channels(channels, actions, nodes, delays=None, stats=None):
             target = "REJECT"
         if not target:
             continue
+        for proc in CHANNEL_PROCESSES.get(ch.get("preset") or "", ()):
+            rules.append(f"PROCESS-NAME,{proc},{target}")
         for d in channel_domains(ch):
             rules.append(f"DOMAIN-SUFFIX,{d},{target}")
     return rules
@@ -666,8 +695,13 @@ _BUILTIN_CN_DOMAINS = (
     "cmbchina.com", "abchina.com", "ccb.com", "bankcomm.com", "pingan.com",
     "citicbank.com", "cebbank.com", "psbc.com", "10010.com",
     "deepseek.com", "moonshot.cn", "kimi.ai", "doubao.com", "zhipuai.cn", "bigmodel.cn",
-    "qianwen.com", "modelscope.cn", "npmmirror.com", "aliyundrive.com", "alipan.com",
-    "quark.cn", "baidupcs.com", "gaode.com", "didi.cn", "sf-express.com", "cainiao.com",
+    "qianwen.com", "modelscope.cn", "npmmirror.com",
+    "aliyundrive.com", "aliyundrive.net", "alipan.com", "alicloudccp.com",
+    "quark.cn", "myquark.cn", "uc.cn", "ucweb.com", "uczzd.cn",
+    "baidupcs.com", "baidupcs.cn", "baiduyun.com", "115.com", "115cdn.com", "115cdn.net",
+    "123pan.com", "123pan.cn", "123684.com", "123865.com", "weiyun.com",
+    "xunlei.com", "sandai.net", "xycdn.com", "jianguoyun.com",
+    "gaode.com", "didi.cn", "sf-express.com", "cainiao.com",
     "yuque.com", "chaoxing.com", "cnki.net", "taptap.cn", "taptap.com",
     "huya.com", "msstatic.com", "huyagame.cn", "hycdn.cn",
     "douyu.com", "douyucdn.cn", "douyucdn2.cn", "douyuscdn.com",

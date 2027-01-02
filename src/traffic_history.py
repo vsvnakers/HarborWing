@@ -17,14 +17,17 @@ UNKNOWN = "unassigned"
 SERVICES = {c["preset"]: c["name"] for c in filters.DEFAULT_CHANNELS}
 SERVICES.update(cloudcode="Cloud Code", codex="Codex", gemini="Gemini", googleai="Google AI",
                 openai="ChatGPT / OpenAI", google="Google", microsoft="Microsoft", apple="Apple",
-                bilibili="Bilibili", douyin="Douyin", download="Download")
+                bilibili="Bilibili", douyin="Douyin", download="Download", cloud_drive="Cloud Drives")
 _BY_DOMAIN = {}
 for _service in ("antigravity", "cloudcode", "openai", "gemini", "claude", "copilot",
                  "youtube", "netflix", "tiktok", "telegram", "twitter", "whatsapp", "bilibili",
-                 "douyin", "steam", "github", "microsoft", "apple", "download", "google"):
+                 "douyin", "steam", "github", "microsoft", "apple", "download", "cloud_drive", "google"):
     _domains = filters.CLOUD_CODE_DOMAINS if _service == "cloudcode" else filters.CHANNEL_DOMAINS[_service]
     for _domain in _domains:
         _BY_DOMAIN.setdefault(_domain, _service)
+_CLOUD_DRIVE_PROCS = frozenset(
+    p.lower().removesuffix(".exe") for p in filters.CHANNEL_PROCESSES.get("cloud_drive", ())
+)
 # The routing group is broader than the product. Avoid charging NotebookLM,
 # Vertex or Google developer tools to a Gemini browser session.
 for _domain in filters.CHANNEL_DOMAINS["gemini"]:
@@ -70,12 +73,15 @@ def classify(host, process="", custom=None):
             app = str(process or "").lower().removesuffix(".exe")
             if service in ("cloudcode", "gemini") and app in (
                     "antigravity", "antigravity helper", "antigravity helper (plugin)",
-                    "antigravity helper (renderer)", "antigravity helper (gpu)"):
+                    "antigravity helper (renderer)", "antigravity helper (gpu)",
+                    "language_server", "language_server_windows_x64"):
                 return "antigravity"
             if service == "openai" and app in ("codex", "codex-cli", "codex helper"):
                 return "codex"
             return service
         part = part.partition(".")[2]
+    if str(process or "").lower().removesuffix(".exe") in _CLOUD_DRIVE_PROCS:
+        return "cloud_drive"
     return "other"
 
 

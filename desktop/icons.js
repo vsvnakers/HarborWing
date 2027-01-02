@@ -36,7 +36,11 @@ const glyphs={
  globe:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z',
  star:'M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3 6.2 20.4l1.1-6.5-4.7-4.6 6.5-.9z',
  refresh:'M21 12a9 9 0 1 1-2.6-6.4L21 8m0-5v5h-5',
- clinic:'M12 2a10 10 0 1 0 10 10M12 6v6l4 2M19 2v6m-3-3h6'
+ clinic:'M12 2a10 10 0 1 0 10 10M12 6v6l4 2M19 2v6m-3-3h6',
+ key:'M7.5 15.5a4.5 4.5 0 1 1 4-6.5L21 9v3h-3v3h-3v-3h-3.5a4.5 4.5 0 0 1-4 3.5z',
+ clock:'M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 5v5l3.5 2',
+ code:'M8 8l-4 4 4 4M16 8l4 4-4 4M14 4l-4 16',
+ sidebar:'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm5 0v16'
 };
 function icon(n,w=19){return '<svg aria-hidden="true" viewBox="0 0 24 24" width="'+w+'" height="'+w+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="'+glyphs[n]+'"/></svg>'}
 function signalBars(d,cls){

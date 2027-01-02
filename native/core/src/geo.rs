@@ -499,7 +499,11 @@ fn cn_domain_set() -> &'static HashSet<String> {
             // Domestic AI, cloud drives, mirrors, work & everyday apps
             "deepseek.com", "moonshot.cn", "kimi.ai", "doubao.com", "zhipuai.cn",
             "bigmodel.cn", "qianwen.com", "modelscope.cn", "npmmirror.com",
-            "aliyundrive.com", "alipan.com", "quark.cn", "baidupcs.com", "115.com",
+            "aliyundrive.com", "aliyundrive.net", "alipan.com", "alicloudccp.com",
+            "quark.cn", "myquark.cn", "uc.cn", "uczzd.cn",
+            "baidupcs.com", "baidupcs.cn", "baiduyun.com", "115.com", "115cdn.com", "115cdn.net",
+            "123pan.com", "123pan.cn", "123684.com", "123865.com", "weiyun.com",
+            "xunlei.com", "sandai.net", "xycdn.com", "jianguoyun.com",
             "gaode.com", "didi.cn", "xiaojukeji.com", "sf-express.com", "cainiao.com",
             "kuaidi100.com", "yuque.com", "jianshu.com", "shimo.im", "chaoxing.com",
             "cnki.net", "xuexi.cn", "taptap.cn", "taptap.com",
@@ -782,6 +786,13 @@ mod tests {
         assert!(is_direct_first_cdn("cr.m365copilotapp.svc.cloud.microsoft"));
         assert!(!is_direct_first_cdn("copilot.microsoft.com"));
         assert!(!is_direct_first_cdn("www.douyin.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "dl.alicloudccp.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "pds.myquark.cn"));
+        assert!(match_geosite(GeoSiteTag::Cn, "d.baidupcs.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "cdn.115cdn.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "dl.xycdn.com"));
+        assert!(!is_direct_first_cdn("dl.alicloudccp.com"));
+        assert!(!is_direct_first_cdn("d.baidupcs.com"));
     }
 
     #[test]

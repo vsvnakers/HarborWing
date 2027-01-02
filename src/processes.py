@@ -46,7 +46,15 @@ class ChannelTracker:
     def update(self, conns, closed, channels, names, now=None, *, deltas=None, groups=()):
         now = time.monotonic() if now is None else float(now)
         matchers = filters.compile_channel_matchers(channels)
+        proc_matchers = [
+            (str(ch["id"]), frozenset(p.lower() for p in filters.CHANNEL_PROCESSES.get(ch.get("preset") or "", ())))
+            for ch in (channels or ())
+            if isinstance(ch, dict) and ch.get("id") and filters.CHANNEL_PROCESSES.get(ch.get("preset") or "")
+        ]
         ch_ids = [cid for cid, _ in matchers]
+        for cid, _ in proc_matchers:
+            if cid not in ch_ids:
+                ch_ids.append(cid)
         for cid in ch_ids:
             self._totals.setdefault(cid, [0, 0])
         valid = set(ch_ids)
@@ -61,8 +69,14 @@ class ChannelTracker:
         next_seen = {}
         conn_channels = {}
 
-        def record(host, chains, du=0, dd=0, count=0, ref=""):
-            hits = filters.match_channel_ids(host, matchers)
+        def record(host, chains, du=0, dd=0, count=0, ref="", proc=""):
+            hits = list(filters.match_channel_ids(host, matchers))
+            if proc and proc_matchers:
+                pname = PureWindowsPath(str(proc)).name.strip().lower()
+                if pname:
+                    for cid, procs in proc_matchers:
+                        if pname in procs and cid not in hits:
+                            hits.append(cid)
             if not hits:
                 return
             if ref:
@@ -82,15 +96,17 @@ class ChannelTracker:
         if deltas is not None:
             for host, chain, count in groups:
                 record(host, [chain], count=count)
-            for chain, host, _, up, down in deltas:
-                record(host, [chain], up, down)
+            for chain, host, proc, up, down in deltas:
+                record(host, [chain], up, down, proc=proc)
 
         for active, items in ((True, conns), (False, closed if deltas is None else ())):
             for item in items or ():
                 ref = str(item.get("id") or "")
                 if not active and ref and ref in next_seen:
                     continue
-                host = item.get("host") or (item.get("metadata") or {}).get("host") or ""
+                meta = item.get("metadata") or {}
+                host = item.get("host") or meta.get("host") or ""
+                proc = meta.get("process") or meta.get("processPath") or item.get("process") or ""
                 du = dd = 0
                 if deltas is None:
                     up = max(0, int(item.get("upload") or 0))
@@ -99,7 +115,7 @@ class ChannelTracker:
                     du, dd = max(0, up-prev[0]), max(0, down-prev[1])
                     if active and ref:
                         next_seen[ref] = (up, down)
-                record(host, item.get("chains"), du, dd, int(active), ref if active else "")
+                record(host, item.get("chains"), du, dd, int(active), ref if active else "", proc=proc)
 
         self._seen = next_seen
         dt = (now - self._last_at) if (self._last_at is not None and now > self._last_at) else 1.0
@@ -156,6 +172,23 @@ def describe(core,port,names,channels=None,tracker=None,usage=None,compact=False
             row["channels"]=conn_channels.get(str(item.get("id") or ""),[])
         rows.append(row)
     out=dict(up=raw.get("uploadTotal",0),down=raw.get("downloadTotal",0),count=raw.get("activeCount",len(conns)),rows=rows,restricted=restricted)
+    exit_totals=raw.get("exitTotals")
+    if isinstance(exit_totals,dict) and exit_totals:
+        direct_up=direct_down=proxy_up=proxy_down=0
+        for chain,pair in exit_totals.items():
+            if not isinstance(pair,(list,tuple)) or len(pair)<2:
+                continue
+            u,d=max(0,int(pair[0] or 0)),max(0,int(pair[1] or 0))
+            if chain=="DIRECT":
+                direct_up+=u
+                direct_down+=d
+            elif chain!="REJECT":
+                proxy_up+=u
+                proxy_down+=d
+        out["directUp"]=direct_up
+        out["directDown"]=direct_down
+        out["proxyUp"]=proxy_up
+        out["proxyDown"]=proxy_down
     if ch_stats is not None:
         out["channels"]=ch_stats
     return out

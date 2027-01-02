@@ -1,6 +1,7 @@
 """Transparent per-app shortcut proxy hosting, user env sync, and dev/AI tool proxy integration.
 All operations stay strictly inside the current user's profile, keep full backups,
 and are 100% reversible with zero admin privileges and zero binary patching."""
+import base64
 import ctypes as ct
 import hashlib
 import json
@@ -16,9 +17,22 @@ WINDOWS = b.WINDOWS
 if WINDOWS:
     import winreg
 
-STATE_FILE = b.HOME / "apphost.json"
-LAUNCHERS_DIR = b.HOME / "launchers"
-RUNTIME_PORT_FILE = b.HOME / "runtime-port.txt"
+_DEFAULT_HOME = b.HOME
+STATE_FILE = _DEFAULT_HOME / "apphost.json"
+LAUNCHERS_DIR = _DEFAULT_HOME / "launchers"
+RUNTIME_PORT_FILE = _DEFAULT_HOME / "runtime-port.txt"
+
+
+def _state_file():
+    return STATE_FILE if STATE_FILE != _DEFAULT_HOME / "apphost.json" else b.HOME / "apphost.json"
+
+
+def _launchers_dir():
+    return LAUNCHERS_DIR if LAUNCHERS_DIR != _DEFAULT_HOME / "launchers" else b.HOME / "launchers"
+
+
+def _runtime_port_file():
+    return RUNTIME_PORT_FILE if RUNTIME_PORT_FILE != _DEFAULT_HOME / "runtime-port.txt" else b.HOME / "runtime-port.txt"
 ENV_KEY = r"Environment"
 ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1"
@@ -39,7 +53,9 @@ def _default_state():
         "apps": [],
         "env": {
             "enabled": False,
+            "active": False,
             "autoClear": True,
+            "includeAllProxy": False,
             "noProxy": DEFAULT_NO_PROXY,
             "backup": None,
         },
@@ -48,9 +64,10 @@ def _default_state():
 
 
 def load_state():
-    if STATE_FILE.is_file():
+    sf = _state_file()
+    if sf.is_file():
         try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf8"))
+            data = json.loads(sf.read_text(encoding="utf8"))
             if isinstance(data, dict):
                 base = _default_state()
                 if isinstance(data.get("apps"), list):
@@ -66,32 +83,35 @@ def load_state():
 
 
 def save_state(state):
-    b.HOME.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
+    sf = _state_file()
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sf.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf8")
-    tmp.replace(STATE_FILE)
+    tmp.replace(sf)
 
 
 def set_runtime_port(port):
-    b.HOME.mkdir(parents=True, exist_ok=True)
+    rpf = _runtime_port_file()
+    rpf.parent.mkdir(parents=True, exist_ok=True)
     p = int(port or 0)
     if 1 <= p <= 65535:
-        RUNTIME_PORT_FILE.write_text(str(p), encoding="utf8")
+        rpf.write_text(str(p), encoding="utf8")
     else:
         clear_runtime_port()
 
 
 def clear_runtime_port():
     try:
-        RUNTIME_PORT_FILE.unlink(missing_ok=True)
+        _runtime_port_file().unlink(missing_ok=True)
     except OSError:
         pass
 
 
 def get_runtime_port(fallback=7890):
     try:
-        if RUNTIME_PORT_FILE.is_file():
-            raw = RUNTIME_PORT_FILE.read_text(encoding="utf8").strip()
+        rpf = _runtime_port_file()
+        if rpf.is_file():
+            raw = rpf.read_text(encoding="utf8").strip()
             if raw.isdigit() and 1 <= int(raw) <= 65535:
                 return int(raw)
     except OSError:
@@ -104,9 +124,29 @@ def is_chromium_exe(exe_path):
     return any(h in stem for h in CHROMIUM_HINTS)
 
 
+def preset_defaults(exe_path):
+    """Return sensible, user-overridable defaults for known apps."""
+    stem = Path(str(exe_path or "")).stem.lower()
+    if "antigravity" in stem:
+        return {
+            "extraArgs": "--remote-debugging-port=0",
+            "chromium": True,
+            "includeAllProxy": False,
+        }
+    return {
+        "extraArgs": "",
+        "chromium": is_chromium_exe(exe_path),
+        "includeAllProxy": False,
+    }
+
+
 def _vbs_escape(text):
     clean = str(text or "").replace("\r", " ").replace("\n", " ")
     return clean.replace('"', '""')
+
+
+def _cmd_clean(text):
+    return str(text or "").replace("\r", " ").replace("\n", " ").strip()
 
 
 def build_vbs_script(app):
@@ -119,14 +159,15 @@ def build_vbs_script(app):
     workdir = _vbs_escape(app.get("workdir") or str(Path(app["exe"]).parent))
     no_proxy = _vbs_escape(app.get("noProxy") or DEFAULT_NO_PROXY)
     inject_env = bool(app.get("injectEnv", True))
+    include_all_proxy = bool(app.get("includeAllProxy", False))
     chromium = bool(app.get("chromium", False))
 
     lines = [
         "Option Explicit",
-        "Dim sh, fso, portFile, port, env, cmd, workdir",
+        "Dim sh, fso, portFile, port, env, cmd, workdir, i, arg",
         'Set sh = CreateObject("WScript.Shell")',
         'Set fso = CreateObject("Scripting.FileSystemObject")',
-        f'portFile = "{_vbs_escape(str(RUNTIME_PORT_FILE))}"',
+        f'portFile = "{_vbs_escape(str(_runtime_port_file()))}"',
         'port = ""',
         "If fso.FileExists(portFile) Then",
         "  On Error Resume Next",
@@ -146,8 +187,13 @@ def build_vbs_script(app):
             '    env("HTTPS_PROXY") = "http://127.0.0.1:" & port',
             '    env("http_proxy") = "http://127.0.0.1:" & port',
             '    env("https_proxy") = "http://127.0.0.1:" & port',
-            '    env("ALL_PROXY") = "socks5h://127.0.0.1:" & port',
-            '    env("all_proxy") = "socks5h://127.0.0.1:" & port',
+        ]
+        if include_all_proxy:
+            lines += [
+                '    env("ALL_PROXY") = "socks5h://127.0.0.1:" & port',
+                '    env("all_proxy") = "socks5h://127.0.0.1:" & port',
+            ]
+        lines += [
             f'    env("NO_PROXY") = "{no_proxy}"',
             f'    env("no_proxy") = "{no_proxy}"',
         ]
@@ -162,11 +208,98 @@ def build_vbs_script(app):
     if extra_args:
         lines.append(f'cmd = cmd & " {extra_args}"')
     lines += [
+        "For i = 0 To WScript.Arguments.Count - 1",
+        "  arg = WScript.Arguments(i)",
+        '  If InStr(arg, " ") > 0 Or InStr(arg, """") > 0 Then arg = """" & Replace(arg, """", """""") & """"',
+        '  cmd = cmd & " " & arg',
+        "Next",
         f'workdir = "{workdir}"',
         'If workdir <> "" And fso.FolderExists(workdir) Then sh.CurrentDirectory = workdir',
         "sh.Run cmd, 1, False",
     ]
     return "\r\n".join(lines) + "\r\n"
+
+
+def build_cmd_script(app):
+    """Build a dynamic Windows .cmd launcher that tracks HarborWing's live port,
+    injects configured proxy env & launch flags, and forwards extra CLI args (%*)."""
+    exe = _cmd_clean(app["exe"])
+    orig_args = _cmd_clean(app.get("args") or "")
+    extra_args = _cmd_clean(app.get("extraArgs") or "")
+    workdir = _cmd_clean(app.get("workdir") or str(Path(app["exe"]).parent))
+    no_proxy = _cmd_clean(app.get("noProxy") or DEFAULT_NO_PROXY)
+    inject_env = bool(app.get("injectEnv", True))
+    include_all_proxy = bool(app.get("includeAllProxy", False))
+    chromium = bool(app.get("chromium", False))
+    port_file = _cmd_clean(str(_runtime_port_file()))
+
+    lines = [
+        "@echo off",
+        "setlocal EnableExtensions DisableDelayedExpansion",
+        "",
+        'set "HW_PORT="',
+        f'set "HW_PORT_FILE={port_file}"',
+        'if exist "%HW_PORT_FILE%" set /p HW_PORT=<"%HW_PORT_FILE%"',
+        'if defined HW_PORT set "HW_PORT=%HW_PORT: =%"',
+        'set "HW_PROXY_FLAGS="',
+        "if defined HW_PORT (",
+    ]
+    if inject_env:
+        lines += [
+            '  set "HTTP_PROXY=http://127.0.0.1:%HW_PORT%"',
+            '  set "HTTPS_PROXY=http://127.0.0.1:%HW_PORT%"',
+            f'  set "NO_PROXY={no_proxy}"',
+        ]
+        if include_all_proxy:
+            lines.append('  set "ALL_PROXY=socks5h://127.0.0.1:%HW_PORT%"')
+    if chromium:
+        lines.append('  set "HW_PROXY_FLAGS=--proxy-server=http://127.0.0.1:%HW_PORT% --proxy-bypass-list=<-loopback>;localhost;127.0.0.1"')
+    lines += [
+        ")",
+        "",
+        f'set "HW_APP={exe}"',
+        'if not exist "%HW_APP%" (',
+        '  echo Application not found: "%HW_APP%"',
+        "  pause",
+        "  exit /b 1",
+        ")",
+        "",
+    ]
+    parts = [f'start "" /D "{workdir}" "%HW_APP%"']
+    if orig_args:
+        parts.append(orig_args)
+    if chromium:
+        parts.append("%HW_PROXY_FLAGS%")
+    if extra_args:
+        parts.append(extra_args)
+    parts.append("%*")
+    lines.append(" ".join(parts))
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _safe_cmd_filename(name):
+    cleaned = "".join(c for c in str(name or "App") if c not in r'<>:"/\|?*').strip(" .")
+    return f"{cleaned or 'App'} (HarborWing).cmd"
+
+
+def preview_cmd_script(app_id):
+    state = load_state()
+    app = next((a for a in state["apps"] if a["id"] == app_id), None)
+    if not app:
+        raise ValueError("未找到对应的托管应用")
+    return build_cmd_script(app), _safe_cmd_filename(app.get("name"))
+
+
+def export_cmd_script(app_id):
+    if not WINDOWS:
+        raise RuntimeError("动态 .cmd 启动脚本仅支持 Windows 系统")
+    script, file_name = preview_cmd_script(app_id)
+    desk = _desktop_dir()
+    out_dir = desk if desk.is_dir() else _launchers_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / file_name
+    target.write_text(script, encoding="utf-8")
+    return file_name
 
 
 def _run_ps_json(script, env_extra=None, timeout=15):
@@ -175,8 +308,14 @@ def _run_ps_json(script, env_extra=None, timeout=15):
     env = os.environ.copy()
     if env_extra:
         env.update(env_extra)
+    utf8_prefix = (
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+    )
+    encoded = base64.b64encode((utf8_prefix + script).encode("utf-16le")).decode("ascii")
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -187,7 +326,7 @@ def _run_ps_json(script, env_extra=None, timeout=15):
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or "PowerShell 执行失败").strip()[:160])
-    out = (proc.stdout or "").strip()
+    out = (proc.stdout or "").lstrip("\ufeff").strip()
     return json.loads(out) if out else None
 
 
@@ -262,21 +401,25 @@ def scan_mac_apps():
 
 
 def scan_shortcuts():
-    """Scan current-user Desktop and Start Menu shortcuts (read-only)."""
+    """Scan current-user Desktop, Taskbar Pinned, and Start Menu shortcuts (read-only)."""
     if b.MAC_APP:
         return scan_mac_apps()
     if not WINDOWS:
         return []
     script = r"""
 $ws = New-Object -ComObject WScript.Shell
+$desk = [Environment]::GetFolderPath('Desktop')
+$taskbar = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+$start = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $roots = @(
-  [Environment]::GetFolderPath('Desktop'),
-  (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
-) | Where-Object { $_ -and (Test-Path $_) }
+  @{ path = $desk; label = '桌面' },
+  @{ path = $taskbar; label = '任务栏' },
+  @{ path = $start; label = '开始菜单' }
+) | Where-Object { $_.path -and (Test-Path $_.path) }
 $out = @()
 $seen = @{}
-foreach ($root in $roots) {
-  Get-ChildItem -Path $root -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 220 | ForEach-Object {
+foreach ($item in $roots) {
+  Get-ChildItem -Path $item.path -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 240 | ForEach-Object {
     try {
       $s = $ws.CreateShortcut($_.FullName)
       $t = $s.TargetPath
@@ -291,7 +434,7 @@ foreach ($root in $roots) {
             args = $s.Arguments
             workdir = $s.WorkingDirectory
             icon = $s.IconLocation
-            source = if ($root -eq [Environment]::GetFolderPath('Desktop')) { '桌面' } else { '开始菜单' }
+            source = $item.label
           }
         }
       }
@@ -305,7 +448,10 @@ if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compr
         raw = [raw]
     state = load_state()
     hosted_shortcuts = {str(a.get("shortcut") or "").lower() for a in state["apps"] if a.get("shortcut")}
+    hosted_exes = {str(a.get("exe") or "").lower() for a in state["apps"] if a.get("exe")}
     items = []
+    seen_exes = set()
+    source_rank = {"桌面": 0, "任务栏": 1, "本机安装": 2, "开始菜单": 3}
     for entry in raw:
         name = str(entry.get("name") or "").strip()
         exe = str(entry.get("exe") or "").strip()
@@ -315,7 +461,9 @@ if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compr
             continue
         if Path(exe).name.lower() in ("wscript.exe", "cscript.exe", "cmd.exe", "powershell.exe", "pwsh.exe"):
             continue
+        seen_exes.add(exe.lower())
         prio = 0 if any(h in low for h in PRIORITY_HINTS) else 1
+        preset = preset_defaults(exe)
         items.append({
             "name": name,
             "shortcut": lnk,
@@ -325,14 +473,43 @@ if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compr
             "workdir": str(entry.get("workdir") or ""),
             "icon": str(entry.get("icon") or ""),
             "source": str(entry.get("source") or "桌面"),
-            "chromium": is_chromium_exe(exe),
+            "chromium": preset["chromium"],
+            "suggestedArgs": preset["extraArgs"],
             "alreadyAdded": lnk.lower() in hosted_shortcuts,
             "_prio": prio,
         })
-    items.sort(key=lambda x: (x["_prio"], x["source"] != "桌面", x["name"].lower()))
+    # Also detect direct Antigravity installation even when no desktop/start-menu shortcut exists
+    for cand in (
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "antigravity" / "Antigravity.exe",
+        Path(os.environ.get("USERPROFILE", "")) / "AppData" / "Local" / "Programs" / "antigravity" / "Antigravity.exe",
+    ):
+        try:
+            if cand.is_file():
+                resolved = str(cand.resolve())
+                if resolved.lower() not in seen_exes:
+                    seen_exes.add(resolved.lower())
+                    preset = preset_defaults(resolved)
+                    items.append({
+                        "name": "Antigravity",
+                        "shortcut": "",
+                        "exe": resolved,
+                        "exeName": cand.name,
+                        "args": "",
+                        "workdir": str(cand.parent),
+                        "icon": f"{resolved},0",
+                        "source": "本机安装",
+                        "chromium": preset["chromium"],
+                        "suggestedArgs": preset["extraArgs"],
+                        "alreadyAdded": resolved.lower() in hosted_exes,
+                        "_prio": 0,
+                    })
+                break
+        except OSError:
+            pass
+    items.sort(key=lambda x: (x["_prio"], source_rank.get(x["source"], 9), x["name"].lower()))
     for x in items:
         x.pop("_prio", None)
-    return items[:80]
+    return items[:90]
 
 
 def _make_id(name, exe, shortcut):
@@ -349,13 +526,14 @@ def _desktop_dir():
 
 
 def _write_launcher_file(app):
-    LAUNCHERS_DIR.mkdir(parents=True, exist_ok=True)
-    vbs = LAUNCHERS_DIR / f"{app['id']}.vbs"
+    ldir = _launchers_dir()
+    ldir.mkdir(parents=True, exist_ok=True)
+    vbs = ldir / f"{app['id']}.vbs"
     vbs.write_text(build_vbs_script(app), encoding="utf-16")
     return vbs
 
 
-def add_app(name, path, chromium=None, inject_env=True, no_proxy=DEFAULT_NO_PROXY, extra_args="", auto_host=True, create_desktop_lnk=False):
+def add_app(name, path, chromium=None, inject_env=True, no_proxy=DEFAULT_NO_PROXY, extra_args=None, auto_host=True, create_desktop_lnk=False, include_all_proxy=None):
     raw_path = str(path or "").strip().strip('"')
     if not raw_path:
         raise ValueError("请输入软件的 .exe 或 .lnk 快捷方式路径")
@@ -404,6 +582,10 @@ def add_app(name, path, chromium=None, inject_env=True, no_proxy=DEFAULT_NO_PROX
         if not shortcut and not existing.get("shortcut") and str(existing.get("exe") or "").lower() == exe.lower():
             raise ValueError("该程序已在托管列表中")
 
+    preset = preset_defaults(exe)
+    resolved_extra = preset["extraArgs"] if extra_args is None else str(extra_args)
+    resolved_all_proxy = preset["includeAllProxy"] if include_all_proxy is None else bool(include_all_proxy)
+
     app = {
         "id": _make_id(display, exe, shortcut),
         "name": display,
@@ -414,10 +596,11 @@ def add_app(name, path, chromium=None, inject_env=True, no_proxy=DEFAULT_NO_PROX
         "icon": icon,
         "shortcut": shortcut,
         "createdShortcut": bool(create_desktop_lnk and p.suffix.lower() == ".exe" and shortcut),
-        "chromium": is_chromium_exe(exe) if chromium is None else bool(chromium),
+        "chromium": preset["chromium"] if chromium is None else bool(chromium),
         "injectEnv": bool(inject_env),
+        "includeAllProxy": resolved_all_proxy,
         "noProxy": str(no_proxy or DEFAULT_NO_PROXY).strip() or DEFAULT_NO_PROXY,
-        "extraArgs": str(extra_args or "").strip()[:200],
+        "extraArgs": str(resolved_extra or "").strip()[:600],
         "hosted": False,
         "backup": None,
     }
@@ -461,7 +644,7 @@ def toggle_host(app_id, enable):
         )
         app["hosted"] = True
     else:
-        vbs = LAUNCHERS_DIR / f"{app['id']}.vbs"
+        vbs = _launchers_dir() / f"{app['id']}.vbs"
         if lnk and Path(lnk).is_file():
             if app.get("createdShortcut"):
                 try:
@@ -486,7 +669,7 @@ def toggle_host(app_id, enable):
     return app
 
 
-def update_app(app_id, chromium=None, inject_env=None, no_proxy=None, extra_args=None):
+def update_app(app_id, chromium=None, inject_env=None, no_proxy=None, extra_args=None, include_all_proxy=None):
     state = load_state()
     app = next((a for a in state["apps"] if a["id"] == app_id), None)
     if not app:
@@ -495,10 +678,12 @@ def update_app(app_id, chromium=None, inject_env=None, no_proxy=None, extra_args
         app["chromium"] = bool(chromium)
     if inject_env is not None:
         app["injectEnv"] = bool(inject_env)
+    if include_all_proxy is not None:
+        app["includeAllProxy"] = bool(include_all_proxy)
     if no_proxy is not None:
         app["noProxy"] = str(no_proxy).strip() or DEFAULT_NO_PROXY
     if extra_args is not None:
-        app["extraArgs"] = str(extra_args).strip()[:200]
+        app["extraArgs"] = str(extra_args).strip()[:600]
     if app.get("hosted"):
         _write_launcher_file(app)
     save_state(state)
@@ -532,18 +717,19 @@ def launch_now(app_id, port=None):
     env = os.environ.copy()
     if active_port and app.get("injectEnv", True):
         http_url = f"http://127.0.0.1:{active_port}"
-        socks_url = f"socks5h://127.0.0.1:{active_port}"
         no_proxy = app.get("noProxy") or DEFAULT_NO_PROXY
         env.update({
             "HTTP_PROXY": http_url,
             "HTTPS_PROXY": http_url,
             "http_proxy": http_url,
             "https_proxy": http_url,
-            "ALL_PROXY": socks_url,
-            "all_proxy": socks_url,
             "NO_PROXY": no_proxy,
             "no_proxy": no_proxy,
         })
+        if app.get("includeAllProxy", False):
+            socks_url = f"socks5h://127.0.0.1:{active_port}"
+            env["ALL_PROXY"] = socks_url
+            env["all_proxy"] = socks_url
     cmd = [str(exe)]
     if app.get("args"):
         cmd.extend(shlex.split(app["args"], posix=not WINDOWS))
@@ -575,7 +761,7 @@ def _broadcast_env_change():
         pass
 
 
-def set_user_env(enable, port, no_proxy=None, auto_clear=None):
+def set_user_env(enable, port, no_proxy=None, auto_clear=None, include_all_proxy=None, *, _keep_enabled=False):
     if not WINDOWS:
         raise RuntimeError("用户级环境变量同步仅支持 Windows 系统")
     state = load_state()
@@ -584,6 +770,8 @@ def set_user_env(enable, port, no_proxy=None, auto_clear=None):
         ecfg["noProxy"] = str(no_proxy).strip() or DEFAULT_NO_PROXY
     if auto_clear is not None:
         ecfg["autoClear"] = bool(auto_clear)
+    if include_all_proxy is not None:
+        ecfg["includeAllProxy"] = bool(include_all_proxy)
     p = int(port or 7890)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ENV_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
         if enable:
@@ -592,12 +780,17 @@ def set_user_env(enable, port, no_proxy=None, auto_clear=None):
             vals = {
                 "HTTP_PROXY": [f"http://127.0.0.1:{p}", winreg.REG_SZ],
                 "HTTPS_PROXY": [f"http://127.0.0.1:{p}", winreg.REG_SZ],
-                "ALL_PROXY": [f"socks5h://127.0.0.1:{p}", winreg.REG_SZ],
                 "NO_PROXY": [ecfg["noProxy"], winreg.REG_SZ],
             }
+            if ecfg.get("includeAllProxy", False):
+                vals["ALL_PROXY"] = [f"socks5h://127.0.0.1:{p}", winreg.REG_SZ]
+            else:
+                # Restore original ALL_PROXY (or clear it) so Go/Node/Electron sidecars don't hit socks5h://
+                vals["ALL_PROXY"] = (ecfg.get("backup") or {}).get("ALL_PROXY")
             for name, val in vals.items():
                 b.write(k, name, val)
             ecfg["enabled"] = True
+            ecfg["active"] = True
         else:
             bk = ecfg.get("backup")
             if isinstance(bk, dict):
@@ -607,7 +800,9 @@ def set_user_env(enable, port, no_proxy=None, auto_clear=None):
                 for name in ENV_VARS:
                     b.write(k, name, None)
             ecfg["backup"] = None
-            ecfg["enabled"] = False
+            ecfg["active"] = False
+            if not _keep_enabled:
+                ecfg["enabled"] = False
     _broadcast_env_change()
     save_state(state)
     return ecfg
@@ -769,12 +964,12 @@ def sync_active_port(port):
 
 def on_service_stop():
     """Clear runtime port so hosted shortcuts launch apps cleanly without dead proxy,
-    and optionally clear HKCU user environment proxy vars."""
+    and optionally clear HKCU user environment proxy vars while remembering enabled state."""
     clear_runtime_port()
     state = load_state()
     if WINDOWS and state["env"].get("enabled") and state["env"].get("autoClear", True):
         try:
-            set_user_env(False, 0)
+            set_user_env(False, 0, _keep_enabled=True)
         except Exception:
             pass
 
@@ -806,6 +1001,7 @@ def public_state():
             "hosted": bool(a.get("hosted")),
             "chromium": bool(a.get("chromium")),
             "injectEnv": bool(a.get("injectEnv", True)),
+            "includeAllProxy": bool(a.get("includeAllProxy", False)),
             "noProxy": a.get("noProxy") or DEFAULT_NO_PROXY,
             "extraArgs": a.get("extraArgs") or "",
         }
@@ -815,7 +1011,9 @@ def public_state():
         "apps": apps_out,
         "env": {
             "enabled": bool(state["env"].get("enabled")),
+            "active": bool(state["env"].get("active", state["env"].get("enabled"))),
             "autoClear": bool(state["env"].get("autoClear", True)),
+            "includeAllProxy": bool(state["env"].get("includeAllProxy", False)),
             "noProxy": state["env"].get("noProxy") or DEFAULT_NO_PROXY,
         },
         "tools": tools_out,

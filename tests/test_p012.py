@@ -822,6 +822,126 @@ class TestP012Features(unittest.TestCase):
             self.assertEqual(st3["activePreset"], "global_clean")
             self.assertFalse(st3["cnDirectRisk"])
 
+    def test_cloud_drive_direct_protection_and_rate_split(self):
+        import filters
+        import inherit
+        import processes
+        import traffic_history
+
+        cd = next((c for c in filters.DEFAULT_CHANNELS if c["id"] == "cloud_drive"), None)
+        self.assertIsNotNone(cd)
+        self.assertTrue(cd["enabled"])
+        self.assertEqual(cd["exit"], "DIRECT")
+
+        actions = {"PROXY": "PROXY", "DIRECT": "DIRECT", "BLOCK": "REJECT"}
+        rules = filters.compile_channels(filters.DEFAULT_CHANNELS, actions, [])
+        self.assertIn("PROCESS-NAME,QuarkCloudDrive.exe,DIRECT", rules)
+        self.assertIn("PROCESS-NAME,baidunetdisk.exe,DIRECT", rules)
+        self.assertIn("PROCESS-NAME,aDrive.exe,DIRECT", rules)
+        self.assertIn("PROCESS-NAME,Thunder.exe,DIRECT", rules)
+        self.assertIn("PROCESS-NAME,qbittorrent.exe,DIRECT", rules)
+        self.assertIn("DOMAIN-SUFFIX,alicloudccp.com,DIRECT", rules)
+        self.assertIn("DOMAIN-SUFFIX,baidupcs.com,DIRECT", rules)
+
+        # User override fallback: switch cloud_drive exit to PROXY or disable
+        proxy_ch = [dict(cd, exit="PROXY")]
+        proxy_rules = filters.compile_channels(proxy_ch, actions, [{"name": "HK"}])
+        self.assertIn("PROCESS-NAME,QuarkCloudDrive.exe,PROXY", proxy_rules)
+        self.assertIn("DOMAIN-SUFFIX,alicloudccp.com,PROXY", proxy_rules)
+        self.assertEqual(filters.compile_channels([dict(cd, enabled=False)], actions, []), [])
+
+        # System bypass & built-in CN list include cloud drive CDNs
+        for host in ("alicloudccp.com", "myquark.cn", "baidupcs.com", "115cdn.com", "xycdn.com"):
+            self.assertIn(host, filters._BUILTIN_CN_DOMAINS)
+        self.assertIn("*alicloudccp.com", inherit.COMMON_CN_BYPASS)
+        self.assertIn("*baidupcs.com", inherit.COMMON_CN_BYPASS)
+
+        # Traffic history classifies both cloud-drive domains and PCDN IP flows by process name
+        self.assertEqual(traffic_history.classify("dl.alicloudccp.com", ""), "cloud_drive")
+        self.assertEqual(traffic_history.classify("203.0.113.45", "QuarkCloudDrive.exe"), "cloud_drive")
+        self.assertEqual(traffic_history.classify("203.0.113.45", "baidunetdisk.exe"), "cloud_drive")
+
+        # processes.describe splits proxy vs direct totals from exitTotals and matches process channels
+        class FakeCore:
+            def call(self, op):
+                return {
+                    "uploadTotal": 300,
+                    "downloadTotal": 5000,
+                    "exitTotals": {"DIRECT": [100, 4200], "N0": [200, 800], "REJECT": [0, 0]},
+                    "connections": [
+                        {
+                            "id": "pcdn-1",
+                            "metadata": {"host": "", "destinationIP": "203.0.113.45", "destinationPort": 443,
+                                         "network": "tcp", "process": "QuarkCloudDrive.exe"},
+                            "chains": ["DIRECT"], "rule": "PROCESS-NAME", "upload": 100, "download": 4200,
+                        }
+                    ],
+                    "closed": [],
+                }
+
+        snap = processes.describe(FakeCore(), 7890, {"N0": "HK-01"},
+                                  channels=filters.DEFAULT_CHANNELS, tracker=processes.ChannelTracker())
+        self.assertEqual(snap["directUp"], 100)
+        self.assertEqual(snap["directDown"], 4200)
+        self.assertEqual(snap["proxyUp"], 200)
+        self.assertEqual(snap["proxyDown"], 800)
+        self.assertEqual(snap["channels"]["cloud_drive"]["down"], 4200)
+        self.assertEqual(snap["rows"][0]["channels"], ["cloud_drive"])
+
+    def test_advanced_config_opt_in_and_safe_override(self):
+        import copy
+        import bridge
+        import service
+
+        node = [{"name": "US-01", "type": "http", "server": "198.51.100.1", "port": 8080}]
+        # 1. Default (all sections disabled) produces byte-for-byte identical config
+        base_cfg = bridge.config(node, 0, 7890, "PROXY", "DIRECT example.org")
+        same_cfg = bridge.config(node, 0, 7890, "PROXY", "DIRECT example.org", advanced=bridge.DEFAULT_ADVANCED)
+        self.assertEqual(base_cfg, same_cfg)
+
+        # 2. Enabling all 5 sections applies cleanly
+        adv = copy.deepcopy(bridge.DEFAULT_ADVANCED)
+        adv["network"].update(enabled=True, allowLan=True, ipv6=True, tcpConcurrent=True, findProcessMode="strict", keepAliveIdle=30, keepAliveInterval=20, logLevel="info")
+        adv["dns"].update(enabled=True, enhancedMode="fake-ip", fakeIpRange="198.18.0.1/16", nameservers="223.5.5.5\n119.29.29.29", fallback="https://dns.google/dns-query", fakeIpFilter="+.corp.local")
+        adv["ntp"].update(enabled=True, server="ntp.aliyun.com", port=123, interval=45, writeToSystem=False)
+        adv["extraRules"].update(enabled=True, prepend="DOMAIN-SUFFIX,pre.example,DIRECT", append="PROCESS-NAME,tool.exe,PROXY")
+        adv["override"].update(enabled=True, content="unified-delay: true\nhosts:\n  demo.local: 127.0.0.1\n")
+
+        cfg = bridge.config(node, 0, 7890, "PROXY", "DIRECT example.org", advanced=adv)
+        self.assertTrue(cfg["allow-lan"])
+        self.assertEqual(cfg["bind-address"], "*")
+        self.assertTrue(cfg["ipv6"])
+        self.assertTrue(cfg["tcp-concurrent"])
+        self.assertEqual(cfg["find-process-mode"], "strict")
+        self.assertEqual(cfg["keep-alive-idle"], 30)
+        self.assertEqual(cfg["log-level"], "info")
+        self.assertEqual(cfg["dns"]["nameserver"], ["223.5.5.5", "119.29.29.29"])
+        self.assertIn("+.corp.local", cfg["dns"]["fake-ip-filter"])
+        self.assertEqual(cfg["ntp"]["server"], "ntp.aliyun.com")
+        self.assertEqual(cfg["rules"][0], "DOMAIN-SUFFIX,pre.example,DIRECT")
+        self.assertEqual(cfg["rules"][-2], "PROCESS-NAME,tool.exe,N0")
+        self.assertEqual(cfg["rules"][-1], "MATCH,N0")
+        self.assertTrue(cfg["unified-delay"])
+        self.assertEqual(cfg["hosts"]["demo.local"], "127.0.0.1")
+
+        # 3. Protected keys in override are rejected
+        bad_adv = copy.deepcopy(bridge.DEFAULT_ADVANCED)
+        bad_adv["override"].update(enabled=True, content="secret: leaked\n")
+        with self.assertRaises(ValueError):
+            bridge.normalize_advanced(bad_adv, strict=True)
+
+        # 4. Service command persists, validates, and resets
+        events = []
+        with mock.patch("service.b.load", return_value={}), \
+             mock.patch("service.b.save"), \
+             mock.patch("service.b.autostart_get", return_value=False):
+            svc = service.Service(events.append)
+            asyncio.run(svc.execute({"cmd": "advanced", "section": "ntp", "data": {"enabled": True, "server": "time.cloudflare.com", "port": 123, "interval": 60}}))
+            self.assertTrue(svc.data["advanced"]["ntp"]["enabled"])
+            self.assertEqual(svc.data["advanced"]["ntp"]["server"], "time.cloudflare.com")
+            asyncio.run(svc.execute({"cmd": "advanced", "reset": True}))
+            self.assertFalse(svc.data["advanced"]["ntp"]["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

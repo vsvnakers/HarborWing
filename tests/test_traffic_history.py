@@ -157,6 +157,8 @@ class UsageTests(unittest.TestCase):
         next(ch for ch in legacy if ch["id"]=="antigravity").update(enabled=True, exit="N1")
         rules = routes()
         self.assertLess(rules.index(ag+"N1"), rules.index(ag+"N0"))
+        self.assertIn("PROCESS-NAME,Antigravity.exe,N1", rules)
+        self.assertIn("PROCESS-NAME,language_server.exe,N1", rules)
         self.assertIn("DOMAIN-SUFFIX,gemini.google.com,N0", rules)
         self.assertIn("DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,N0", rules)
         self.assertNotIn("DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,N1", rules)

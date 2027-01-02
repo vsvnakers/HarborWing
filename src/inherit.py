@@ -245,6 +245,9 @@ COMMON_CN_BYPASS = [
     "*zjcdn.com", "*zjbyte.net", "*snssdk.com", "*volcglb.com", "*volccdn.com",
     "*huya.com", "*msstatic.com", "*douyu.com", "*douyucdn.cn", "*kuaishou.com", "*kwimgs.com",
     "*wscdns.com", "*bdydns.com", "*ovscdns.com", "*trpcdn.net",
+    "*quark.cn", "*myquark.cn", "*uc.cn", "*ucweb.com", "*alicloudccp.com",
+    "*aliyundrive.com", "*alipan.com", "*baidupcs.com", "*pan.baidu.com",
+    "*115.com", "*115cdn.com", "*123pan.com", "*123pan.cn", "*xunlei.com", "*sandai.net", "*xycdn.com", "*weiyun.com",
     "*mi.com", "*huawei.com",
     "*cmbchina.com", "*pingan.com", "*ccb.com", "*abchina.com", "*bankcomm.com", "*.cn",
 ]

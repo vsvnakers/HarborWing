@@ -16,6 +16,7 @@ let channelsCollapsed=prefGet('hw_ch_collapsed','0')==='1';
 let activeGroup=prefGet('hw_active_grp','')||'';
 let chMonCollapsed=prefGet('hw_ch_chart_collapsed','1')==='1';
 let selectedMonCh=prefGet('hw_ch_mon_sel','')||'';
+let railCollapsed=prefGet('hw_rail_collapsed','0')==='1';
 let connFilterCh='';
 let liveRates={up:0,down:0};
 let chHistory={},chLatest={};
@@ -47,7 +48,7 @@ const bgPresets=[
  ['sunset','background:linear-gradient(135deg,#fde68a,#f472b6,#6366f1)'],
  ['custom','background:linear-gradient(135deg,var(--tint),var(--bg))']
 ];
-const defaultAppearance=()=>({style:'harbor',bgPreset:'none',bgOpacity:55,bgBlur:6,cardOpacity:86,radius:'standard',hasBg:false,lang:'zh'});
+const defaultAppearance=()=>({style:'harbor',bgPreset:'none',bgOpacity:55,bgBlur:6,cardOpacity:86,radius:'standard',font:'system',hasBg:false,lang:'zh'});
 let wallpaperUri='';
 let state={running:false,nodes:[],regions:[],sources:[],channels:[],bypass:[],nodeHealth:{},autoFast:false,fallback:true,startupMode:'manual',autostart:false,appHost:{apps:[],env:{enabled:false,autoClear:true,noProxy:'localhost,127.0.0.1,::1'},tools:[]},appearance:defaultAppearance(),mode:'follow',theme:'auto',delays:{},default:'DIRECT',port:0,started:0};
 let scannedApps=[];
@@ -60,13 +61,25 @@ const navTitle=k=>t('nav_'+k);
 const actTitle=k=>t('act_'+k);
 const modeTitle=k=>t('mode_'+k);
 const modeDesc=k=>t('mode_'+k+'_desc');
-const pageLink=k=>'<button title="'+navTitle(k)+'" data-page="'+k+'">'+icon(k)+navTitle(k)+'</button>';
+const pageLink=k=>'<button title="'+navTitle(k)+'" data-page="'+k+'">'+icon(k)+'<span class="nav-lbl">'+navTitle(k)+'</span></button>';
+function applyRailState(){
+ document.body.classList.toggle('rail-mini',railCollapsed);
+ const lbl=t(railCollapsed?'rail_expand':'rail_collapse');
+ const el=$('hdrRailToggle');
+ if(el){
+  el.innerHTML=icon('sidebar',17);
+  el.title=lbl+' (Ctrl+B)';
+  el.setAttribute('aria-label',lbl);
+  el.setAttribute('aria-expanded',String(!railCollapsed));
+ }
+}
 function drawNav(){
  $('nav').innerHTML='<small>'+t('nav_work')+'</small>'+['home','nodes','subs'].map(pageLink).join('')+'<small>'+t('nav_net')+'</small>'+['connections','clinic','rules','apps','logs'].map(pageLink).join('');
- $('settingsLink').innerHTML=icon('settings')+navTitle('settings');
+ $('settingsLink').innerHTML=icon('settings')+'<span class="nav-lbl">'+navTitle('settings')+'</span>';
  $('settingsLink').title=navTitle('settings');
  $('title').textContent=navTitle(page);
  document.querySelectorAll('aside [data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===page));
+ applyRailState();
 }
 const empty=(glyph,title,note,extra='')=>'<div class="empty"><i>'+icon(glyph,26)+'</i><strong>'+title+'</strong><p>'+note+'</p>'+extra+'</div>';
 const display=(n,rate=false)=>{
@@ -222,6 +235,7 @@ function usageName(row,by=usageBy){
  if(by==='address')return row.name||t('usage_hidden');
  if(by==='service'){
   if(['cloudcode','other','unassigned'].includes(row.id))return t('usage_'+row.id);
+  if(row.id==='cloud_drive')return t('ch_cloud_drive');
   return row.name||t('usage_past');
  }
  return row.name||(['system','direct','unassigned'].includes(row.id)?t('usage_'+row.id):t('usage_old')+' · '+row.id.slice(0,6));
@@ -488,10 +502,14 @@ function init(){
  if($('bypassInput'))$('bypassInput').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();click('bypassAdd');}};
  if($('clinicInput'))$('clinicInput').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();click('runClinic');}};
  $('appScanQuery').oninput=drawAppScan;
- $('envAutoClear').onchange=()=>{
+ const syncEnvOpts=()=>{
    const env=(state.appHost||{}).env||{};
-   send('appHost',{action:'env',enabled:!!env.enabled,autoClear:$('envAutoClear').checked,noProxy:$('envNoProxy').value});
+   send('appHost',{action:'env',enabled:!!env.enabled,autoClear:$('envAutoClear').checked,includeAllProxy:!!$('envAllProxy')?.checked,noProxy:$('envNoProxy').value});
  };
+ $('envAutoClear').onchange=syncEnvOpts;
+ if($('envAllProxy'))$('envAllProxy').onchange=syncEnvOpts;
+ $('advList')?.addEventListener('input',()=>{advDirty=true;});
+ $('advList')?.addEventListener('change',()=>{advDirty=true;});
  $('theme').onchange=()=>changeTheme($('theme').value);
  for(const id of ['headerLang','langMode']){
    const select=$(id);
@@ -503,6 +521,7 @@ function init(){
    select.onchange=()=>updateAppearance({lang:select.value});
  }
  $('radiusMode').onchange=()=>updateAppearance({radius:$('radiusMode').value});
+ if($('fontMode'))$('fontMode').onchange=()=>updateAppearance({font:$('fontMode').value});
  for(const [id,key,unit] of [['bgOpacity','bgOpacity','%'],['bgBlur','bgBlur','px'],['cardOpacity','cardOpacity','%']]){
    $(id).oninput=()=>{
      state.appearance={...defaultAppearance(),...(state.appearance||{}),[key]:Number($(id).value)};
@@ -550,6 +569,9 @@ function init(){
    if(e.key==='Enter'&&e.target.matches('.node')){e.preventDefault();e.target.click()}
    if(['Enter',' '].includes(e.key)&&e.target.matches('.sub-card[data-do=selectSource]')){e.preventDefault();e.target.click()}
    if(['Enter',' '].includes(e.key)&&e.target.matches('g[data-do=usageZoom]')){e.preventDefault();click('usageZoom',e.target.dataset.arg)}
+   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&!e.altKey&&e.key.toLowerCase()==='b'&&!e.target.matches('input,textarea,select')){
+    e.preventDefault();click('toggleRail');return;
+   }
    if(!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='f')return;
    e.preventDefault();
    if(page!=='connections')go('nodes');
@@ -642,8 +664,10 @@ function applyAppearance(){
  for(const option of $('autoRegion').options)if(option.value)option.textContent=regionLabel(option.value);
  $('pause').textContent=t(pause?'conn_resume':'conn_pause');
  const root=document.documentElement;
+ const fontVal=(a.font==='clean'?'modern':a.font)||'system';
  root.dataset.style=a.style||'harbor';
  root.dataset.radius=a.radius||'standard';
+ root.dataset.font=fontVal;
  const activeBg=(a.bgPreset==='custom'&&wallpaperUri)?'custom':(a.bgPreset==='custom'?'none':(a.bgPreset||'none'));
  document.body.dataset.bg=activeBg;
  document.body.classList.toggle('has-bg',activeBg!=='none');
@@ -655,6 +679,7 @@ function applyAppearance(){
  const layer=$('bgLayer');
  if(layer)layer.style.backgroundImage=activeBg==='custom'?'url("'+wallpaperUri+'")':'';
  if($('radiusMode'))$('radiusMode').value=a.radius||'standard';
+ if($('fontMode'))$('fontMode').value=fontVal;
  if($('bgOpacity')){$('bgOpacity').value=a.bgOpacity;$('bgOpacityVal').textContent=a.bgOpacity+'%';}
  if($('bgBlur')){$('bgBlur').value=a.bgBlur;$('bgBlurVal').textContent=a.bgBlur+'px';}
  if($('cardOpacity')){$('cardOpacity').value=a.cardOpacity;$('cardOpacityVal').textContent=a.cardOpacity+'%';}
@@ -743,20 +768,27 @@ function showPlotHover(e,el,tip,series){
  const ratio=Math.max(0,Math.min(1,(e.clientX-r.left-left)/Math.max(1,end-left)));
  const ts=series.at(-1).at-60*(1-ratio);
  const sample=series.reduce((p,q)=>Math.abs(p.at-ts)<Math.abs(q.at-ts)?p:q);
+ const hasDirect=series.some(s=>s.hasSplit&&s.directDown>0);
  const guide=el.querySelector('.plot-guide');
  if(guide){
-  const max=niceCeil(Math.max(1024,...series.flatMap(s=>[s.down,s.up])));
+  const max=niceCeil(Math.max(1024,...series.flatMap(s=>hasDirect?[s.proxyDown||0,s.directDown||0,s.up]:[s.down,s.up])));
   const px=Math.max(left,Math.min(end,end-(end-left)*(series.at(-1).at-sample.at)/60));
-  const yDown=bottom-(bottom-top)*Math.min(max,sample.down)/max;
-  const yUp=bottom-(bottom-top)*Math.min(max,sample.up)/max;
+  const yVal=v=>bottom-(bottom-top)*Math.min(max,Math.max(0,v||0))/max;
   guide.style.display='';
-  const ln=guide.querySelector('line'),c1=guide.querySelector('.pd-down'),c2=guide.querySelector('.pd-up');
+  const ln=guide.querySelector('line'),c1=guide.querySelector('.pd-down'),c2=guide.querySelector('.pd-up'),c3=guide.querySelector('.pd-direct');
   if(ln){ln.setAttribute('x1',px.toFixed(1));ln.setAttribute('x2',px.toFixed(1));}
-  if(c1){c1.setAttribute('cx',px.toFixed(1));c1.setAttribute('cy',yDown.toFixed(1));}
-  if(c2){c2.setAttribute('cx',px.toFixed(1));c2.setAttribute('cy',yUp.toFixed(1));}
+  if(c1){c1.setAttribute('cx',px.toFixed(1));c1.setAttribute('cy',yVal(hasDirect?sample.proxyDown:sample.down).toFixed(1));}
+  if(c2){c2.setAttribute('cx',px.toFixed(1));c2.setAttribute('cy',yVal(sample.up).toFixed(1));}
+  if(c3){c3.style.display=hasDirect?'':'none';c3.setAttribute('cx',px.toFixed(1));c3.setAttribute('cy',yVal(sample.directDown).toFixed(1));}
  }
  tip.hidden=false;
- tip.innerHTML='<span class="ph-item"><i class="ph-dot down"></i>↓ '+esc(fmt(sample.down,true))+'</span><span class="ph-item"><i class="ph-dot up"></i>↑ '+esc(fmt(sample.up,true))+'</span>';
+ if(hasDirect){
+  tip.innerHTML='<span class="ph-item"><i class="ph-dot down"></i>'+esc(t('rate_proxy'))+' ↓ '+esc(fmt(sample.proxyDown||0,true))+'</span>'
+    +'<span class="ph-item"><i class="ph-dot direct"></i>'+esc(t('rate_direct'))+' ↓ '+esc(fmt(sample.directDown||0,true))+'</span>'
+    +'<span class="ph-item"><i class="ph-dot up"></i>↑ '+esc(fmt(sample.up,true))+'</span>';
+ }else{
+  tip.innerHTML='<span class="ph-item"><i class="ph-dot down"></i>↓ '+esc(fmt(sample.down,true))+'</span><span class="ph-item"><i class="ph-dot up"></i>↑ '+esc(fmt(sample.up,true))+'</span>';
+ }
  const tw=tip.offsetWidth||164;
  tip.style.left=Math.min(w-tw-6,Math.max(6,e.clientX-r.left-tw/2))+'px';
 }
@@ -766,8 +798,9 @@ function renderTrafficSvg(el,series,gradPrefix,label){
  if(w<100||h<50)return;
  const left=56,end=w-10,bottom=h-24,top=10;
  const pts=series||[];
- const max=niceCeil(Math.max(1024,...pts.flatMap(s=>[s.down,s.up])));
- const x=tSec=>end-(end-left)*tSec/60,y=v=>bottom-(bottom-top)*Math.min(max,Math.max(0,v))/max;
+ const hasDirect=pts.some(s=>s.hasSplit&&s.directDown>0);
+ const max=niceCeil(Math.max(1024,...pts.flatMap(s=>hasDirect?[s.proxyDown||0,s.directDown||0,s.up]:[s.down,s.up])));
+ const x=tSec=>end-(end-left)*tSec/60,y=v=>bottom-(bottom-top)*Math.min(max,Math.max(0,v||0))/max;
  let output='';
  const fmtTick=v=>v<=0?'0':fmt(v).replace(/\.0(?=\s)/,'');
  for(const [idx,v] of [0,max/2,max].entries()){
@@ -775,17 +808,20 @@ function renderTrafficSvg(el,series,gradPrefix,label){
  }
  for(const tSec of [60,45,30,15,0])output+='<text text-anchor="middle" x="'+x(tSec).toFixed(1)+'" y="'+(h-4)+'">'+(tSec?'-'+tSec+'s':t('traffic_now'))+'</text>';
  let defs='';
- for(const [k,c,sw] of [['down','var(--chart-down)','2'],['up','var(--chart-up)','1.75']]){
+ const lines=hasDirect
+  ?[['directDown','var(--green)','1.8','.15','.82'],['proxyDown','var(--chart-down)','2','.24','1'],['up','var(--chart-up)','1.75','.20','1']]
+  :[['down','var(--chart-down)','2','.24','1'],['up','var(--chart-up)','1.75','.22','1']];
+ for(const [k,c,sw,fillOp,strokeOp] of lines){
     if(!pts.length)continue;
     const points=pts.map(s=>[x(pts.at(-1).at-s.at),y(s[k])]);
     const path=smoothPath(points,top,bottom);
     const gid=gradPrefix+k;
-    defs+='<linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="'+c+'" stop-opacity=".24"/><stop offset="80%" stop-color="'+c+'" stop-opacity=".02"/><stop offset="100%" stop-color="'+c+'" stop-opacity="0"/></linearGradient>';
-    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#'+gid+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="'+sw+'" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
+    defs+='<linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="'+c+'" stop-opacity="'+fillOp+'"/><stop offset="80%" stop-color="'+c+'" stop-opacity=".02"/><stop offset="100%" stop-color="'+c+'" stop-opacity="0"/></linearGradient>';
+    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#'+gid+')"/><path d="'+path+'" stroke="'+c+'" stroke-opacity="'+strokeOp+'" stroke-width="'+sw+'" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
     const last=points.at(-1);
-    output+='<circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity=".22" r="6"/><circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" stroke="var(--paper)" stroke-width="1.5" r="3.4"/>';
+    output+='<circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity=".20" r="5.5"/><circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity="'+strokeOp+'" stroke="var(--paper)" stroke-width="1.5" r="3.2"/>';
  }
- output+='<g class="plot-guide" style="display:none" pointer-events="none"><line x1="0" y1="'+top+'" x2="0" y2="'+bottom+'" stroke="var(--sub)" stroke-opacity=".45" stroke-dasharray="3 3"/><circle class="pd-down" r="4" fill="var(--chart-down)" stroke="var(--paper)" stroke-width="2"/><circle class="pd-up" r="3.6" fill="var(--chart-up)" stroke="var(--paper)" stroke-width="2"/></g>';
+ output+='<g class="plot-guide" style="display:none" pointer-events="none"><line x1="0" y1="'+top+'" x2="0" y2="'+bottom+'" stroke="var(--sub)" stroke-opacity=".45" stroke-dasharray="3 3"/><circle class="pd-direct" r="3.8" fill="var(--green)" stroke="var(--paper)" stroke-width="2" style="display:none"/><circle class="pd-down" r="4" fill="var(--chart-down)" stroke="var(--paper)" stroke-width="2"/><circle class="pd-up" r="3.6" fill="var(--chart-up)" stroke="var(--paper)" stroke-width="2"/></g>';
  el.innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+esc(label)+'"><defs>'+defs+'</defs>'+output+'</svg>';
 }
 function plot(){
@@ -885,6 +921,7 @@ function drawRailCard(){
  const rust=state.engine==='rust';
  const port=state.port||state.preferredPort||7890;
  el.className='rail-card '+(state.running?'is-on':'');
+ el.title=(rust?'HarborWing Core':'Mihomo')+' :'+port+' · ↓ '+fmt(liveRates.down,true)+' · ↑ '+fmt(liveRates.up,true);
  el.innerHTML='<div class="rail-top"><span class="rail-dot"></span><strong>'+(rust?'HarborWing Core':'Mihomo')+'</strong><span class="rail-port">:'+(port)+'</span></div>'
   +'<div class="rail-rates"><span><b>↓</b> '+esc(fmt(liveRates.down,true))+'</span><span><b>↑</b> '+esc(fmt(liveRates.up,true))+'</span></div>';
 }
@@ -940,8 +977,12 @@ function stats(sample){
  const dt=oldSample?sample.at-oldSample.at:0;
  const delta=k=>dt>0?Math.max(0,(sample[k]-oldSample[k])/dt):0;
  const up=delta('up'),down=delta('down');
+ const hasSplit=typeof sample.proxyDown==='number'&&typeof sample.directDown==='number'
+  &&oldSample&&typeof oldSample.proxyDown==='number'&&typeof oldSample.directDown==='number'&&dt>0;
+ const proxyDown=hasSplit?delta('proxyDown'):0;
+ const directDown=hasSplit?delta('directDown'):0;
  liveRates={up,down};
- history.push({at:sample.at,up,down});
+ history.push({at:sample.at,up,down,proxyDown,directDown,hasSplit});
  history=history.filter(h=>sample.at-h.at<=60);oldSample=sample;
  const chMap=sample.channels||{};
  chLatest=chMap;
@@ -956,6 +997,17 @@ function stats(sample){
  $('rates').innerHTML=[['down',t('traffic_down'),down],['up',t('traffic_up'),up]].map(([k,title,n])=>{
    const [v,u]=display(n,true);return '<div class="rate"><span>'+icon(k,15)+title+'</span><b>'+v+'</b><small>'+u+'</small></div>'
  }).join('');
+ const splitEl=$('rateSplit');
+ if(splitEl){
+   if(hasSplit&&(directDown>=1024||proxyDown>=1048576)){
+     const [pv,pu]=display(proxyDown,true),[dv,du]=display(directDown,true);
+     splitEl.hidden=false;
+     splitEl.innerHTML='<span class="rs-item"><i class="rs-dot proxy" aria-hidden="true"></i>'+esc(t('rate_proxy'))+' <b>↓ '+pv+' '+pu+'</b></span>'
+       +'<span class="rs-item"><i class="rs-dot direct" aria-hidden="true"></i>'+esc(t('rate_direct'))+' <b>↓ '+dv+' '+du+'</b></span>';
+   }else{
+     splitEl.hidden=true;
+   }
+ }
  $('totals').innerHTML=[['connections',t('summary_active'),sample.count],['down',t('summary_tdown'),fmt(sample.down)],['up',t('summary_tup'),fmt(sample.up)],['nodes',t('summary_nodes'),state.nodes.length]].map(([glyph,title,n])=>'<div class="item"><i>'+icon(glyph,17)+'</i>'+title+'<b>'+n+'</b></div>').join('');
  drawRailCard();
  if(page==='home')plot();
@@ -1183,7 +1235,7 @@ function render(){
  const rsl=$('ruleSourceList');
  if(rsl)rsl.innerHTML=(s.ruleSources||[]).map(r=>'<div class="item wrap"><span class="'+(r.enabled?'tag green':'tag')+'">'+esc(actionLabel(r.action)||r.action)+'</span><span><strong>'+esc(r.name)+'</strong><br><small>'+esc(r.domain)+' · '+t('usage_count',{n:r.count})+(r.updated?' · '+new Date(r.updated*1000).toLocaleString():'')+'</small></span><button class="right" data-do="rsToggle" data-arg="'+esc(r.id)+'">'+(t(r.enabled?'sw_enabled':'disable'))+'</button><button data-do="rsAuto" data-arg="'+esc(r.id)+'">'+(t(r.auto?'geo_auto':'manual'))+'</button><button data-do="rsRefresh" data-arg="'+esc(r.id)+'">'+t('clinic_refresh')+'</button><button class="bare" data-do="rsRemove" data-arg="'+esc(r.id)+'">'+t('ch_del')+'</button></div>').join('')||'<p class="small">'+t('geo_empty')+'</p>';
  portHint();regionChoices();drawPolicyBar();updateHeroDelay();drawRailCard();
- paintTheme();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
+ paintTheme();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();drawAdvanced();
  if(ruleDirty)drawRules();
  if(page==='clinic'){drawClinic();drawClinicHealth(true);drawIncidents(true)}
  if(page==='connections'){drawChannelMonitor();drawConnections();drawUsage();}
@@ -1192,13 +1244,13 @@ const channelGlyphs={
  antigravity:'spark',gemini:'spark',openai:'chat',claude:'brain',copilot:'spark',ai:'layers',
  youtube:'pulse',netflix:'pulse',tiktok:'pulse',bilibili:'pulse',douyin:'pulse',
  telegram:'chat',twitter:'chat',whatsapp:'chat',
- steam:'bolt',github:'rules',microsoft:'pc',apple:'shield',google:'globe',download:'down'
+ steam:'bolt',github:'rules',microsoft:'pc',apple:'shield',google:'globe',download:'down',cloud_drive:'down'
 };
 const chBrandNames={bilibili:'Bilibili',douyin:'Douyin',microsoft:'Microsoft',apple:'Apple',google:'Google'};
 function chDisplayName(c){
  if(!c)return '';
  if(getLang()==='zh'||!c.preset)return c.name;
- if(c.id==='ai'||c.id==='download')return t('ch_'+c.id);
+ if(c.id==='ai'||c.id==='download'||c.id==='cloud_drive')return t('ch_'+c.id);
  return chBrandNames[c.id]||c.name;
 }
 function actionLabel(act){
@@ -1721,7 +1773,7 @@ function drawClinicHealth(force=false){
  const trendVal=hasInc?(incidentsList.length+' / '+t('inc_times',{n:totalEvents})):t('hl_no_inc');
  const trendDot=!hasInc?'ok':(incidentsList.some(x=>!x.recovered)?'warn':'ok');
 
- // 12-slot sparkline over observed incident timestamps (pure in-memory, zero extra polling)
+ // 12-slot smooth monotone SVG sparkline over observed incident timestamps (pure in-memory, zero extra polling)
  const slots=Array.from({length:12},()=>({n:0,unrec:0}));
  if(hasInc){
   const times=incidentsList.map(x=>Number(x.ts||0)).filter(Boolean);
@@ -1736,11 +1788,35 @@ function drawClinicHealth(force=false){
   }
  }
  const maxSlot=Math.max(1,...slots.map(s=>s.n));
- const sparkHtml='<div class="hl-spark" aria-hidden="true">'+slots.map(s=>{
-  const h=s.n?Math.max(20,Math.round(s.n/maxSlot*100)):8;
-  const cls=s.n?(s.unrec?'has-warn':'has-ok'):'';
-  return '<i class="'+cls+'" style="height:'+h+'%"></i>';
- }).join('')+'</div>';
+ const sw=180,sh=34,padX=4,padTop=5,padBot=4,baseY=sh-padBot;
+ const hasUnrec=slots.some(s=>s.unrec>0);
+ const strokeColor=!hasInc?'var(--sub)':(hasUnrec?'var(--amber)':'var(--green)');
+ const pts=slots.map((s,idx)=>{
+  const x=padX+(sw-padX*2)*idx/11;
+  const y=hasInc?(baseY-(baseY-padTop)*(s.n/maxSlot)):baseY;
+  return [x,y];
+ });
+ let sparkSvg='<svg viewBox="0 0 '+sw+' '+sh+'" preserveAspectRatio="none" aria-hidden="true">';
+ sparkSvg+='<line x1="'+padX+'" y1="'+baseY+'" x2="'+(sw-padX)+'" y2="'+baseY+'" stroke="var(--line)" stroke-opacity=".55" stroke-width="1"/>';
+ let sparkDot='';
+ if(hasInc){
+  const path=smoothPath(pts,padTop,baseY);
+  const gid='hlSparkGrad_'+(hasUnrec?'w':'o');
+  sparkSvg+='<defs><linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1">'
+    +'<stop offset="0%" stop-color="'+strokeColor+'" stop-opacity=".28"/>'
+    +'<stop offset="78%" stop-color="'+strokeColor+'" stop-opacity=".04"/>'
+    +'<stop offset="100%" stop-color="'+strokeColor+'" stop-opacity="0"/>'
+    +'</linearGradient></defs>';
+  sparkSvg+='<line x1="'+padX+'" y1="'+((padTop+baseY)/2).toFixed(1)+'" x2="'+(sw-padX)+'" y2="'+((padTop+baseY)/2).toFixed(1)+'" stroke="var(--line)" stroke-opacity=".28" stroke-dasharray="2 3" stroke-width="1"/>';
+  sparkSvg+='<path d="'+path+' L'+pts[11][0].toFixed(1)+' '+baseY+' H'+pts[0][0].toFixed(1)+'Z" fill="url(#'+gid+')"/>';
+  sparkSvg+='<path d="'+path+'" fill="none" stroke="'+strokeColor+'" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>';
+  let lastIdx=11;
+  for(let k=11;k>=0;k--){if(slots[k].n>0){lastIdx=k;break;}}
+  const lp=pts[lastIdx];
+  sparkDot='<span class="hl-spark-dot'+(hasUnrec?' warn':'')+'" style="left:'+(lp[0]/sw*100).toFixed(2)+'%;top:'+(lp[1]/sh*100).toFixed(2)+'%"></span>';
+ }
+ sparkSvg+='</svg>';
+ const sparkHtml='<div class="hl-spark">'+sparkSvg+sparkDot+'</div>';
 
  const tiles=[
   {k:'conn',label:t('hl_conn'),val:connVal,sub:connSub,dot:connDot,empty:!running},
@@ -2002,21 +2078,134 @@ function drawRules(){
     return '<div class="item wrap"><small>'+(i+1)+'</small><span class="'+actionTagClass(a,off)+'">'+esc(off?t('disable'):lbl||t('pending'))+'</span><span>'+esc(lbl?parts.join(' '):line)+'</span>'+btn('up','↑','right',i)+btn('down','↓','',i)+btn('edit',t('edit'),'',i)+btn('disable',off?t('enable'):t('disable'),'',i)+btn('delete',t('ch_del'),'bare',i)+'</div>'
  }).join('');
 }
+let advOpen='',advDirty=false;
+function defaultAdvanced(){
+ return {
+  network:{enabled:false,allowLan:false,ipv6:false,tcpConcurrent:false,findProcessMode:'always',keepAliveIdle:15,keepAliveInterval:15,logLevel:'warning'},
+  dns:{enabled:false,enhancedMode:'fake-ip',fakeIpRange:'198.18.0.1/16',nameservers:'223.5.5.5\n119.29.29.29',fallback:'https://dns.google/dns-query\nhttps://cloudflare-dns.com/dns-query',fakeIpFilter:''},
+  ntp:{enabled:false,server:'time.apple.com',port:123,interval:30,writeToSystem:false},
+  extraRules:{enabled:false,prepend:'',append:''},
+  override:{enabled:false,content:''}
+ };
+}
+function advData(){
+ const d=defaultAdvanced(),src=state.advanced||{};
+ for(const k of Object.keys(d))if(src[k]&&typeof src[k]==='object')d[k]={...d[k],...src[k]};
+ return d;
+}
+function advBodyHtml(sec,cfg){
+ const en='<label class="check"><input type="checkbox" id="adv_en_'+sec+'" '+(cfg.enabled?'checked':'')+'><strong>'+esc(t('adv_enable_sec'))+'</strong></label>';
+ const save='<div class="row wrap">'+(sec==='override'?'<button type="button" data-do="advTpl">'+esc(t('adv_ov_tpl'))+'</button>':'')+'<button type="button" class="primary right" data-do="saveAdv" data-arg="'+sec+'">'+esc(t('set_save'))+'</button></div>';
+ if(sec==='network'){
+  return en
+   +'<div class="adv-grid">'
+   +'<label class="check"><input type="checkbox" id="adv_allowLan" '+(cfg.allowLan?'checked':'')+'>'+esc(t('adv_net_lan'))+'</label>'
+   +'<label class="check"><input type="checkbox" id="adv_ipv6" '+(cfg.ipv6?'checked':'')+'>'+esc(t('adv_net_ipv6'))+'</label>'
+   +'<label class="check"><input type="checkbox" id="adv_tcpConc" '+(cfg.tcpConcurrent?'checked':'')+'>'+esc(t('adv_net_tcp'))+'</label>'
+   +'</div>'
+   +'<div class="adv-grid">'
+   +'<div class="adv-field"><label for="adv_fpm">'+esc(t('adv_net_proc'))+'</label><select id="adv_fpm">'
+   +['always','strict','off'].map(v=>'<option value="'+v+'" '+(cfg.findProcessMode===v?'selected':'')+'>'+v+'</option>').join('')+'</select></div>'
+   +'<div class="adv-field"><label for="adv_logLvl">'+esc(t('adv_net_log'))+'</label><select id="adv_logLvl">'
+   +['silent','error','warning','info','debug'].map(v=>'<option value="'+v+'" '+(cfg.logLevel===v?'selected':'')+'>'+v+'</option>').join('')+'</select></div>'
+   +'<div class="adv-field"><label for="adv_kaIdle">'+esc(t('adv_net_ka_idle'))+'</label><input id="adv_kaIdle" type="number" min="5" max="600" value="'+esc(cfg.keepAliveIdle)+'"></div>'
+   +'<div class="adv-field"><label for="adv_kaInt">'+esc(t('adv_net_ka_int'))+'</label><input id="adv_kaInt" type="number" min="5" max="600" value="'+esc(cfg.keepAliveInterval)+'"></div>'
+   +'</div>'+save;
+ }
+ if(sec==='dns'){
+  return en
+   +'<div class="adv-grid">'
+   +'<div class="adv-field"><label for="adv_dnsMode">'+esc(t('adv_dns_mode'))+'</label><select id="adv_dnsMode">'
+   +'<option value="fake-ip" '+(cfg.enhancedMode==='fake-ip'?'selected':'')+'>fake-ip</option>'
+   +'<option value="redir-host" '+(cfg.enhancedMode==='redir-host'?'selected':'')+'>redir-host</option></select></div>'
+   +'<div class="adv-field"><label for="adv_fakeRange">'+esc(t('adv_dns_range'))+'</label><input id="adv_fakeRange" value="'+esc(cfg.fakeIpRange)+'" placeholder="198.18.0.1/16"></div>'
+   +'</div>'
+   +'<div class="adv-field"><label for="adv_ns">'+esc(t('adv_dns_ns'))+'</label><textarea id="adv_ns" class="adv-code" rows="3" placeholder="223.5.5.5&#10;119.29.29.29">'+esc(cfg.nameservers)+'</textarea></div>'
+   +'<div class="adv-field"><label for="adv_fb">'+esc(t('adv_dns_fb'))+'</label><textarea id="adv_fb" class="adv-code" rows="3" placeholder="https://dns.google/dns-query">'+esc(cfg.fallback)+'</textarea></div>'
+   +'<div class="adv-field"><label for="adv_flt">'+esc(t('adv_dns_flt'))+'</label><textarea id="adv_flt" class="adv-code" rows="2" placeholder="+.example.local">'+esc(cfg.fakeIpFilter)+'</textarea></div>'
+   +save;
+ }
+ if(sec==='ntp'){
+  return en
+   +'<div class="adv-grid">'
+   +'<div class="adv-field"><label for="adv_ntpSrv">'+esc(t('adv_ntp_srv'))+'</label><input id="adv_ntpSrv" value="'+esc(cfg.server)+'" placeholder="time.apple.com"></div>'
+   +'<div class="adv-field"><label for="adv_ntpPort">'+esc(t('adv_ntp_port'))+'</label><input id="adv_ntpPort" type="number" min="1" max="65535" value="'+esc(cfg.port)+'"></div>'
+   +'<div class="adv-field"><label for="adv_ntpInt">'+esc(t('adv_ntp_int'))+'</label><input id="adv_ntpInt" type="number" min="1" max="1440" value="'+esc(cfg.interval)+'"></div>'
+   +'</div>'
+   +'<label class="check"><input type="checkbox" id="adv_ntpWrite" '+(cfg.writeToSystem?'checked':'')+'>'+esc(t('adv_ntp_write'))+'</label>'
+   +save;
+ }
+ if(sec==='extraRules'){
+  return en
+   +'<p class="small">'+esc(t('adv_rules_hint'))+'</p>'
+   +'<div class="adv-field"><label for="adv_pre">'+esc(t('adv_rules_pre'))+'</label><textarea id="adv_pre" class="adv-code" rows="4" placeholder="DOMAIN-SUFFIX,example.com,DIRECT">'+esc(cfg.prepend)+'</textarea></div>'
+   +'<div class="adv-field"><label for="adv_app">'+esc(t('adv_rules_app'))+'</label><textarea id="adv_app" class="adv-code" rows="4" placeholder="PROCESS-NAME,demo.exe,PROXY">'+esc(cfg.append)+'</textarea></div>'
+   +save;
+ }
+ return en
+  +'<p class="small">'+esc(t('adv_ov_hint'))+'</p>'
+  +'<div class="adv-field"><label for="adv_ovTxt">'+esc(t('adv_ov_label'))+'</label><textarea id="adv_ovTxt" class="adv-code" rows="7" placeholder="tcp-concurrent: true&#10;unified-delay: true&#10;hosts:&#10;  example.local: 127.0.0.1">'+esc(cfg.content)+'</textarea></div>'
+  +save;
+}
+function drawAdvanced(force=false){
+ const box=$('advList');if(!box)return;
+ if(advDirty&&!force)return;
+ const adv=advData();
+ const secs=[
+  ['network','key','adv_net','adv_net_sub'],
+  ['dns','layers','adv_dns','adv_dns_sub'],
+  ['ntp','clock','adv_ntp','adv_ntp_sub'],
+  ['extraRules','rules','adv_rules','adv_rules_sub'],
+  ['override','code','adv_ov','adv_ov_sub']
+ ];
+ box.innerHTML=secs.map(([id,ico,tk,sk])=>{
+  const cfg=adv[id]||{};
+  const open=advOpen===id;
+  const on=!!cfg.enabled;
+  return '<div class="adv-item'+(open?' open':'')+(on?' on':'')+'">'
+   +'<button type="button" class="adv-row" data-do="toggleAdv" data-arg="'+id+'" aria-expanded="'+open+'">'
+   +'<i class="adv-ico">'+icon(ico,18)+'</i>'
+   +'<span class="adv-title-box"><strong>'+esc(t(tk))+'</strong><small>'+esc(t(sk))+'</small></span>'
+   +'<span class="tag'+(on?' green':'')+'">'+esc(t(on?'adv_on':'adv_off'))+'</span>'
+   +'<i class="adv-chev">'+icon('chevron',16)+'</i></button>'
+   +(open?'<div class="adv-body">'+advBodyHtml(id,cfg)+'</div>':'')
+   +'</div>';
+ }).join('');
+}
+function collectAdvSection(sec){
+ const enabled=!!$('adv_en_'+sec)?.checked;
+ if(sec==='network')return {enabled,allowLan:!!$('adv_allowLan')?.checked,ipv6:!!$('adv_ipv6')?.checked,tcpConcurrent:!!$('adv_tcpConc')?.checked,findProcessMode:$('adv_fpm')?.value||'always',logLevel:$('adv_logLvl')?.value||'warning',keepAliveIdle:Number($('adv_kaIdle')?.value||15),keepAliveInterval:Number($('adv_kaInt')?.value||15)};
+ if(sec==='dns')return {enabled,enhancedMode:$('adv_dnsMode')?.value||'fake-ip',fakeIpRange:$('adv_fakeRange')?.value||'198.18.0.1/16',nameservers:$('adv_ns')?.value||'',fallback:$('adv_fb')?.value||'',fakeIpFilter:$('adv_flt')?.value||''};
+ if(sec==='ntp')return {enabled,server:$('adv_ntpSrv')?.value||'time.apple.com',port:Number($('adv_ntpPort')?.value||123),interval:Number($('adv_ntpInt')?.value||30),writeToSystem:!!$('adv_ntpWrite')?.checked};
+ if(sec==='extraRules')return {enabled,prepend:$('adv_pre')?.value||'',append:$('adv_app')?.value||''};
+ return {enabled,content:$('adv_ovTxt')?.value||''};
+}
+const COMMON_APP_FLAGS=['--remote-debugging-port=0','--remote-debugging-port=9222','--disable-gpu','--disable-extensions'];
+function flagTokens(str){return String(str||'').trim().split(/\s+/).filter(Boolean);}
+function flagChipsHtml(inputId,currentVal){
+ const cur=new Set(flagTokens(currentVal));
+ return '<div class="flag-chips">'+COMMON_APP_FLAGS.map(f=>'<button type="button" class="flag-chip'+(cur.has(f)?' active':'')+'" data-do="toggleFlagChip" data-target="'+esc(inputId)+'" data-arg="'+esc(f)+'">'+(cur.has(f)?'✓ ':'+ ')+esc(f)+'</button>').join('')+'</div>';
+}
+let lastCmdPreview=null;
 function drawApps(){
  const ah=state.appHost||{apps:[],env:{},tools:[]};
  const apps=ah.apps||[];
  const list=$('appHostList');if(!list)return;
  list.innerHTML=apps.map(a=>{
-   const badges=macDesktop?'<span class="tag">macOS</span>'+ (a.injectEnv?'<span class="tag">'+t('apps_env')+'</span>':'')+(a.chromium?'<span class="tag">Chromium '+t('apps_flags')+'</span>':''):'<span class="tag '+(a.hosted?'green':'')+'">'+(a.hosted?t('apps_hosted'):t('apps_plain'))+'</span>'
+   const badges=(macDesktop?'<span class="tag">macOS</span>':'<span class="tag '+(a.hosted?'green':'')+'">'+(a.hosted?t('apps_hosted'):t('apps_plain'))+'</span>')
      +(a.injectEnv?'<span class="tag">'+t('apps_env')+'</span>':'')
+     +(a.injectEnv&&a.includeAllProxy?'<span class="tag amber">ALL_PROXY</span>':'')
      +(a.chromium?'<span class="tag">Chromium '+t('apps_flags')+'</span>':'');
    const hostBtn=a.hasShortcut?'<button data-do="toggleHostApp" data-arg="'+esc(a.id)+'" data-act="'+(a.hosted?'0':'1')+'">'+(a.hosted?t('apps_restore'):t('apps_host'))+'</button>':'';
+   const cmdBtn=macDesktop?'':'<button data-do="previewCmd" data-arg="'+esc(a.id)+'">'+t('app_cmd_btn')+'</button>';
    const bindBtn=state.nodes.length?'<button data-do="pickRuleExit" data-target="proc:'+esc(a.exeName)+'" title="'+t('pin_node')+'">'+t('pin_node')+'</button>':'';
-   return '<div class="app-card '+(a.hosted?'hosted':'')+'"><div class="row"><strong style="font-size:15px">'+esc(a.name)+'</strong><span class="small right">'+esc(a.exeName)+'</span></div><div class="row">'+badges+'</div><div class="row"><button class="primary" data-do="launchApp" data-arg="'+esc(a.id)+'">'+t('apps_run')+'</button>'+hostBtn+bindBtn+'<button class="bare right" data-do="editApp" data-arg="'+esc(a.id)+'">'+t('apps_flags')+'</button><button class="bare" data-do="removeApp" data-arg="'+esc(a.id)+'">'+t('remove')+'</button></div></div>';
+   const argsBar=a.extraArgs?'<button type="button" class="app-args-bar" data-do="editApp" data-arg="'+esc(a.id)+'" title="'+esc(a.extraArgs)+'"><b>'+esc(t('app_args_tag'))+'</b><span>'+esc(a.extraArgs)+'</span></button>':'';
+   return '<div class="app-card '+(a.hosted?'hosted':'')+'"><div class="row"><strong style="font-size:15px">'+esc(a.name)+'</strong><span class="small right">'+esc(a.exeName)+'</span></div><div class="row">'+badges+'</div>'+argsBar+'<div class="row"><button class="primary" data-do="launchApp" data-arg="'+esc(a.id)+'">'+t('apps_run')+'</button>'+hostBtn+cmdBtn+bindBtn+'<button class="bare right" data-do="editApp" data-arg="'+esc(a.id)+'">'+t('apps_flags')+'</button><button class="bare" data-do="removeApp" data-arg="'+esc(a.id)+'">'+t('remove')+'</button></div></div>';
  }).join('')||empty('apps',t('apps_empty'),macDesktop?t('apps_mac_hint'):t('apps_hint'),'<button class="primary" data-do="scanApps">'+t('apps_available')+'</button>');
  const env=ah.env||{};
  if($('envSwitch'))$('envSwitch').setAttribute('aria-checked',String(!!env.enabled));
  if($('envAutoClear'))$('envAutoClear').checked=env.autoClear??true;
+ if($('envAllProxy'))$('envAllProxy').checked=!!env.includeAllProxy;
  if($('envNoProxy')&&document.activeElement!==$('envNoProxy'))$('envNoProxy').value=env.noProxy||'localhost,127.0.0.1,::1';
  const tg=$('toolSyncGrid');
  if(tg)tg.innerHTML=(ah.tools||[]).map(tool=>{
@@ -2032,7 +2221,8 @@ function drawAppScan(){
  const rows=scannedApps.filter(x=>!q||(x.name+' '+x.exeName+' '+x.source).toLowerCase().includes(q));
  list.innerHTML=rows.map((x,idx)=>{
    const realIdx=scannedApps.indexOf(x);
-   return '<div class="scan-item"><div><strong title="'+esc(x.name)+'">'+esc(x.name)+'</strong><small>'+esc(x.source)+' · '+esc(x.exeName)+(x.chromium?' · Chromium':'')+'</small></div><button class="'+(x.alreadyAdded?'':'primary')+'" data-do="quickHostScan" data-arg="'+realIdx+'" '+(x.alreadyAdded?'disabled':'')+'>'+(x.alreadyAdded?t('apps_added'):t('apps_host'))+'</button></div>';
+   const hint=x.suggestedArgs?' · '+x.suggestedArgs:'';
+   return '<div class="scan-item"><div><strong title="'+esc(x.name)+'">'+esc(x.name)+'</strong><small title="'+esc(x.source+' · '+x.exeName+hint)+'">'+esc(x.source)+' · '+esc(x.exeName)+(x.chromium?' · Chromium':'')+esc(hint)+'</small></div><button class="'+(x.alreadyAdded?'':'primary')+'" data-do="quickHostScan" data-arg="'+realIdx+'" '+(x.alreadyAdded?'disabled':'')+'>'+(x.alreadyAdded?t('apps_added'):t('apps_host'))+'</button></div>';
  }).join('')||'<p class="small">'+t('apps_none')+'</p>';
 }
 let confirmAction;
@@ -2173,6 +2363,7 @@ function click(op,i){
  }
  case 'openAppearance':go('settings');$('appearanceCard')?.scrollIntoView({behavior:'smooth',block:'nearest'});break;
  case 'setStyle':updateAppearance({style:i});break;
+ case 'setFont':updateAppearance({font:i});break;
  case 'setBg':
    if(i==='custom'&&!state.appearance?.hasBg){$('bgFile').click();break;}
    updateAppearance({bgPreset:i});break;
@@ -2183,6 +2374,20 @@ function click(op,i){
    applyAppearance();send('appearance',{clearBg:true});break;
  case 'resetAppearance':
    wallpaperUri='';state.appearance={...defaultAppearance(),lang:getLang()};applyAppearance();send('appearance',{reset:true});break;
+ case 'toggleAdv':
+   advOpen=(advOpen===i?'':i);advDirty=false;drawAdvanced(true);break;
+ case 'saveAdv':
+   advDirty=false;send('advanced',{section:i,data:collectAdvSection(i)});break;
+ case 'resetAdv':
+   advDirty=false;send('advanced',{reset:true});break;
+ case 'advTpl':{
+   const el=$('adv_ovTxt');
+   if(el){
+     el.value='tcp-concurrent: true\nunified-delay: true\nsniffer:\n  enable: true\nhosts:\n  example.local: 127.0.0.1\n';
+     advDirty=true;
+   }
+   break;
+ }
  case 'hide':host?.postMessage(tray?'hide':'minimize');break;
  case 'resolver':{
    const port=Number($('dnsPort').value),mode=$('dnsMode').value;
@@ -2219,6 +2424,10 @@ function click(op,i){
  case 'testOne':send('speed',{indices:[Number(i)]});break;
  case 'pickRegion':$('speedArea').value=String(i||'');drawNodes();break;
  case 'density':compactNodes=!compactNodes;prefSet('hw_compact_nodes',compactNodes?'1':'0');drawNodes();break;
+ case 'toggleRail':
+   railCollapsed=!railCollapsed;prefSet('hw_rail_collapsed',railCollapsed?'1':'0');applyRailState();
+   setTimeout(()=>{plot();if(page==='connections'&&!chMonCollapsed)drawChannelPlot();if(page==='connections'&&trafficTab==='history'&&usageData)usagePlot(usageData);},230);
+   break;
  case 'toggleChannelsBox':channelsCollapsed=!channelsCollapsed;prefSet('hw_ch_collapsed',channelsCollapsed?'1':'0');drawChannels();break;
  case 'toggleChMonitor':
    chMonCollapsed=!chMonCollapsed;
@@ -2382,8 +2591,30 @@ function click(op,i){
  case 'quickHostScan':{
    const item=scannedApps[Number(i)];
    if(!item)break;
-   send('appHost',{action:'add',name:item.name,path:item.shortcut,chromium:item.chromium,injectEnv:true,autoHost:true});
+   const hasLnk=!!item.shortcut;
+   send('appHost',{
+     action:'add',name:item.name,path:hasLnk?item.shortcut:item.exe,
+     chromium:item.chromium,injectEnv:true,includeAllProxy:false,
+     extraArgs:item.suggestedArgs||'',autoHost:true,createDesktopLnk:!hasLnk
+   });
    item.alreadyAdded=true;drawAppScan();
+   break;
+ }
+ case 'toggleFlagChip':{
+   const targetId=i&&i.target;const flag=i&&i.arg;
+   const inp=targetId?$(targetId):null;
+   if(!inp||!flag)break;
+   const toks=flagTokens(inp.value);
+   const idx=toks.indexOf(flag);
+   if(idx>=0)toks.splice(idx,1);else toks.push(flag);
+   inp.value=toks.join(' ');
+   const chips=inp.parentElement?.querySelectorAll('.flag-chip[data-target="'+targetId+'"]')||[];
+   const cur=new Set(toks);
+   for(const chip of chips){
+     const f=chip.dataset.arg||'';const on=cur.has(f);
+     chip.classList.toggle('active',on);
+     chip.textContent=(on?'✓ ':'+ ')+f;
+   }
    break;
  }
  case 'addAppModal':{
@@ -2392,34 +2623,65 @@ function click(op,i){
      (macDesktop?'<label class="small">'+t('app_path')+'</label><input id="ahPath" placeholder="/Applications/Example.app">':'<label class="small">'+t('exe_path')+'</label><input id="ahPath" placeholder="'+t('path_hint')+'">')
      +'<label class="small">'+t('app_name')+'</label><input id="ahName" maxlength="60" placeholder="Antigravity">'
      +'<label class="check"><input type="checkbox" id="ahEnv" checked>'+t('app_env')+'</label>'
+     +'<label class="check"><input type="checkbox" id="ahAllProxy">'+t('app_all_proxy')+'</label>'
      +'<label class="check"><input type="checkbox" id="ahChrome" checked>'+t('app_flags')+'</label>'
      +(macDesktop?'':'<label class="check"><input type="checkbox" id="ahDesk" checked>'+t('app_shortcut')+'</label>')
+     +'<label class="small">'+t('app_extra')+'</label><input id="ahExtra" maxlength="600" placeholder="--remote-debugging-port=0">'
+     +'<p class="small">'+esc(t('app_extra_hint'))+'</p>'+flagChipsHtml('ahExtra','')
      +'<label class="small">'+t('app_route')+'</label><select id="ahRoute">'+routeOpts+'</select>',
-     ()=>send('appHost',{action:'add',path:$('ahPath').value,name:$('ahName').value,injectEnv:$('ahEnv').checked,chromium:$('ahChrome').checked,autoHost:true,createDesktopLnk:!!$('ahDesk')?.checked,routeExit:$('ahRoute').value}));
+     ()=>send('appHost',{action:'add',path:$('ahPath').value,name:$('ahName').value,injectEnv:$('ahEnv').checked,includeAllProxy:!!$('ahAllProxy')?.checked,chromium:$('ahChrome').checked,extraArgs:$('ahExtra').value,autoHost:true,createDesktopLnk:!!$('ahDesk')?.checked,routeExit:$('ahRoute').value}));
+   const pathEl=$('ahPath'),extraEl=$('ahExtra');
+   let autoFilledAg=false;
+   if(pathEl&&extraEl){
+     pathEl.oninput=()=>{
+       if(/antigravity/i.test(pathEl.value)&&!extraEl.value.trim()&&!autoFilledAg){
+         autoFilledAg=true;
+         extraEl.value='--remote-debugging-port=0';
+         const chip=document.querySelector('.flag-chip[data-target="ahExtra"][data-arg="--remote-debugging-port=0"]');
+         if(chip){chip.classList.add('active');chip.textContent='✓ --remote-debugging-port=0';}
+       }
+     };
+   }
    break;
  }
  case 'toggleHostApp':
    if(i&&i.target)send('appHost',{action:'host',id:i.target,enabled:i.action==='1'});break;
  case 'launchApp':send('appHost',{action:'launch',id:i});break;
+ case 'previewCmd':send('appHost',{action:'cmdPreview',id:i});break;
+ case 'copyAppCmd':{
+   if(!lastCmdPreview?.script)break;
+   navigator.clipboard.writeText(lastCmdPreview.script).then(()=>toast(t('app_cmd_copied')),()=>toast(t('copy_fail'),true));
+   break;
+ }
+ case 'exportAppCmd':{
+   if(!lastCmdPreview?.id)break;
+   send('appHost',{action:'exportCmd',id:lastCmdPreview.id});
+   $('modal').close();
+   break;
+ }
  case 'editApp':{
    const a=((state.appHost||{}).apps||[]).find(x=>x.id===i);if(!a)break;
    modal(t('apps_flags')+' · '+a.name,
      '<label class="check"><input type="checkbox" id="eaEnv" '+(a.injectEnv?'checked':'')+'>'+t('app_env')+'</label>'
+     +'<label class="check"><input type="checkbox" id="eaAllProxy" '+(a.includeAllProxy?'checked':'')+'>'+t('app_all_proxy')+'</label>'
      +'<label class="check"><input type="checkbox" id="eaChrome" '+(a.chromium?'checked':'')+'>'+t('app_flags')+'</label>'
      +'<label class="small">'+t('app_no_proxy')+'</label><input id="eaNoProxy" value="'+esc(a.noProxy)+'">'
-     +'<label class="small">'+t('app_extra')+'</label><input id="eaExtra" value="'+esc(a.extraArgs)+'" placeholder="--disable-gpu">',
-     ()=>send('appHost',{action:'update',id:a.id,injectEnv:$('eaEnv').checked,chromium:$('eaChrome').checked,noProxy:$('eaNoProxy').value,extraArgs:$('eaExtra').value}));
+     +'<label class="small">'+t('app_extra')+'</label><input id="eaExtra" maxlength="600" value="'+esc(a.extraArgs)+'" placeholder="--remote-debugging-port=0">'
+     +'<p class="small">'+esc(t('app_extra_hint'))+'</p>'+flagChipsHtml('eaExtra',a.extraArgs),
+     ()=>send('appHost',{action:'update',id:a.id,injectEnv:$('eaEnv').checked,includeAllProxy:!!$('eaAllProxy')?.checked,chromium:$('eaChrome').checked,noProxy:$('eaNoProxy').value,extraArgs:$('eaExtra').value}));
    break;
  }
  case 'removeApp':
    modal(t('app_remove'),macDesktop?'<p>'+t('app_remove_note')+'</p>':'<p>'+t('shortcut_remove')+'</p>',()=>send('appHost',{action:'remove',id:i}));break;
  case 'toggleEnv':{
    const cur=!!((state.appHost||{}).env||{}).enabled;
-   send('appHost',{action:'env',enabled:!cur,autoClear:$('envAutoClear').checked,noProxy:$('envNoProxy').value});break;
+   send('appHost',{action:'env',enabled:!cur,autoClear:$('envAutoClear').checked,includeAllProxy:!!$('envAllProxy')?.checked,noProxy:$('envNoProxy').value});break;
  }
  case 'copyEnvCmd':{
    const p=state.port||state.preferredPort||7890;
-   const cmd='$env:HTTP_PROXY="http://127.0.0.1:'+p+'"; $env:HTTPS_PROXY="http://127.0.0.1:'+p+'"; $env:ALL_PROXY="socks5h://127.0.0.1:'+p+'"';
+   const np=($('envNoProxy')?.value||'localhost,127.0.0.1,::1').trim()||'localhost,127.0.0.1,::1';
+   let cmd='$env:HTTP_PROXY="http://127.0.0.1:'+p+'"; $env:HTTPS_PROXY="http://127.0.0.1:'+p+'"; $env:NO_PROXY="'+np+'"';
+   if($('envAllProxy')?.checked)cmd+='; $env:ALL_PROXY="socks5h://127.0.0.1:'+p+'"';
    navigator.clipboard.writeText(cmd).then(()=>toast(t('cmd_copy')),()=>toast(t('copy_fail'),true));
    break;
  }
@@ -2527,7 +2789,7 @@ document.addEventListener('click',e=>{
   if(b.disabled)return;
   if(b.dataset.page)go(b.dataset.page);
   if(b.dataset.do){
-    const arg=(b.dataset.do==='quickRule'||b.dataset.do==='pickRuleExit'||b.dataset.do==='toggleHostApp')?{action:b.dataset.act,target:b.dataset.target??b.dataset.arg}:(b.dataset.arg??b.dataset.ch??(['choose','forceSystemOnly'].includes(b.dataset.do)?b.dataset.i:Number(b.dataset.i)));
+    const arg=(b.dataset.do==='quickRule'||b.dataset.do==='pickRuleExit'||b.dataset.do==='toggleHostApp'||b.dataset.do==='toggleFlagChip')?{action:b.dataset.act,target:b.dataset.target??b.dataset.arg,arg:b.dataset.arg}:(b.dataset.arg??b.dataset.ch??(['choose','forceSystemOnly'].includes(b.dataset.do)?b.dataset.i:Number(b.dataset.i)));
     click(b.dataset.do,arg);
   }
   return;
@@ -2810,6 +3072,17 @@ host?.addEventListener('message',({data:m})=>{
   break;
  }
  case 'appScan':scannedApps=m.items||[];$('appScanBox').hidden=false;drawAppScan();break;
+ case 'appCmdPreview':{
+   lastCmdPreview={id:m.id,script:m.script||'',fileName:m.fileName||''};
+   modal(t('app_cmd_title')+(m.fileName?' · '+m.fileName:''),
+     '<p class="small">'+esc(t('app_cmd_desc'))+'</p>'
+     +'<pre class="cmd-preview">'+esc(m.script||'')+'</pre>'
+     +'<div class="row wrap">'
+     +'<button type="button" data-do="copyAppCmd">'+esc(t('app_cmd_copy'))+'</button>'
+     +'<button type="button" class="primary" data-do="exportAppCmd">'+esc(t('app_cmd_save'))+'</button>'
+     +'<button type="button" class="bare right" data-do="dismiss">'+esc(t('cancel'))+'</button></div>');
+   break;
+ }
  case 'clientScan':drawClientScan(m.items||[]);break;
  case 'updateInfo':renderUpdateInfo(m);break;
  case 'backupData':{

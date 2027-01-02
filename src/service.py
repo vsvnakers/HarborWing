@@ -41,6 +41,7 @@ WALLPAPER_FILE=b.HOME/"wallpaper.img"
 UI_STYLES=("harbor","aurora","sakura","forest","cyber","minimal")
 BG_PRESETS=("none","mesh","waves","grid","sunset","custom")
 RADIUS_MODES=("sharp","standard","round")
+FONT_STYLES=("system","modern","dengxian","simhei","rounded","serif","fangsong","kaiti","xingkai","mono")
 BG_DATA_RE=re.compile(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$")
 MAX_BG_BYTES=1572864
 _INFO_NODE_RE=re.compile(r"(?i)(剩余|流量|过期|到期|官网|网址|通知|套餐|重置|订阅|traffic|expire|renew|notice|status|website|channel)")
@@ -100,7 +101,7 @@ def _remove_node_index(d, i, empty_default="BLOCK"):
 UI_LANGUAGES = messages.LANGUAGES
 
 def _default_appearance():
-    return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",hasBg=False,bgMime="",lang="zh")
+    return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",font="system",hasBg=False,bgMime="",lang="zh")
 
 
 def _validate_image_magic(mime,raw):
@@ -115,8 +116,10 @@ class Service:
         self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
                        auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=False,startupMode="manual",target=DEFAULT,sources=[],activeSource="",ruleSources=[],pins=[],
                        bypass=list(inherit.DEFAULT_BYPASS),
-                       channels=[dict(c) for c in filters.DEFAULT_CHANNELS])
+                       channels=[dict(c) for c in filters.DEFAULT_CHANNELS],
+                       advanced=copy.deepcopy(b.DEFAULT_ADVANCED))
         self.data.update(b.load())
+        self.data["advanced"]=b.normalize_advanced(self.data.get("advanced"))
         self.data.pop("manualTakeover", None)
         self.data["autoTakeover"]=bool(self.data.get("autoTakeover",False))
         if self.data["startupMode"] not in startup_modes():
@@ -197,6 +200,8 @@ class Service:
                     if saved.get("style") in UI_STYLES: self.appearance["style"]=saved["style"]
                     if saved.get("bgPreset") in BG_PRESETS: self.appearance["bgPreset"]=saved["bgPreset"]
                     if saved.get("radius") in RADIUS_MODES: self.appearance["radius"]=saved["radius"]
+                    _f = "modern" if saved.get("font") == "clean" else saved.get("font")
+                    if _f in FONT_STYLES: self.appearance["font"]=_f
                     if saved.get("lang") in UI_LANGUAGES: self.appearance["lang"]=saved["lang"]
                     for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
                         if k in saved:
@@ -312,6 +317,7 @@ class Service:
             speedScope=messages.scope(self.language,self.speed_scope,filters.REGION_LABELS),speedRegion=d["speedRegion"],speedDone=self.speed_done,speedTotal=self.speed_total,
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
+            advanced=b.normalize_advanced(d.get("advanced")),
             preferred=d["selected"],active=self.guard.active if self.guard else d["selected"],
             appVersion=updater.current_version(),
             recovery=b.BACKUP.exists() and not self.system,health=messages.localize(self.language,self.health_msg),
@@ -399,7 +405,7 @@ class Service:
         pool=self.policy_nodes(d)
         usable_cnt=sum(n.get("type")!="disabled" for n in pool)
         dynamic=health.GROUP if (d["automatic"] or d.get("autoFast")) and usable_cnt>=2 else None
-        cfg=b.config(pool,d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()),dynamic_group=dynamic)
+        cfg=b.config(pool,d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()),dynamic_group=dynamic,advanced=d.get("advanced"))
         if d["engine"]=="rust" and cfg["proxies"]:
             bad_idx={i for i,n in enumerate(pool) if n.get("type")=="disabled"}
             if bad_idx:
@@ -1064,6 +1070,10 @@ class Service:
             if "radius" in msg:
                 if msg["radius"] not in RADIUS_MODES: raise ValueError("未知圆角风格")
                 self.appearance["radius"]=msg["radius"]
+            if "font" in msg:
+                _f = "modern" if msg["font"] == "clean" else msg["font"]
+                if _f not in FONT_STYLES: raise ValueError("未知字体风格")
+                self.appearance["font"]=_f
             if "lang" in msg:
                 if msg["lang"] not in UI_LANGUAGES: raise ValueError("不支持的界面语言")
                 self.appearance["lang"]=msg["lang"]
@@ -1139,9 +1149,10 @@ class Service:
                     msg.get("chromium"),
                     bool(msg.get("injectEnv",True)),
                     msg.get("noProxy",apphost.DEFAULT_NO_PROXY),
-                    msg.get("extraArgs",""),
+                    msg.get("extraArgs") if "extraArgs" in msg else None,
                     bool(msg.get("autoHost",True)),
                     bool(msg.get("createDesktopLnk",False)),
+                    msg.get("includeAllProxy") if "includeAllProxy" in msg else None,
                 )
                 route_ex=filters.normalize_action(msg.get("routeExit",""))
                 if route_ex and route_ex!="NONE":
@@ -1166,8 +1177,17 @@ class Service:
                     msg.get("injectEnv"),
                     msg.get("noProxy"),
                     msg.get("extraArgs"),
+                    msg.get("includeAllProxy"),
                 )
                 self.log("托管选项已更新 · "+app["name"])
+                return
+            if act=="cmdPreview":
+                script,file_name=await aio.to_thread(apphost.preview_cmd_script,str(msg.get("id","")))
+                self.send(dict(event="appCmdPreview",id=str(msg.get("id","")),script=script,fileName=file_name))
+                return
+            if act=="exportCmd":
+                file_name=await aio.to_thread(apphost.export_cmd_script,str(msg.get("id","")))
+                self.log("已导出动态启动脚本到桌面 · "+file_name)
                 return
             if act=="launch":
                 name=await aio.to_thread(apphost.launch_now,str(msg.get("id","")),live_port)
@@ -1184,8 +1204,9 @@ class Service:
                     live_port,
                     msg.get("noProxy"),
                     msg.get("autoClear"),
+                    msg.get("includeAllProxy"),
                 )
-                self.log("已开启用户级代理环境变量（新打开软件与终端自动生效）" if ecfg["enabled"] else "已还原用户级代理环境变量")
+                self.log("已开启用户级代理环境变量（直接双击 .exe 与新开终端均自动生效）" if ecfg["enabled"] else "已还原用户级代理环境变量")
                 return
             if act=="tool":
                 entry=await aio.to_thread(apphost.tool_sync,str(msg.get("id","")),bool(msg.get("enabled")),live_port)
@@ -1537,6 +1558,7 @@ class Service:
                 "bypass":list(d.get("bypass",inherit.DEFAULT_BYPASS)),
                 "channels":copy.deepcopy(d.get("channels",[])),
                 "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback") if k in d},
+                "advanced":b.normalize_advanced(d.get("advanced")),
                 "appearance":{k:v for k,v in self.appearance.items() if k not in ("bgMime","hasBg")},
                 "theme":self.theme,
                 "pins":list(d.get("pins",[])),
@@ -1589,10 +1611,14 @@ class Service:
                     if bk in st: d[bk]=bool(st[bk])
                 if len(d["nodes"])<2:
                     d["automatic"]=False; d["autoFast"]=False
+            if isinstance(parsed.get("advanced"),dict):
+                d["advanced"]=b.normalize_advanced(parsed["advanced"])
             app_cfg=parsed.get("appearance")
             if isinstance(app_cfg,dict):
                 if app_cfg.get("style") in UI_STYLES: self.appearance["style"]=app_cfg["style"]
                 if app_cfg.get("radius") in ("sharp","standard","round"): self.appearance["radius"]=app_cfg["radius"]
+                _f = "modern" if app_cfg.get("font") == "clean" else app_cfg.get("font")
+                if _f in FONT_STYLES: self.appearance["font"]=_f
                 if app_cfg.get("lang") in UI_LANGUAGES: self.appearance["lang"]=app_cfg["lang"]
                 if app_cfg.get("bgPreset") in BG_PRESETS and app_cfg.get("bgPreset")!="custom":
                     self.appearance["bgPreset"]=app_cfg["bgPreset"]
@@ -1606,6 +1632,26 @@ class Service:
             return
         if op in ("select","rotate","undoSelection"):
             await self.change_selection(d,msg)
+            return
+        if op=="advanced":
+            if msg.get("reset"):
+                d["advanced"]=copy.deepcopy(b.DEFAULT_ADVANCED)
+                await self.commit(d)
+                self.log("进阶配置已全部恢复默认")
+                return
+            cur=b.normalize_advanced(d.get("advanced"))
+            sec=str(msg.get("section",""))
+            if sec in cur and isinstance(msg.get("data"),dict):
+                cur[sec].update(msg["data"])
+            elif isinstance(msg.get("advanced"),dict):
+                for k,v in msg["advanced"].items():
+                    if k in cur and isinstance(v,dict):
+                        cur[k].update(v)
+            else:
+                raise ValueError("未知进阶配置项")
+            d["advanced"]=b.normalize_advanced(cur,strict=True)
+            await self.commit(d)
+            self.log("进阶配置已保存并生效")
             return
         if op=="bypass":
             act=str(msg.get("action",""))
