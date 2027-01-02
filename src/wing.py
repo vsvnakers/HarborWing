@@ -15,10 +15,11 @@ def view():
     file=ROOT/"WingView.exe"
     return file if file.exists() else ROOT/"build/view/WingView.exe"
 
-async def launch(test=False, samples=()):
+async def launch(test=False, samples=(), silent=False):
     exe=view()
     if not exe.exists(): return False
-    proc=await aio.create_subprocess_exec(str(exe),*(["--test"] if test else []),cwd=ROOT,
+    args=["--test"] if test else (["--silent"] if silent else [])
+    proc=await aio.create_subprocess_exec(str(exe),*args,cwd=ROOT,
           stdin=aio.subprocess.PIPE,stdout=aio.subprocess.PIPE,limit=3000000)
     panel=None
     async def enable():
@@ -192,6 +193,7 @@ def main():
             apphost.launch_now(sys.argv[idx+1])
         return
     web="--web" in sys.argv[1:]
+    silent="--silent" in sys.argv[1:]
     if web and not bridge.WINDOWS:
         aio.run(run_web())
         return
@@ -229,6 +231,9 @@ def main():
                     return
                 if prev_mode in ("system","local","follow"):
                     os.environ["HARBORWING_RESUME_MODE"]=prev_mode
+            elif silent:
+                kernel.CloseHandle(ct.c_void_p(mutex))
+                return
             elif not web:
                 ev=kernel.OpenEventW(2,False,"Local\\HarborWingRestore")
                 if ev:
@@ -269,7 +274,7 @@ def main():
             if web:
                 aio.run(run_web())
                 return
-            if aio.run(launch()): return
+            if aio.run(launch(silent=silent)): return
         finally:
             bridge.clear_instance_stamp()
             if mutex: kernel.CloseHandle(ct.c_void_p(mutex))

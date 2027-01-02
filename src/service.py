@@ -34,7 +34,7 @@ DEFAULT="https://www.gstatic.com/generate_204"
 MODES=("follow","local","system","tun")
 
 def startup_modes():
-    return ("manual","follow","local","system") if b.WINDOWS else ("manual","follow","local")
+    return ("manual","last","follow","local","system","tun") if b.WINDOWS else ("manual","last","follow","local")
 PREF=b.HOME/"appearance.txt"
 APPEARANCE_FILE=b.HOME/"appearance.json"
 WALLPAPER_FILE=b.HOME/"wallpaper.img"
@@ -114,7 +114,7 @@ class Service:
     def __init__(self,send):
         self.send=send
         self.data=dict(engine=cores.DEFAULT_ENGINE,dnsMode="off",dnsPort=1053,doh="",nodes=[],selected=0,port=7890,portMode="auto",speedRegion="",default="DIRECT",lines="BLOCK ads.example.org",
-                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=False,startupMode="manual",target=DEFAULT,sources=[],activeSource="",ruleSources=[],pins=[],
+                       auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=False,autostartSilent=True,startupMode="manual",lastActiveMode="",target=DEFAULT,sources=[],activeSource="",ruleSources=[],pins=[],
                        bypass=list(inherit.DEFAULT_BYPASS),
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS],
                        advanced=copy.deepcopy(b.DEFAULT_ADVANCED))
@@ -122,8 +122,14 @@ class Service:
         self.data["advanced"]=b.normalize_advanced(self.data.get("advanced"))
         self.data.pop("manualTakeover", None)
         self.data["autoTakeover"]=bool(self.data.get("autoTakeover",False))
+        self.data["autostartSilent"]=bool(self.data.get("autostartSilent",True))
         if self.data["startupMode"] not in startup_modes():
             self.data["startupMode"]="manual"
+        if self.data.get("lastActiveMode","") not in MODES:
+            self.data["lastActiveMode"]=""
+        self.autostart_elevated=False
+        self._pending_boot_mode=""
+        self._boot_net_timeout=10.0
         if not isinstance(self.data.get("pins"), list):
             self.data["pins"]=[]
         self._last_resume=0.0
@@ -306,6 +312,7 @@ class Service:
             self._checked_nodes=d["nodes"]
         pinned=set(d.get("pins",()))
         resolved=self.compiled_regions if self.core and self.mode!="follow" else self.region_choices(d)
+        run_enabled=b.autostart_get()
         self.send(dict(event="state",routeRevision=self.route_revision,canUndo=self._can_undo(),
             regionChoices=resolved,probeTimes=self.probe_times,systemActive=self.system,platform=self.platform,rustOnly=b.RUST_ONLY,doh=d.get("doh",""),dnsMode=d["dnsMode"],dnsPort=d["dnsPort"],engine=d["engine"],rustAvailable=bool(cores.rust_binary()),mode=self.mode,running=bool(self.core),started=self.started,
             port=self.port,upstream=self.upstream,bypassCount=self.bypass_count,
@@ -327,7 +334,11 @@ class Service:
                    for n,issue in zip(d["nodes"],self._issues)],
             regions=filters.available_regions(d["nodes"]),
             delays=self.delays,probeIssues=self.probe_issues,nodeHealth=self.node_stats.snapshot(),
-            autostart=b.autostart_get(),
+            autostart=bool(run_enabled or self.autostart_elevated),
+            autostartSilent=bool(d.get("autostartSilent",True)),
+            autostartElevated=bool(self.autostart_elevated),
+            autostartBlocked=bool(run_enabled and not self.autostart_elevated and not b.autostart_approved()),
+            lastActiveMode=d.get("lastActiveMode",""),
             appHost=apphost.public_state(),
             geoStatus=geodata.geo_status(),
             ruleSources=[dict(id=r["id"],name=r["name"],domain=urlsplit(r["url"]).hostname or "",action=r["action"],
@@ -696,7 +707,7 @@ class Service:
                 return
             pool=[d["nodes"][i] for i in probe_chosen]
             await runner.start(b.config(pool,0,0,"DIRECT",""))
-            sem=aio.Semaphore(5)
+            sem=aio.Semaphore(10)
             async def one(slot,i):
                 async with sem:
                     # Retry a fast disconnect once on the same node and target.
@@ -1107,8 +1118,50 @@ class Service:
             if not self.test_indices(region,indices): raise ValueError("没有匹配的节点")
             self.queue_speed(indices,region)
             return
+        if op=="sync":
+            self._wallpaper_sent=False
+            self.state()
+            return
+        if op=="trayAction":
+            act=str(msg.get("action",""))
+            if act=="power":
+                if self.core:
+                    await self.action(dict(cmd="stop"))
+                elif self.mode=="tun" and b.WINDOWS and not self.platform.get("admin"):
+                    self.send("restore")
+                else:
+                    await self.action(dict(cmd="start",mode=self.mode))
+            elif act=="system":
+                if self.core and self.mode=="system":
+                    await self.action(dict(cmd="start",mode="follow"))
+                else:
+                    await self.action(dict(cmd="start",mode="system"))
+            elif act=="tun":
+                if self.core and self.mode=="tun":
+                    await self.action(dict(cmd="start",mode="follow"))
+                elif b.WINDOWS and not self.platform.get("admin"):
+                    self.send("restore")
+                else:
+                    await self.action(dict(cmd="start",mode="tun"))
+            elif act=="selectNode":
+                idx=int(msg.get("index",-1))
+                if 0<=idx<len(self.data["nodes"]):
+                    await self.action(dict(cmd="select",index=idx))
+            elif act=="pickFastest":
+                if self.data["nodes"]:
+                    await self.action(dict(cmd="select",strategy="smart"))
+            elif act=="policy":
+                pol=str(msg.get("value",""))
+                if pol in ("DIRECT","PROXY","BLOCK") and self.mode!="follow" and pol!=self.data.get("default"):
+                    await self.action(dict(cmd="rules",lines=self.data.get("lines",""),default=pol))
+            return
         if op=="stop":
             await self.stop()
+            self._pending_boot_mode=""
+            if self.data.get("lastActiveMode"):
+                self.data["lastActiveMode"]=""
+                try: b.save(self.data)
+                except OSError: pass
             self.log("转发已停止")
             return
         if op=="restore":
@@ -1116,8 +1169,73 @@ class Service:
             self.log("上次代理设置已恢复")
             return
         if op=="autostart":
-            enabled=b.autostart_set(bool(msg.get("enabled")))
-            self.log("已开启登录时启动" if enabled else "已关闭登录时启动")
+            d=copy.deepcopy(self.data)
+            if msg.get("unblock"):
+                await aio.to_thread(b.autostart_unblock)
+                self.log("已恢复 Windows 任务管理器中的开机自启状态")
+                return
+            if "silent" in msg:
+                d["autostartSilent"]=bool(msg.get("silent"))
+            silent=bool(d.get("autostartSilent",True))
+            cur_run=b.autostart_get()
+            cur_elev=bool(self.autostart_elevated)
+            cur_enabled=cur_run or cur_elev
+            promoted=False
+            if "elevated" in msg:
+                want_elev=bool(msg["elevated"])
+                if want_elev:
+                    await aio.to_thread(b.autostart_elevated_set, True, silent)
+                    self.autostart_elevated=True
+                    if not cur_enabled and d.get("startupMode","manual")=="manual" and d.get("nodes"):
+                        d["startupMode"]="system"
+                        promoted=True
+                    if d!=self.data:
+                        await self.commit(d)
+                    self.log("已开启最高权限开机自启（免 UAC，支持开机自动开启 TUN）")
+                else:
+                    await aio.to_thread(b.autostart_elevated_set, False, silent)
+                    self.autostart_elevated=False
+                    if cur_enabled and msg.get("keepStandard", True):
+                        b.autostart_set(True, silent=silent)
+                    if d!=self.data:
+                        await self.commit(d)
+                    self.log("已切换回普通用户权限开机自启")
+                return
+            enabled=bool(msg["enabled"]) if "enabled" in msg else cur_enabled
+            if "enabled" in msg:
+                if enabled:
+                    if not cur_elev:
+                        b.autostart_set(True, silent=silent)
+                else:
+                    if cur_run:
+                        b.autostart_set(False, silent=silent)
+                    if cur_elev:
+                        await aio.to_thread(b.autostart_elevated_set, False, silent)
+                        self.autostart_elevated=False
+            elif enabled and "silent" in msg:
+                if cur_elev:
+                    await aio.to_thread(b.autostart_elevated_set, True, silent)
+                else:
+                    b.autostart_set(True, silent=silent)
+            if "startupMode" in msg:
+                sm=str(msg.get("startupMode",""))
+                if sm not in startup_modes():
+                    raise ValueError("请选择可用的启动方式")
+                d["startupMode"]=sm
+            elif enabled and not cur_enabled and d.get("startupMode","manual")=="manual" and d.get("nodes"):
+                d["startupMode"]="system" if b.WINDOWS else "local"
+                promoted=True
+            if d!=self.data:
+                await self.commit(d)
+            if "enabled" in msg:
+                if enabled and promoted:
+                    self.log("已开启开机自启，并同步设为启动时自动开启系统代理" if b.WINDOWS else "已开启登录自启，并同步设为启动时自动开启本地代理")
+                else:
+                    self.log("已开启登录时启动" if enabled else "已关闭登录时启动")
+            elif "silent" in msg:
+                self.log("已开启开机自启静默收起到托盘" if silent else "已关闭开机自启静默收起（登录时显示主窗口）")
+            elif "startupMode" in msg:
+                self.log("启动行为已更新")
             return
         if op=="diagnose":
             report=await diagnose.run(self)
@@ -1273,6 +1391,10 @@ class Service:
                 if running and not self.core and previous=="local" and previous!=msg["mode"]:
                     await self.start(previous,d)
                 raise
+            if self.mode in MODES and self.data.get("lastActiveMode")!=self.mode:
+                self.data["lastActiveMode"]=self.mode
+                try: b.save(self.data)
+                except OSError: pass
             return
         if op=="takeover":
             if not b.WINDOWS: raise RuntimeError("当前平台不支持自动关闭原代理内核")
@@ -1507,6 +1629,12 @@ class Service:
             now=time.monotonic()
             if now-self._last_resume<3.0: return
             self._last_resume=now
+            if self._pending_boot_mode and not self.core and not b.BACKUP.exists():
+                if await aio.to_thread(inherit.network_ready):
+                    pending=self._pending_boot_mode
+                    self._pending_boot_mode=""
+                    await self._auto_start_mode(pending)
+                    return
             repaired=[]
             if self.core and self.mode=="system" and b.WINDOWS:
                 try:
@@ -1557,7 +1685,7 @@ class Service:
                 "lines":d["lines"],
                 "bypass":list(d.get("bypass",inherit.DEFAULT_BYPASS)),
                 "channels":copy.deepcopy(d.get("channels",[])),
-                "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback") if k in d},
+                "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback","autostartSilent") if k in d},
                 "advanced":b.normalize_advanced(d.get("advanced")),
                 "appearance":{k:v for k,v in self.appearance.items() if k not in ("bgMime","hasBg")},
                 "theme":self.theme,
@@ -1607,7 +1735,7 @@ class Service:
                 if isinstance(st.get("port"),int) and 1<=st["port"]<=65535: d["port"]=st["port"]
                 if isinstance(st.get("target"),str) and urlsplit(st["target"]).scheme=="https": d["target"]=st["target"]
                 if st.get("speedRegion","")=="" or st.get("speedRegion") in filters.REGION_LABELS: d["speedRegion"]=st.get("speedRegion","")
-                for bk in ("auto","automatic","autoFast","fallback"):
+                for bk in ("auto","automatic","autoFast","fallback","autostartSilent"):
                     if bk in st: d[bk]=bool(st[bk])
                 if len(d["nodes"])<2:
                     d["automatic"]=False; d["autoFast"]=False
@@ -2236,23 +2364,12 @@ class Service:
                 pass
         return changed
 
-    async def startup(self):
-        self._auto_recover_stale_backup()
-        await aio.to_thread(self._heal_legacy_sources)
-        self.state()
-        resume=os.environ.pop("HARBORWING_RESUME_MODE","").strip().lower()
-        if resume in ("system","local","tun") and not self.core and not b.BACKUP.exists():
-            # Seamless handoff from an older HarborWing instance: wait briefly for its port to drain.
-            target=int(self.data.get("port") or 7890)
-            for _ in range(16):
-                if not inherit._port_in_use(target):
-                    break
-                await aio.sleep(0.15)
-            await self.execute(dict(cmd="start",mode=resume))
-            return
-        mode=self.data["startupMode"]
+    async def _auto_start_mode(self, mode):
         if mode=="manual" or self.core or b.BACKUP.exists():
             return
+        if mode=="tun" and b.WINDOWS and not self.platform.get("admin"):
+            self.log("当前非管理员权限，无法开机自动开启 TUN，已自动改用系统代理")
+            mode="system"
         if mode=="system":
             try:
                 raw,_,pac,automatic=inherit.read_system()
@@ -2268,6 +2385,57 @@ class Service:
                 self.log("已保留现有代理或端口，未自动启用系统代理")
                 return
         await self.execute(dict(cmd="start",mode=mode))
+
+    async def startup(self):
+        self._auto_recover_stale_backup()
+        await aio.to_thread(self._heal_legacy_sources)
+        try:
+            self.autostart_elevated=await aio.to_thread(b.autostart_elevated_get)
+        except OSError:
+            self.autostart_elevated=False
+        try:
+            if await aio.to_thread(b.autostart_sync, bool(self.data.get("autostartSilent", True)), self.autostart_elevated):
+                self.log("已自动同步开机自启程序路径")
+        except OSError:
+            pass
+        self.state()
+        silent_boot=os.environ.pop("HARBORWING_SILENT_BOOT","").strip()=="1"
+        if silent_boot:
+            self.next_test=max(self.next_test, time.monotonic()+8)
+        resume=os.environ.pop("HARBORWING_RESUME_MODE","").strip().lower()
+        if resume in ("system","local","tun") and not self.core and not b.BACKUP.exists():
+            # Seamless handoff from an older HarborWing instance: wait briefly for its port to drain.
+            target=int(self.data.get("port") or 7890)
+            for _ in range(16):
+                if not inherit._port_in_use(target):
+                    break
+                await aio.sleep(0.15)
+            await self.execute(dict(cmd="start",mode=resume))
+            return
+        mode=self.data["startupMode"]
+        if mode=="last":
+            mode=self.data.get("lastActiveMode","") or "manual"
+        if mode=="manual" or self.core or b.BACKUP.exists():
+            return
+        # Zero-gap AppHost port pre-sync so hosted apps launched right after sign-in see the target port.
+        try:
+            ah=apphost.public_state()
+            if ah.get("apps") or ah.get("env",{}).get("enabled"):
+                apphost.set_runtime_port(int(self.data.get("port") or 7890))
+        except OSError:
+            pass
+        if silent_boot:
+            deadline=time.monotonic()+float(self._boot_net_timeout)
+            online=await aio.to_thread(inherit.network_ready)
+            while not online and time.monotonic()<deadline:
+                await aio.sleep(0.3)
+                online=await aio.to_thread(inherit.network_ready)
+            if not online:
+                self._pending_boot_mode=mode
+                self.log("开机时网络尚未就绪，联网后将自动启动代理")
+                return
+            await aio.sleep(0.4)
+        await self._auto_start_mode(mode)
 
     async def loop(self):
         await self.startup()

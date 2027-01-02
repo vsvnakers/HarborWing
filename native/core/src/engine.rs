@@ -253,7 +253,6 @@ impl Core {
             Some("delay") => {
                 let c = c.clone();
                 rt.spawn(async move {
-                    let now = Instant::now();
                     let result = timeout(
                         Duration::from_secs(5),
                         upstream::probe(&c, i, msg["url"].as_str().unwrap_or("")),
@@ -262,7 +261,7 @@ impl Core {
                     // Keep the numeric/null contract for existing hosts and health checks.
                     let detail = msg["detail"] == true;
                     respond(match result {
-                        Ok(Ok(())) => json!(now.elapsed().as_millis().max(1) as u64),
+                        Ok(Ok(elapsed)) => json!(elapsed.as_millis().max(1) as u64),
                         Ok(Err(issue)) if detail => json!({"issue": issue}),
                         Err(_) if detail => json!({"issue": "timeout"}),
                         _ => Value::Null,

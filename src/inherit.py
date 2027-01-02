@@ -221,6 +221,20 @@ def _port_in_use(port):
     return False
 
 
+def network_ready():
+    """Return True if a non-loopback, non-APIPA default route exists (sends zero packets)."""
+    for addr in (("223.5.5.5", 53), ("1.1.1.1", 53)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(addr)
+                ip = sock.getsockname()[0]
+                if ip and not ip.startswith(("0.", "127.", "169.254.")):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 DEFAULT_BYPASS = [
     "localhost", "127.*", "10.*",
     "172.16.*", "172.17.*", "172.18.*", "172.19.*",

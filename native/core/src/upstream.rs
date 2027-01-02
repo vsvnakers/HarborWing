@@ -14,7 +14,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{atomic::Ordering::Relaxed, Arc, OnceLock, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -737,7 +737,7 @@ fn response_status(bytes: &[u8]) -> Option<u16> {
     if res.parse(bytes).ok()?.is_complete() { res.code } else { None }
 }
 
-pub async fn probe(c: &Config, i: usize, url: &str) -> Result<(), String> {
+pub async fn probe(c: &Config, i: usize, url: &str) -> Result<Duration, String> {
     let u: http::Uri = url.parse().map_err(|_| "target")?;
     let a = u.authority().ok_or("target")?;
     if u.scheme_str() != Some("https") || a.as_str().contains('@') {
@@ -751,18 +751,19 @@ pub async fn probe(c: &Config, i: usize, url: &str) -> Result<(), String> {
     let stream = dial_node(c, &d, i).await.map_err(|_| "connect")?;
     let mut s = BufReader::new(tls(stream, &d.host).await.map_err(|_| "tls")?);
     let path = u.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    s.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n").as_bytes(),
-    )
-    .await
-    .map_err(|_| "response")?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n");
+    // Measure unified 1-RTT HTTP request-to-response latency after TCP + TLS handshake.
+    let started = Instant::now();
+    s.get_mut().write_all(req.as_bytes()).await.map_err(|_| "response")?;
+    s.get_mut().flush().await.map_err(|_| "response")?;
     let code = protocol::header(&mut s, response_status).await.map_err(|_| "response")?
         .ok_or("response")?;
+    let elapsed = started.elapsed();
     if !(200..=299).contains(&code) {
         return Err(format!("http_{code}"));
     }
     c.failover.success(&d.host, &attempt);
-    Ok(())
+    Ok(elapsed)
 }
 
 #[tokio::test]

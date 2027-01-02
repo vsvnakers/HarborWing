@@ -133,21 +133,107 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
 
         fake_reg={}
         class FakeKey:
+            def __init__(self, root=None, sub="", *a): self.sub=sub
             def __enter__(self): return self
             def __exit__(self,*a): return False
-        def fake_read(k,name): return fake_reg.get(name)
+        def fake_read(k,name): return fake_reg.get((k.sub,name))
         def fake_write(k,name,val):
-            if val is None: fake_reg.pop(name,None)
-            else: fake_reg[name]=val
+            if val is None: fake_reg.pop((k.sub,name),None)
+            else: fake_reg[(k.sub,name)]=val
         if bridge.WINDOWS:
-            with patch.object(bridge.winreg,"OpenKey",return_value=FakeKey()),\
+            import os, pathlib, tempfile
+            with patch.object(bridge.winreg,"OpenKey",side_effect=FakeKey),\
                  patch.object(bridge,"read",side_effect=fake_read),\
                  patch.object(bridge,"write",side_effect=fake_write):
                 self.assertFalse(bridge.autostart_get())
                 self.assertTrue(bridge.autostart_set(True))
                 self.assertTrue(bridge.autostart_get())
+                self.assertIn("--silent", fake_reg[(bridge.RUN_KEY,bridge.AUTOSTART_NAME)][0])
+                with tempfile.TemporaryDirectory() as td:
+                    old_exe=pathlib.Path(td)/"old"/"HarborWing-Desktop.exe"
+                    new_exe=pathlib.Path(td)/"new"/"HarborWing-Desktop.exe"
+                    old_exe.parent.mkdir(); new_exe.parent.mkdir()
+                    old_exe.write_bytes(b"MZ"); new_exe.write_bytes(b"MZ")
+                    fake_reg[(bridge.RUN_KEY,bridge.AUTOSTART_NAME)]=[f'"{old_exe.resolve()}"', bridge.winreg.REG_SZ]
+                    with patch.dict(os.environ, {"HARBORWING_LAUNCHER": str(new_exe)}):
+                        self.assertEqual(bridge._autostart_cmd(silent=True), f'"{new_exe.resolve()}" --silent')
+                        self.assertTrue(bridge.autostart_sync(silent=True))
+                        self.assertEqual(fake_reg[(bridge.RUN_KEY,bridge.AUTOSTART_NAME)][0], f'"{new_exe.resolve()}" --silent')
+                        self.assertFalse(bridge.autostart_sync(silent=True))
+                        self.assertTrue(bridge.autostart_sync(silent=False))
+                        self.assertEqual(fake_reg[(bridge.RUN_KEY,bridge.AUTOSTART_NAME)][0], f'"{new_exe.resolve()}"')
                 self.assertFalse(bridge.autostart_set(False))
                 self.assertFalse(bridge.autostart_get())
+                self.assertFalse(bridge.autostart_sync(silent=True))
+
+        # Enabling autostart with nodes auto-promotes startupMode from manual -> system/local
+        events2=[]
+        fake_on={"val": False}
+        def fake_set(en, silent=True):
+            fake_on["val"]=bool(en)
+            fake_on["silent"]=bool(silent)
+            return bool(en)
+        with patch.object(bridge,"load",return_value={"nodes":[{"name":"HK1","type":"http","server":"198.51.100.1","port":8080}],"startupMode":"manual"}),\
+             patch.object(bridge,"save"),\
+             patch.object(bridge,"autostart_get",side_effect=lambda: fake_on["val"]),\
+             patch.object(bridge,"autostart_set",side_effect=fake_set):
+            svc2=service.Service(events2.append)
+            await svc2.action(dict(cmd="autostart",enabled=True))
+            self.assertEqual(svc2.data["startupMode"], "system" if bridge.WINDOWS else "local")
+            self.assertTrue(fake_on["silent"])
+            await svc2.action(dict(cmd="autostart",silent=False))
+            self.assertFalse(svc2.data["autostartSilent"])
+            self.assertFalse(fake_on["silent"])
+            await svc2.action(dict(cmd="autostart",startupMode="local"))
+            self.assertEqual(svc2.data["startupMode"], "local")
+            await svc2.action(dict(cmd="autostart",startupMode="last"))
+            self.assertEqual(svc2.data["startupMode"], "last")
+
+        # StartupApproved disabled detection + unblock + smart offline-to-online boot + lastActiveMode
+        import inherit
+        if bridge.WINDOWS:
+            app_reg={bridge.AUTOSTART_NAME: (bytes([3]+[0]*11), bridge.winreg.REG_BINARY)}
+            with patch.object(bridge.winreg,"OpenKey",return_value=FakeKey()),\
+                 patch.object(bridge,"read",side_effect=lambda k,n: app_reg.get(n)),\
+                 patch.object(bridge,"write",side_effect=lambda k,n,v: app_reg.pop(n,None) if v is None else app_reg.__setitem__(n,v)):
+                self.assertFalse(bridge.autostart_approved())
+                self.assertTrue(bridge.autostart_unblock())
+                self.assertTrue(bridge.autostart_approved())
+            with patch.object(bridge,"_run_schtasks_elevated",return_value=True) as run_task,\
+                 patch.object(bridge,"autostart_set") as set_run,\
+                 patch.object(bridge,"autostart_elevated_get",return_value=True):
+                self.assertTrue(bridge.autostart_elevated_set(True, silent=True))
+                run_task.assert_called_once()
+                set_run.assert_called_once_with(False)
+                run_task.reset_mock()
+                self.assertFalse(bridge.autostart_elevated_set(False))
+                run_task.assert_called_once()
+
+        # Smart silent boot: waits when offline -> defers to _pending_boot_mode -> auto-starts on resume
+        events3=[]
+        import pathlib, tempfile
+        with tempfile.TemporaryDirectory() as td3:
+            tmp_home=pathlib.Path(td3)
+            with patch.object(bridge,"HOME",tmp_home),\
+                 patch.object(bridge,"BACKUP",tmp_home/"wininet.json"),\
+                 patch.object(bridge,"load",return_value={"startupMode":"last","lastActiveMode":"local"}),\
+                 patch.object(bridge,"save"),\
+                 patch.object(bridge,"autostart_get",return_value=False),\
+                 patch.object(bridge,"autostart_elevated_get",return_value=False),\
+                 patch.object(bridge,"autostart_sync",return_value=False),\
+                 patch.object(inherit,"network_ready",return_value=False) as net_ok,\
+                 patch.dict(os.environ,{"HARBORWING_SILENT_BOOT":"1"}):
+                svc3=service.Service(events3.append)
+                svc3._boot_net_timeout=0.01
+                with patch.object(svc3,"execute",new_callable=AsyncMock) as exec_mock:
+                    await svc3.startup()
+                    exec_mock.assert_not_awaited()
+                    self.assertEqual(svc3._pending_boot_mode,"local")
+                    net_ok.return_value=True
+                    svc3._last_resume=0.0
+                    await svc3.action(dict(cmd="resume"))
+                    exec_mock.assert_awaited_once_with(dict(cmd="start",mode="local"))
+                    self.assertEqual(svc3._pending_boot_mode,"")
 
     async def test_appearance_presets_and_custom_wallpaper(self):
         import pathlib, tempfile, service

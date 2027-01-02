@@ -139,12 +139,12 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
 <main class="wrap">
   <!-- HERO -->
   <section class="hero">
-    <div class="badge"><i></i><span data-i18n="hero_badge">Windows x64 · v0.6.5 正式版</span></div>
+    <div class="badge"><i></i><span data-i18n="hero_badge">Windows x64 · v0.6.6 正式版</span></div>
     <h1 data-i18n="hero_title">管理代理，也看懂每一次请求</h1>
-    <p data-i18n="hero_desc">轻盈、直观、开箱即用的本地网络代理工作台。支持现代系统托盘快控、多代理无缝接管、AI 专用频道 60 秒实时流量监控、排除域名与原图标无感应用托管。</p>
+    <p data-i18n="hero_desc">轻盈、直观、开箱即用的本地网络代理工作台。支持现代系统托盘快控、静默开机懒加载、多代理无缝接管、访问诊所健康雷达、网盘与直播直连保护及原图标无感应用托管。</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener" data-i18n="cta_stable">下载 v0.6.5 正式版</a>
-      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.5-beta.2" target="_blank" rel="noopener" data-i18n="cta_beta">体验 v0.6.5-beta.2</a>
+      <a class="btn btn-primary" href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener" data-i18n="cta_stable">下载 v0.6.6 正式版</a>
+      <a class="btn btn-ghost" href="https://github.com/vsvnakers/HarborWing/releases" target="_blank" rel="noopener" data-i18n="cta_beta">全部发布记录</a>
       <a class="btn btn-ghost" href="lab.html" data-i18n="cta_lab">打开交互实验室 →</a>
     </div>
     <div class="hero-metrics">
@@ -228,6 +228,17 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
     <div class="changelog">
       <div class="rel-row">
         <div class="rel-head">
+          <span class="ver-pill">v0.6.6 · Windows x64</span>
+          <a href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.6" target="_blank" rel="noopener" data-i18n="view_release">查看发布详情 ↗</a>
+        </div>
+        <ul>
+          <li data-i18n="v66_1">统一 1-RTT 延迟测速与四档延迟信号色阶；静默开机先起托盘与核心、按需懒加载 WebView2，支持智能联网等待、任务管理器自启自愈与可选免 UAC 自动 TUN。</li>
+          <li data-i18n="v66_2">新增网盘/下载与直播直连保护、三色实时流量曲线、访问诊所聚合异常雷达、Clash 风格可切换订阅卡片与 Antigravity 无脚本应用托管增强。</li>
+          <li data-i18n="v66_3">新增五语种界面、10 款字体风格、可折叠侧边栏与进阶配置，并大幅优化自研 Rust 内核并发吞吐与内存占用。</li>
+        </ul>
+      </div>
+      <div class="rel-row">
+        <div class="rel-head">
           <span class="ver-pill">v0.6.5 · Windows x64</span>
           <a href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.5" target="_blank" rel="noopener" data-i18n="view_release">查看发布详情 ↗</a>
         </div>
@@ -235,17 +246,6 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
           <li data-i18n="b2_1">在「访问诊所」检查网络、DNS、分流规则和节点连通性。</li>
           <li data-i18n="b2_2">查看近期连接异常和恢复记录，对比备用节点。</li>
           <li data-i18n="b2_3">检查并补齐常用服务直连规则，保留自定义配置。</li>
-        </ul>
-      </div>
-      <div class="rel-row">
-        <div class="rel-head">
-          <span class="ver-pill">v0.6.3 · Windows</span>
-          <a href="https://github.com/vsvnakers/HarborWing/releases/tag/v0.6.3" target="_blank" rel="noopener" data-i18n="view_release">查看发布详情 ↗</a>
-        </div>
-        <ul>
-          <li data-i18n="s3_1">现代 Win11 托盘快捷面板与「切换节点 ▸」二级菜单，彻底修复外点挂死问题；固定哈希运行目录实现二次秒开、告别防火墙重复授权。</li>
-          <li data-i18n="s3_2">订阅与协议兼容性大幅扩展，新增订阅流量/到期进度条、节点 ★ 收藏置顶、休眠唤醒与网络切换自愈。</li>
-          <li data-i18n="s3_3">完整中英双语界面、内置零限流 GitHub 更新检查与 JSON 配置一键备份还原。</li>
         </ul>
       </div>
     </div>
@@ -270,8 +270,8 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
           <li data-i18n="ed1_s3">按地区筛选并测速，点击节点卡片即可启用；需要单独代理软件时使用「应用托管」。</li>
         </ol>
         <div class="dl-row">
-          <a class="dl-btn" href="https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Desktop.exe" target="_blank" rel="noopener" data-i18n="dl_desk_stable">下载 v0.6.5 桌面版</a>
-          <a class="dl-btn sec" href="https://github.com/vsvnakers/HarborWing/releases/download/v0.6.5-beta.2/HarborWing-Desktop.exe" target="_blank" rel="noopener" data-i18n="dl_desk_beta">v0.6.5-beta.2 桌面版</a>
+          <a class="dl-btn" href="https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Desktop.exe" target="_blank" rel="noopener" data-i18n="dl_desk_stable">下载 v0.6.6 桌面版</a>
+          <a class="dl-btn sec" href="https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Core-Desktop.exe" target="_blank" rel="noopener" data-i18n="dl_desk_beta">仅 Rust 内核桌面版</a>
         </div>
       </article>
       <article class="card">
@@ -284,8 +284,8 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
           <li data-i18n="ed2_s3">如需改用桌面窗口，直接双击 <code>HarborWing-Desktop.exe</code> 即可无缝切回（v0.6.4-beta.2+）。</li>
         </ol>
         <div class="dl-row">
-          <a class="dl-btn" href="https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Web.exe" target="_blank" rel="noopener" data-i18n="dl_web_stable">下载 v0.6.5 网页版</a>
-          <a class="dl-btn sec" href="https://github.com/vsvnakers/HarborWing/releases/download/v0.6.5-beta.2/HarborWing-Web.exe" target="_blank" rel="noopener" data-i18n="dl_web_beta">v0.6.5-beta.2 网页版</a>
+          <a class="dl-btn" href="https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Web.exe" target="_blank" rel="noopener" data-i18n="dl_web_stable">下载 v0.6.6 网页版</a>
+          <a class="dl-btn sec" href="https://github.com/vsvnakers/HarborWing/releases/latest/download/HarborWing-Core-Web.exe" target="_blank" rel="noopener" data-i18n="dl_web_beta">仅 Rust 内核网页版</a>
         </div>
       </article>
     </div>
@@ -294,7 +294,7 @@ footer{text-align:center;color:var(--sub);font-size:13.5px;padding-top:24px;bord
   <footer>
     <div class="foot-links">
       <a href="https://github.com/vsvnakers/HarborWing" target="_blank" rel="noopener" data-i18n="ft_home">GitHub 项目主页</a>
-      <a href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener" data-i18n="ft_latest">最新正式版 (v0.6.5)</a>
+      <a href="https://github.com/vsvnakers/HarborWing/releases/latest" target="_blank" rel="noopener" data-i18n="ft_latest">最新正式版 (v0.6.6)</a>
       <a href="https://github.com/vsvnakers/HarborWing/releases" target="_blank" rel="noopener" data-i18n="ft_all">全部发布记录</a>
       <a href="lab.html" data-i18n="ft_lab">在线交互实验室</a>
       <a href="mobile.html" data-i18n="ft_mobile">随身规则台</a>
@@ -323,10 +323,10 @@ const COPY={
     langBtn:'EN',
     nav_features:'核心功能',nav_updates:'版本动态',nav_download:'下载与开始',nav_lab:'交互实验室 ↗',nav_mobile:'随身规则台 ↗',
     theme_auto:'跟随系统',theme_light:'浅色',theme_dark:'深色',
-    hero_badge:'Windows x64 · v0.6.5 正式版',
+    hero_badge:'Windows x64 · v0.6.6 正式版',
     hero_title:'管理代理，也看懂每一次请求',
-    hero_desc:'轻盈、直观、开箱即用的本地网络代理工作台。支持现代系统托盘快控、多代理无缝接管、AI 专用频道 60 秒实时流量监控、排除域名与原图标无感应用托管。',
-    cta_stable:'下载 v0.6.5 正式版',cta_beta:'体验 v0.6.5-beta.2',cta_lab:'打开交互实验室 →',
+    hero_desc:'轻盈、直观、开箱即用的本地网络代理工作台。支持现代系统托盘快控、静默开机懒加载、多代理无缝接管、访问诊所健康雷达、网盘与直播直连保护及原图标无感应用托管。',
+    cta_stable:'下载 v0.6.6 正式版',cta_beta:'全部发布记录',cta_lab:'打开交互实验室 →',
     hm1_t:'单文件免安装',hm1_d:'下载即用，无需另装 Python 或运行环境',
     hm2_t:'固定目录秒开',hm2_d:'按内容哈希原子缓存，告别防火墙反复弹窗',
     hm3_t:'完整中英双语',hm3_d:'一键切换简体中文 / English 与 6 套主题风格',
@@ -341,6 +341,9 @@ const COPY={
     f5_t:'应用原图标无感托管',f5_d:'告别手动启动脚本：原地托管桌面或开始菜单快捷方式，直接双击原软件图标即可自动走代理，停止服务自动直连不报错；内置用户级环境变量与常见开发/AI 工具代理一键同步。',
     f6_t:'双语外观、备份与内置更新',f6_d:'内置海港青、极光紫、樱粉霞等 6 套风格与本地壁纸毛玻璃调节；完整简体中文 / English 双语切换；支持 JSON 配置一键备份与换机还原（不含敏感订阅密钥），以及零限流内置版本检查更新。',
     chg_title:'近期版本动态',chg_desc:'正式版永久保留，体验版持续迭代新功能与兼容性改进。',view_release:'查看发布详情 ↗',
+    v66_1:'统一 1-RTT 延迟测速与四档延迟信号色阶；静默开机先起托盘与核心、按需懒加载 WebView2，支持智能联网等待、任务管理器自启自愈与可选免 UAC 自动 TUN。',
+    v66_2:'新增网盘/下载与直播直连保护、三色实时流量曲线、访问诊所聚合异常雷达、Clash 风格可切换订阅卡片与 Antigravity 无脚本应用托管增强。',
+    v66_3:'新增五语种界面、10 款字体风格、可折叠侧边栏与进阶配置，并大幅优化自研 Rust 内核并发吞吐与内存占用。',
     b2_1:'在「访问诊所」检查网络、DNS、分流规则和节点连通性。',
     b2_2:'查看近期连接异常和恢复记录，对比备用节点。',
     b2_3:'检查并补齐常用服务直连规则，保留自定义配置。',
@@ -352,23 +355,23 @@ const COPY={
     ed1_s1:'下载单文件 EXE 并双击启动，支持自动识别并平滑接管本机已有代理端口。',
     ed1_s2:'在「订阅管理」粘贴链接、导入本地文件，或一键扫描迁移已有客户端节点。',
     ed1_s3:'按地区筛选并测速，点击节点卡片即可启用；需要单独代理软件时使用「应用托管」。',
-    dl_desk_stable:'下载 v0.6.5 桌面版',dl_desk_beta:'v0.6.5-beta.2 桌面版',
+    dl_desk_stable:'下载 v0.6.6 桌面版',dl_desk_beta:'仅 Rust 内核桌面版',
     ed2_tag:'轻量 · 浏览器控制台',ed2_desc:'在默认浏览器打开仅限本机 127.0.0.1 的令牌鉴权控制台，关闭标签页后服务继续静默运行，兼容全部外观与分流管理功能。',
     ed2_s1:'双击启动后自动打开本机受保护会话页，凭据不写入明文文件或查询参数。',
     ed2_s2:'关闭标签页不会中断代理，需要停止时在「设置」中点击「退出后台服务」。',
     ed2_s3:'如需改用桌面窗口，直接双击 HarborWing-Desktop.exe 即可无缝切回（v0.6.4-beta.2+）。',
-    dl_web_stable:'下载 v0.6.5 网页版',dl_web_beta:'v0.6.5-beta.2 网页版',
-    ft_home:'GitHub 项目主页',ft_latest:'最新正式版 (v0.6.5)',ft_all:'全部发布记录',ft_lab:'在线交互实验室',ft_mobile:'随身规则台',ft_license:'第三方许可说明',
+    dl_web_stable:'下载 v0.6.6 网页版',dl_web_beta:'仅 Rust 内核网页版',
+    ft_home:'GitHub 项目主页',ft_latest:'最新正式版 (v0.6.6)',ft_all:'全部发布记录',ft_lab:'在线交互实验室',ft_mobile:'随身规则台',ft_license:'第三方许可说明',
     ft_note:'HarborWing · 港翼 · 仅用于合法合规的网络学习、开发调试与本地代理管理（下载后请核对 SHA256SUMS.txt）'
   },
   en:{
     langBtn:'中',
     nav_features:'Features',nav_updates:'Releases',nav_download:'Download',nav_lab:'Interactive Lab ↗',nav_mobile:'Rule Tester ↗',
     theme_auto:'Auto Theme',theme_light:'Light',theme_dark:'Dark',
-    hero_badge:'Windows x64 · Stable v0.6.5',
+    hero_badge:'Windows x64 · Stable v0.6.6',
     hero_title:'Manage Your Proxy, See Every Request',
-    hero_desc:'A clean, portable local proxy workbench for Windows, macOS, and Linux — featuring a modern tray quick-panel, seamless port takeover, live 60s AI channel traffic monitoring, bypass lists, and zero-script app hosting.',
-    cta_stable:'Download v0.6.5 Stable',cta_beta:'Try v0.6.5-beta.2',cta_lab:'Open Interactive Lab →',
+    hero_desc:'A clean, portable local proxy workbench for Windows, macOS, and Linux — featuring a modern tray quick-panel, lazy-loaded silent autostart, seamless port takeover, Access Clinic health radar, cloud-drive/live-stream direct protection, and zero-script app hosting.',
+    cta_stable:'Download v0.6.6 Stable',cta_beta:'All Releases',cta_lab:'Open Interactive Lab →',
     hm1_t:'Single-File Portable',hm1_d:'Double-click to run with zero runtime setup required',
     hm2_t:'Instant Cache Startup',hm2_d:'Fixed content-hash runtime eliminates repeated firewall prompts',
     hm3_t:'Full Bilingual UI',hm3_d:'Switch Chinese / English and 6 curated themes in one click',
@@ -383,6 +386,9 @@ const COPY={
     f5_t:'Zero-Script App Icon Hosting',f5_d:'Host Desktop or Start Menu shortcuts without changing app icons — double-click apps normally to route through proxy, reverting cleanly to direct when stopped; includes user env vars and dev/AI tool proxy sync.',
     f6_t:'Themes, Config Backup & Built-in Updates',f6_d:'6 preset palettes, 5 generative backdrops, and custom wallpaper blur; full Chinese / English UI; one-click JSON config backup/restore (excluding subscription secrets) and zero-rate-limit GitHub update checks.',
     chg_title:'Recent Releases',chg_desc:'Stable releases are permanently preserved; beta releases continuously iterate new features.',view_release:'Release Notes ↗',
+    v66_1:'Unified 1-RTT latency probes with 4-tier color grading; silent autostart boots tray & core first with on-demand WebView2, smart network readiness, Task Manager unblock & optional UAC-free auto-TUN.',
+    v66_2:'Cloud-drive & live-stream direct protection, 3-color live traffic chart, Access Clinic grouped incident radar, Clash-style switchable subscription cards, and enhanced zero-script App Proxy hosting.',
+    v66_3:'5-language UI, 10 font styles, collapsible sidebar rail, Advanced Configuration panel, and Rust core concurrency & memory optimizations.',
     b2_1:'Check network access, DNS, routing rules and nodes in Access Clinic.',
     b2_2:'Review recent connection errors and recoveries, and compare backup nodes.',
     b2_3:'Add missing direct rules for common services while keeping custom settings.',
@@ -394,13 +400,13 @@ const COPY={
     ed1_s1:'Download and double-click the single EXE; detects and smoothly takes over existing local proxy ports.',
     ed1_s2:'Paste subscription links, import local files, or scan existing local proxy clients in Subscriptions.',
     ed1_s3:'Filter by region, test latency, and click any node card to connect; use App Proxy for per-app routing.',
-    dl_desk_stable:'Download v0.6.5 Desktop',dl_desk_beta:'v0.6.5-beta.2 Desktop',
+    dl_desk_stable:'Download v0.6.6 Desktop',dl_desk_beta:'Rust-Core Only Desktop',
     ed2_tag:'Lightweight · Browser Console',ed2_desc:'Opens a localhost-only 127.0.0.1 token-authenticated console in your default browser; stays running in the background after closing tabs.',
     ed2_s1:'Double-click to launch a protected local session — credentials are never stored in query strings or temp files.',
     ed2_s2:'Closing browser tabs keeps proxy running; click Quit Background Service in Settings to stop completely.',
     ed2_s3:'Double-click HarborWing-Desktop.exe anytime to hand off seamlessly into the desktop window (v0.6.4-beta.2+).',
-    dl_web_stable:'Download v0.6.5 Web',dl_web_beta:'v0.6.5-beta.2 Web',
-    ft_home:'GitHub Repository',ft_latest:'Latest Stable (v0.6.5)',ft_all:'All Releases',ft_lab:'Interactive Lab',ft_mobile:'Rule Tester',ft_license:'Third-Party Licenses',
+    dl_web_stable:'Download v0.6.6 Web',dl_web_beta:'Rust-Core Only Web',
+    ft_home:'GitHub Repository',ft_latest:'Latest Stable (v0.6.6)',ft_all:'All Releases',ft_lab:'Interactive Lab',ft_mobile:'Rule Tester',ft_license:'Third-Party Licenses',
     ft_note:'HarborWing · For lawful networking education, development, and local proxy management (verify SHA256SUMS.txt after download)'
   }
 };

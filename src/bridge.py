@@ -30,7 +30,9 @@ STATE=HOME/("profile-rust.bin" if RUST_ONLY else "profile.bin")
 BACKUP=HOME/("proxy-backup.json" if MAC_APP else "wininet.json")
 KEY=r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 RUN_KEY=r"Software\Microsoft\Windows\CurrentVersion\Run"
+APPROVED_RUN_KEY=r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 AUTOSTART_NAME="HarborWing"
+AUTOSTART_TASK="HarborWingAutostart"
 
 class Blob(ct.Structure):
     _fields_=[("size",ct.c_uint32),("data",ct.c_void_p)]
@@ -237,21 +239,22 @@ def raise_fd_limit():
         pass
 
 
-def _autostart_cmd():
+def _autostart_cmd(silent=False):
     import sys
+    suffix = " --silent" if silent else ""
     launcher_exe = os.getenv("HARBORWING_LAUNCHER", "").strip()
     if launcher_exe:
         p = Path(launcher_exe)
         if p.is_file() and p.suffix.lower() == ".exe":
-            return f'"{p.resolve()}"'
+            return f'"{p.resolve()}"{suffix}'
     if getattr(sys,"frozen",False):
-        return f'"{Path(sys.executable).resolve()}"'
+        return f'"{Path(sys.executable).resolve()}"{suffix}'
     root=Path(__file__).resolve().parents[1]
     launcher=root/"HarborWing.pyw"
     py=Path(sys.executable)
     pyw=py.with_name("pythonw.exe")
     exe=pyw if pyw.is_file() else py
-    return f'"{exe}" "{launcher}"'
+    return f'"{exe}" "{launcher}"{suffix}'
 
 def autostart_get():
     if MAC_APP: return mac_platform.login_enabled()
@@ -263,12 +266,157 @@ def autostart_get():
     except OSError:
         return False
 
-def autostart_set(enabled):
+def autostart_approved():
+    """Return False if Windows Task Manager Startup Apps disabled HarborWing's Run entry."""
+    if not WINDOWS or MAC_APP: return True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_RUN_KEY, 0, winreg.KEY_READ) as k:
+            val = read(k, AUTOSTART_NAME)
+            if val and isinstance(val[0], (bytes, bytearray)) and len(val[0]) >= 1:
+                return (val[0][0] & 1) == 0
+    except OSError:
+        pass
+    return True
+
+def autostart_unblock():
+    """Clear Windows Task Manager StartupApproved disable flag for HarborWing (HKCU, no admin)."""
+    if not WINDOWS or MAC_APP: return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            val = read(k, AUTOSTART_NAME)
+            if val and isinstance(val[0], (bytes, bytearray)) and len(val[0]) >= 1 and (val[0][0] & 1) == 1:
+                write(k, AUTOSTART_NAME, None)
+                return True
+    except OSError:
+        return False
+    return False
+
+def autostart_set(enabled, silent=True):
     if MAC_APP: return mac_platform.set_login(enabled)
     if not WINDOWS: raise RuntimeError("当前系统不支持 Windows 开机自启")
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER,RUN_KEY,0,winreg.KEY_READ|winreg.KEY_SET_VALUE) as k:
-        write(k,AUTOSTART_NAME,[_autostart_cmd(),winreg.REG_SZ] if enabled else None)
+        write(k,AUTOSTART_NAME,[_autostart_cmd(silent=silent),winreg.REG_SZ] if enabled else None)
+    if enabled:
+        autostart_unblock()
     return bool(enabled)
+
+def _is_windows_admin():
+    try:
+        return bool(WINDOWS and ct.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+def _run_schtasks_elevated(args):
+    import subprocess
+    if not WINDOWS:
+        raise RuntimeError("当前系统不支持 Windows 计划任务自启")
+    if _is_windows_admin():
+        res = subprocess.run(["schtasks.exe", *args], creationflags=0x08000000, capture_output=True, timeout=15)
+        if res.returncode != 0:
+            raise RuntimeError("计划任务设置失败，请检查系统任务计划程序服务是否正常运行")
+        return True
+    class SHELLEXECUTEINFOW(ct.Structure):
+        _fields_ = [
+            ("cbSize", ct.c_uint32), ("fMask", ct.c_uint32), ("hwnd", ct.c_void_p),
+            ("lpVerb", ct.c_wchar_p), ("lpFile", ct.c_wchar_p), ("lpParameters", ct.c_wchar_p),
+            ("lpDirectory", ct.c_wchar_p), ("nShow", ct.c_int), ("hInstApp", ct.c_void_p),
+            ("lpIDList", ct.c_void_p), ("lpClass", ct.c_wchar_p), ("hkeyClass", ct.c_void_p),
+            ("dwHotKey", ct.c_uint32), ("hIcon", ct.c_void_p), ("hProcess", ct.c_void_p),
+        ]
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ct.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = "schtasks.exe"
+    sei.lpParameters = subprocess.list2cmdline(args)
+    sei.nShow = 0  # SW_HIDE
+    shell32 = ct.windll.shell32
+    kernel32 = ct.windll.kernel32
+    shell32.ShellExecuteExW.argtypes = [ct.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = ct.c_int
+    if not shell32.ShellExecuteExW(ct.byref(sei)):
+        err = ct.get_last_error() or kernel32.GetLastError()
+        if err == 1223:
+            raise RuntimeError("已取消管理员授权，未更改最高权限自启设置")
+        raise RuntimeError(f"无法请求管理员权限配置计划任务 (错误码 {err})")
+    if sei.hProcess:
+        try:
+            kernel32.WaitForSingleObject(ct.c_void_p(sei.hProcess), 20000)
+            code = ct.c_uint32(1)
+            kernel32.GetExitCodeProcess(ct.c_void_p(sei.hProcess), ct.byref(code))
+            if code.value != 0:
+                raise RuntimeError("计划任务配置未成功，请确认任务计划程序服务正常")
+        finally:
+            kernel32.CloseHandle(ct.c_void_p(sei.hProcess))
+    return True
+
+def autostart_elevated_get():
+    import subprocess
+    if not WINDOWS or MAC_APP:
+        return False
+    try:
+        res = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK],
+            creationflags=0x08000000, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+def autostart_elevated_set(enabled, silent=True):
+    if not WINDOWS or MAC_APP:
+        raise RuntimeError("当前系统不支持最高权限计划任务自启")
+    if enabled:
+        cmd = _autostart_cmd(silent=silent)
+        _run_schtasks_elevated(["/Create", "/F", "/TN", AUTOSTART_TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", cmd])
+        # Avoid launching twice at sign-in when elevated task is active.
+        try: autostart_set(False)
+        except OSError: pass
+        return True
+    if autostart_elevated_get():
+        _run_schtasks_elevated(["/Delete", "/F", "/TN", AUTOSTART_TASK])
+    return False
+
+def autostart_sync(silent=True, elevated=False):
+    """Refresh HKCU Run entry (or elevated Task when already admin) if launcher EXE moved/updated."""
+    if not WINDOWS or MAC_APP:
+        return False
+    launcher_exe = os.getenv("HARBORWING_LAUNCHER", "").strip()
+    if not launcher_exe:
+        return False
+    p = Path(launcher_exe)
+    if not (p.is_file() and p.suffix.lower() == ".exe"):
+        return False
+    desired = _autostart_cmd(silent=silent)
+    if elevated:
+        if not _is_windows_admin():
+            return False
+        import subprocess
+        try:
+            q = subprocess.run(
+                ["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK, "/FO", "LIST", "/V"],
+                creationflags=0x08000000, capture_output=True, text=True, timeout=6,
+            )
+            if q.returncode == 0 and desired not in (q.stdout or ""):
+                subprocess.run(
+                    ["schtasks.exe", "/Create", "/F", "/TN", AUTOSTART_TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", desired],
+                    creationflags=0x08000000, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+                return True
+        except OSError:
+            pass
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            val = read(k, AUTOSTART_NAME)
+            if not (val and val[0]):
+                return False
+            if str(val[0]).strip() != desired:
+                write(k, AUTOSTART_NAME, [desired, winreg.REG_SZ])
+                return True
+    except OSError:
+        return False
+    return False
 
 def binary():
     if RUST_ONLY: raise RuntimeError("单内核模式未启用外部内核")
@@ -601,7 +749,7 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
     rs_rules=geodata.compile_rule_sources(rule_sources,actions,nodes,delays=delays,stats=stats)
     rules=ch_rules+compile_rules(lines,actions,nodes,delays=delays,stats=stats)+bp_rules+rs_rules
     data={"mode":"rule","find-process-mode":"always","allow-lan":False,"bind-address":"127.0.0.1","ipv6":bool(tun),
-          "log-level":"warning","proxies":proxies,"rules":rules+["MATCH,"+actions[default]],
+          "unified-delay":True,"log-level":"warning","proxies":proxies,"rules":rules+["MATCH,"+actions[default]],
           "profile":{"store-selected":False,"store-fake-ip":False}}
     data.update({"keep-alive-idle":15, "keep-alive-interval":15})
     if strict_exits:

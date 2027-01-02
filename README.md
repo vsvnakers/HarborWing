@@ -6,7 +6,7 @@
 
 **轻盈、直观、开箱即用的本地代理工作台。**
 
-[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载 v0.6.5 正式版](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[核心功能](#核心功能)　·　[快速开始](#快速开始)
+[官方网站](https://vsvnakers.github.io/HarborWing/)　·　[交互实验室](https://vsvnakers.github.io/HarborWing/lab.html)　·　[下载 v0.6.6 正式版](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[核心功能](#核心功能)　·　[快速开始](#快速开始)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/night.png">
@@ -19,9 +19,9 @@
 
 ---
 
-## 下载 · Windows x64 v0.6.5
+## 下载 · Windows x64 v0.6.6
 
-> [最新正式版（v0.6.5）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[全部发布记录](https://github.com/vsvnakers/HarborWing/releases)
+> [最新正式版（v0.6.6）](https://github.com/vsvnakers/HarborWing/releases/latest)　·　[全部发布记录](https://github.com/vsvnakers/HarborWing/releases)
 >
 > HarborWing 是本地代理客户端，节点与订阅由你自行提供。Windows x64 版本均为单文件独立包，下载后双击即可运行，无需另装运行环境。
 

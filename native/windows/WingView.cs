@@ -910,6 +910,8 @@ class WingView : Form {
     int lastTheme = -1;
     int lastLeftClickTick;
     System.Windows.Forms.Timer resumeTimer;
+    System.Windows.Forms.Timer trayRetryTimer;
+    int trayRetryCount;
     NetworkAddressChangedEventHandler netHandler;
 
     void ScheduleNetworkResume() {
@@ -1086,35 +1088,118 @@ class WingView : Form {
         } catch { }
     }
 
+    void SyncHeadlessTrayFromState(string json) {
+        try {
+            var ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 8 * 1024 * 1024;
+            var d = ser.Deserialize<Dictionary<string, object>>(json);
+            if (d == null) return;
+            var next = new TraySnap();
+            next.running = ReadBool(d, "running", snap.running);
+            next.busy = ReadBool(d, "busy", false);
+            next.mode = ReadStr(d, "mode", "follow");
+            next.def = ReadStr(d, "default", "DIRECT");
+            int livePort = ReadInt(d, "port", 0);
+            next.port = livePort > 0 ? livePort : ReadInt(d, "preferredPort", 7890);
+            next.sysOwner = ReadStr(d, "systemProxyOwner", "");
+            object platObj;
+            if (d.TryGetValue("platform", out platObj) && platObj is Dictionary<string, object>) {
+                next.admin = ReadBool((Dictionary<string, object>)platObj, "admin", false);
+            }
+            int activeIdx = ReadInt(d, "active", ReadInt(d, "preferred", 0));
+            Dictionary<string, object> delays = null;
+            object delaysObj;
+            if (d.TryGetValue("delays", out delaysObj) && delaysObj is Dictionary<string, object>) {
+                delays = (Dictionary<string, object>)delaysObj;
+            }
+            object rawNodes;
+            if (d.TryGetValue("nodes", out rawNodes) && rawNodes is System.Collections.ArrayList) {
+                var arr = (System.Collections.ArrayList)rawNodes;
+                next.nodesCount = arr.Count;
+                var items = new List<TrayNodeItem>();
+                for (int i = 0; i < arr.Count; i++) {
+                    var nd = arr[i] as Dictionary<string, object>;
+                    if (nd == null) continue;
+                    string nm = ReadStr(nd, "name", "");
+                    if (i == activeIdx) next.node = nm;
+                    int dl = -1;
+                    if (delays != null) {
+                        object dv;
+                        if (delays.TryGetValue(i.ToString(), out dv) && dv != null) {
+                            try { dl = Convert.ToInt32(dv); } catch { }
+                        }
+                    }
+                    items.Add(new TrayNodeItem {
+                        index = i,
+                        name = nm,
+                        delay = dl,
+                        active = (i == activeIdx),
+                        pinned = ReadBool(nd, "pinned", false)
+                    });
+                }
+                items.Sort((a, b) => {
+                    if (a.active != b.active) return a.active ? -1 : 1;
+                    if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+                    int da = a.delay > 0 ? a.delay : 9999999;
+                    int db = b.delay > 0 ? b.delay : 9999999;
+                    if (da != db) return da.CompareTo(db);
+                    return a.index.CompareTo(b.index);
+                });
+                for (int i = 0; i < Math.Min(12, items.Count); i++) next.topNodes.Add(items[i]);
+            }
+            string theme = ReadStr(d, "theme", "dark");
+            bool isNight = theme != "light";
+            snap = next;
+            ApplyStatusIcon(next.running ? (next.mode == "tun" ? "tun" : "on") : "off");
+            if (trayMenu != null && !trayMenu.IsDisposed) {
+                trayMenu.UpdateState(snap, isNight);
+            }
+        } catch { }
+    }
+
+    void QueueOrPost(string line) {
+        if (webReady && !IsDisposed) {
+            view.CoreWebView2.PostWebMessageAsJson(line);
+        } else {
+            pendingPosts.Enqueue(line);
+        }
+    }
+
     void HandleTrayAction(string id) {
         if (id == "open" || id == "open2") {
             RestoreView();
-            Post("{\"page\":\"home\"}");
+            QueueOrPost("{\"page\":\"home\"}");
         } else if (id == "nodes") {
             RestoreView();
-            Post("{\"page\":\"nodes\"}");
+            QueueOrPost("{\"page\":\"nodes\"}");
         } else if (id == "connections") {
             RestoreView();
-            Post("{\"page\":\"connections\"}");
+            QueueOrPost("{\"page\":\"connections\"}");
         } else if (id == "copy") {
             try { Clipboard.SetText("127.0.0.1:" + snap.port); } catch { }
-            Post("{\"trayAction\":\"copied\"}");
+            if (webReady) Post("{\"trayAction\":\"copied\"}");
         } else if (id == "power") {
-            Post("{\"trayAction\":\"power\"}");
+            if (webReady) Post("{\"trayAction\":\"power\"}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"power\"}");
         } else if (id == "system") {
-            Post("{\"trayAction\":\"system\"}");
+            if (webReady) Post("{\"trayAction\":\"system\"}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"system\"}");
         } else if (id == "tun") {
-            Post("{\"trayAction\":\"tun\"}");
+            if (webReady) Post("{\"trayAction\":\"tun\"}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"tun\"}");
         } else if (id == "fast") {
-            Post("{\"trayAction\":\"pickFastest\"}");
+            if (webReady) Post("{\"trayAction\":\"pickFastest\"}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"pickFastest\"}");
         } else if (id.StartsWith("node:")) {
             int idx;
             if (int.TryParse(id.Substring(5), out idx) && idx >= 0) {
-                Post("{\"trayAction\":\"selectNode\",\"index\":" + idx + "}");
+                if (webReady) Post("{\"trayAction\":\"selectNode\",\"index\":" + idx + "}");
+                else Send("{\"cmd\":\"trayAction\",\"action\":\"selectNode\",\"index\":" + idx + "}");
             }
         } else if (id.StartsWith("pol:")) {
             string pol = id.Substring(4);
-            Post("{\"trayAction\":\"policy\",\"value\":\"" + pol + "\"}");
+            if (webReady) Post("{\"trayAction\":\"policy\",\"value\":\"" + pol + "\"}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"policy\",\"value\":\"" + pol + "\"}");
         } else if (id == "quit") {
             Send("{\"cmd\":\"quit\"}");
             quitting = true;
@@ -1122,13 +1207,18 @@ class WingView : Form {
         }
     }
 
-    void RegisterTray() {
+    void RegisterTray(bool allowFallbackRestore = true) {
         Icon chosen = trayState == "tun" ? iconTun : (trayState == "on" ? iconOn : iconOff);
         tray.size = Marshal.SizeOf(typeof(TrayData)); tray.hwnd = Handle; tray.id = 1; tray.flags = 7;
         tray.callback = 0x8001; tray.icon = (chosen ?? Icon).Handle;
         tray.tip = BuildTooltip();
         trayLive = Shell_NotifyIcon(0, ref tray);
-        if (!trayLive && !Visible) RestoreView();
+        if (!trayLive) trayLive = Shell_NotifyIcon(1, ref tray);
+        if (trayLive && trayRetryTimer != null) trayRetryTimer.Stop();
+        if (!trayLive && !Visible && allowFallbackRestore && !silentStart) RestoreView();
+        if (!trayLive && silentStart && !test && trayRetryTimer != null && trayRetryCount < 10) {
+            trayRetryTimer.Start();
+        }
         Post(trayLive ? "{\"tray\":true}" : "{\"tray\":false}");
     }
 
@@ -1165,31 +1255,102 @@ class WingView : Form {
     }
 
     string dir = Directory.GetCurrentDirectory();
-    bool test, ready;
+    bool test, hostReady, webReady, webInitStarted, silentStart;
+    Queue<string> pendingPosts = new Queue<string>();
+    string lastStateLine;
     static int result = 3;
     static string cache;
     static void Send(string line) { Console.Out.WriteLine(line); Console.Out.Flush(); }
+    protected override bool ShowWithoutActivation { get { return silentStart; } }
     [STAThread] static int Main(string[] args) {
         SetProcessDPIAware();
         Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)));
         Console.SetIn(new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false)));
         Application.EnableVisualStyles();
         cache = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "HarborWing", "View");
-        Application.Run(new WingView(args.Length > 0 && args[0] == "--test"));
+        bool testing = false, silent = false;
+        foreach (string a in args) {
+            if (a == "--test") testing = true;
+            else if (a == "--silent") silent = true;
+        }
+        Application.Run(new WingView(testing, silent && !testing));
         return result;
     }
 
     void RestoreView() {
+        silentStart = false;
+        ShowInTaskbar = true;
+        if (Opacity < 1) Opacity = 1;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         SetForegroundWindow(Handle);
         Activate();
         if (lastTheme >= 0) ApplyTitleBarTheme(lastTheme == 1, true);
-        view.Focus();
+        if (!webInitStarted) InitWebViewAsync();
+        else if (webReady) view.Focus();
     }
 
-    WingView(bool testing) {
+    async void InitWebViewAsync() {
+        if (webInitStarted || IsDisposed) return;
+        webInitStarted = true;
+        try {
+            var env = await CoreWebView2Environment.CreateAsync(null, cache);
+            await view.EnsureCoreWebView2Async(env);
+            var core = view.CoreWebView2;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            core.Settings.AreHostObjectsAllowed = false;
+            core.Settings.IsStatusBarEnabled = false;
+            core.NewWindowRequested += (sender, ev) => ev.Handled = true;
+            core.PermissionRequested += (sender, ev) => ev.State = CoreWebView2PermissionState.Deny;
+            core.SetVirtualHostNameToFolderMapping("app.harborwing.invalid", Path.Combine(dir, "desktop"), CoreWebView2HostResourceAccessKind.Deny);
+            core.SetVirtualHostNameToFolderMapping("assets.harborwing.invalid", Path.Combine(dir, "docs"), CoreWebView2HostResourceAccessKind.Allow);
+            string url = "https://app.harborwing.invalid/home.html" + (test ? "?test" : "");
+            core.NavigationStarting += (sender, ev) => { if (ev.Uri != url) ev.Cancel = true; };
+            core.WebMessageReceived += async (sender, ev) => {
+                if (ev.Source != url) return;
+                string msg = ev.TryGetWebMessageAsString();
+                if (msg == "ready" && !webReady) {
+                    webReady = true; result = 0;
+                    core.PostWebMessageAsJson(trayLive ? "{\"tray\":true}" : "{\"tray\":false}");
+                    if (!hostReady) {
+                        hostReady = true;
+                        Send("{\"cmd\":\"ready\",\"tray\":" + (trayLive ? "true" : "false") + "}");
+                        var thread = new Thread(Read); thread.IsBackground = true; thread.Start();
+                    } else {
+                        if (!string.IsNullOrEmpty(lastStateLine)) core.PostWebMessageAsJson(lastStateLine);
+                        while (pendingPosts.Count > 0) core.PostWebMessageAsJson(pendingPosts.Dequeue());
+                        Send("{\"cmd\":\"sync\"}");
+                    }
+                    if (Visible) view.Focus();
+                } else if (msg == "night" || msg == "day") {
+                    ApplyTitleBarTheme(msg == "night");
+                } else if (msg == "status:on" || msg == "status:tun" || msg == "status:off") {
+                    ApplyStatusIcon(msg.Substring(7));
+                } else if (msg.StartsWith("trayState:")) {
+                    UpdateTrayState(msg.Substring(10));
+                } else if (msg == "restore") {
+                    RestoreView();
+                } else if (msg == "minimize") { WindowState = FormWindowState.Minimized; }
+                else if (msg == "hide") { if (trayLive) Hide(); else WindowState = FormWindowState.Minimized; }
+                else if ((msg == "passed" || msg == "captureDark") && test) {
+                    if (Directory.Exists(Path.Combine(dir, "build"))) {
+                        using (var stream = File.Create(Path.Combine(dir, "build", msg == "passed" ? "dashboard.png" : "night.png"))) {
+                            await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
+                        }
+                    }
+                    if (msg == "captureDark") { Post("{\"darkCaptured\":true}"); return; }
+                    Send("{\"cmd\":\"passed\"}"); Close();
+                } else if (msg.StartsWith("{") && !msg.Contains("\n") && msg.Length < 2400000) Send(msg);
+            };
+            core.ProcessFailed += (sender, ev) => { if (ev.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) { result = 3; Close(); } };
+            core.Navigate(url);
+        } catch (Exception ex) { Send("{\"cmd\":\"viewError\",\"code\":" + ex.HResult + "}"); Close(); }
+    }
+
+    WingView(bool testing, bool silent) {
         test = testing;
+        silentStart = silent;
         string birdPath = Path.Combine(dir, "docs", "harbor.png");
         if (File.Exists(birdPath)) {
             try { using (var fs = File.OpenRead(birdPath)) birdImg = Image.FromStream(fs); } catch { }
@@ -1204,16 +1365,31 @@ class WingView : Form {
         MinimumSize = new Size(Math.Min(860, area.Width), Math.Min(600, area.Height));
         Size = new Size(Math.Min(1240, area.Width), Math.Min(820, area.Height));
         BackColor = Color.FromArgb(244, 247, 253);
+        if (silentStart) {
+            ShowInTaskbar = false;
+            WindowState = FormWindowState.Minimized;
+            Opacity = 0;
+        }
         view.Dock = DockStyle.Fill;
         view.DefaultBackgroundColor = BackColor;
         Controls.Add(view);
 
         trayMenu = new TrayMenuForm(HandleTrayAction, birdImg);
         if (!test) {
+            trayRetryTimer = new System.Windows.Forms.Timer() { Interval = 1500 };
+            trayRetryTimer.Tick += (s, e) => {
+                trayRetryCount++;
+                if (trayLive || trayRetryCount > 10) {
+                    trayRetryTimer.Stop();
+                    return;
+                }
+                RegisterTray(false);
+            };
             resumeTimer = new System.Windows.Forms.Timer() { Interval = 1800 };
             resumeTimer.Tick += (s, e) => {
                 resumeTimer.Stop();
-                Post("{\"trayAction\":\"networkResume\"}");
+                if (webReady) Post("{\"trayAction\":\"networkResume\"}");
+                else if (hostReady) Send("{\"cmd\":\"resume\"}");
             };
             netHandler = (s, e) => {
                 try {
@@ -1232,6 +1408,7 @@ class WingView : Form {
         FormClosed += (s, e) => {
             if (netHandler != null) { try { NetworkChange.NetworkAddressChanged -= netHandler; } catch { } }
             if (resumeTimer != null) resumeTimer.Dispose();
+            if (trayRetryTimer != null) trayRetryTimer.Dispose();
             if (trayLive) Shell_NotifyIcon(2, ref tray);
             if (restore != null) restore.Dispose();
             if (trayMenu != null) trayMenu.Dispose();
@@ -1241,64 +1418,39 @@ class WingView : Form {
             if (birdImg != null) birdImg.Dispose();
             view.Dispose();
         };
-        Shown += async (s, e) => {
-            try {
-                RegisterTray();
-                if (!test) {
-                    restore = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\HarborWingRestore");
-                    var ticker = new System.Windows.Forms.Timer() { Interval = 500 };
-                    ticker.Tick += (a, z) => { if (restore.WaitOne(0)) RestoreView(); }; ticker.Start();
-                }
-                var env = await CoreWebView2Environment.CreateAsync(null, cache);
-                await view.EnsureCoreWebView2Async(env);
-                var core = view.CoreWebView2;
-                core.Settings.AreDevToolsEnabled = false;
-                core.Settings.AreDefaultContextMenusEnabled = false;
-                core.Settings.AreHostObjectsAllowed = false;
-                core.Settings.IsStatusBarEnabled = false;
-                core.NewWindowRequested += (sender, ev) => ev.Handled = true;
-                core.PermissionRequested += (sender, ev) => ev.State = CoreWebView2PermissionState.Deny;
-                core.SetVirtualHostNameToFolderMapping("app.harborwing.invalid", Path.Combine(dir, "desktop"), CoreWebView2HostResourceAccessKind.Deny);
-                core.SetVirtualHostNameToFolderMapping("assets.harborwing.invalid", Path.Combine(dir, "docs"), CoreWebView2HostResourceAccessKind.Allow);
-                string url = "https://app.harborwing.invalid/home.html" + (test ? "?test" : "");
-                core.NavigationStarting += (sender, ev) => { if (ev.Uri != url) ev.Cancel = true; };
-                core.WebMessageReceived += async (sender, ev) => {
-                    if (ev.Source != url) return;
-                    string msg = ev.TryGetWebMessageAsString();
-                    if (msg == "ready" && !ready) {
-                        ready = true; result = 0; Post(trayLive ? "{\"tray\":true}" : "{\"tray\":false}"); Send("{\"cmd\":\"ready\",\"tray\":" + (trayLive ? "true" : "false") + "}");
-                        var thread = new Thread(Read); thread.IsBackground = true; thread.Start();
-                    } else if (msg == "night" || msg == "day") {
-                        ApplyTitleBarTheme(msg == "night");
-                    } else if (msg == "status:on" || msg == "status:tun" || msg == "status:off") {
-                        ApplyStatusIcon(msg.Substring(7));
-                    } else if (msg.StartsWith("trayState:")) {
-                        UpdateTrayState(msg.Substring(10));
-                    } else if (msg == "restore") {
-                        RestoreView();
-                    } else if (msg == "minimize") { WindowState = FormWindowState.Minimized; }
-                    else if (msg == "hide") { if (trayLive) Hide(); else WindowState = FormWindowState.Minimized; }
-                    else if ((msg == "passed" || msg == "captureDark") && test) {
-                        if (Directory.Exists(Path.Combine(dir, "build"))) {
-                            using (var stream = File.Create(Path.Combine(dir, "build", msg == "passed" ? "dashboard.png" : "night.png"))) {
-                                await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
-                            }
-                        }
-                        if (msg == "captureDark") { Post("{\"darkCaptured\":true}"); return; }
-                        Send("{\"cmd\":\"passed\"}"); Close();
-                    } else if (msg.StartsWith("{") && !msg.Contains("\n") && msg.Length < 2400000) Send(msg);
-                };
-                core.ProcessFailed += (sender, ev) => { if (ev.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) { result = 3; Close(); } };
-                core.Navigate(url);
-            } catch (Exception ex) { Send("{\"cmd\":\"viewError\",\"code\":" + ex.HResult + "}"); Close(); }
+        Shown += (s, e) => {
+            RegisterTray(!silentStart);
+            if (!test) {
+                restore = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\HarborWingRestore");
+                var ticker = new System.Windows.Forms.Timer() { Interval = 500 };
+                ticker.Tick += (a, z) => { if (restore.WaitOne(0)) RestoreView(); }; ticker.Start();
+            }
+            if (silentStart && !test) {
+                // Headless silent boot: keep tray & backend core live immediately, defer WebView2 until window opens.
+                Hide();
+                WindowState = FormWindowState.Normal;
+                ShowInTaskbar = true;
+                Opacity = 1;
+                silentStart = false;
+                hostReady = true;
+                result = 0;
+                Send("{\"cmd\":\"ready\",\"tray\":" + (trayLive ? "true" : "false") + ",\"headless\":true}");
+                var thread = new Thread(Read); thread.IsBackground = true; thread.Start();
+            } else {
+                InitWebViewAsync();
+            }
         };
         var timer = new System.Windows.Forms.Timer() { Interval = 20000 };
-        timer.Tick += (s, e) => { timer.Stop(); if (!ready) { result = 3; Close(); } }; timer.Start();
+        timer.Tick += (s, e) => { timer.Stop(); if (!hostReady) { result = 3; Close(); } }; timer.Start();
     }
 
     void Post(string line) {
         if (line == "restore") { RestoreView(); return; }
-        if (ready && !IsDisposed) view.CoreWebView2.PostWebMessageAsJson(line);
+        if (line.Contains("\"event\": \"state\"") || line.Contains("\"event\":\"state\"")) {
+            lastStateLine = line;
+            if (!webReady) SyncHeadlessTrayFromState(line);
+        }
+        if (webReady && !IsDisposed) view.CoreWebView2.PostWebMessageAsJson(line);
     }
 
     void Read() {

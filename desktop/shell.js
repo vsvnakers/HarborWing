@@ -50,7 +50,7 @@ const bgPresets=[
 ];
 const defaultAppearance=()=>({style:'harbor',bgPreset:'none',bgOpacity:55,bgBlur:6,cardOpacity:86,radius:'standard',font:'system',hasBg:false,lang:'zh'});
 let wallpaperUri='';
-let state={running:false,nodes:[],regions:[],sources:[],channels:[],bypass:[],nodeHealth:{},autoFast:false,fallback:true,startupMode:'manual',autostart:false,appHost:{apps:[],env:{enabled:false,autoClear:true,noProxy:'localhost,127.0.0.1,::1'},tools:[]},appearance:defaultAppearance(),mode:'follow',theme:'auto',delays:{},default:'DIRECT',port:0,started:0};
+let state={running:false,nodes:[],regions:[],sources:[],channels:[],bypass:[],nodeHealth:{},autoFast:false,fallback:true,startupMode:'manual',autostart:false,autostartSilent:true,autostartElevated:false,autostartBlocked:false,lastActiveMode:'',appHost:{apps:[],env:{enabled:false,autoClear:true,noProxy:'localhost,127.0.0.1,::1'},tools:[]},appearance:defaultAppearance(),mode:'follow',theme:'auto',delays:{},default:'DIRECT',port:0,started:0};
 let scannedApps=[];
 let frozen=null;
 let data={count:0,up:0,down:0,rows:[]},history=[],logs=[],page='home',pause=false,tray=false;
@@ -487,6 +487,9 @@ function init(){
  $('waves').innerHTML=Array.from({length:18},(_,i)=>'<path d="M -10 '+(225+i*5)+' C 150 '+(148+i*3)+' 240 '+(300-i*6)+' 380 '+(136+i*4)+' S 555 '+(30-i*5)+' 630 '+(48+i*5)+'" fill="none" stroke="currentColor" stroke-width="1" opacity="'+(.06+i*.003)+'"/>').join('');
  for(const field of ['portMode','autoRegion','port','target','automatic','auto','autoFast','fallback','setAutoTakeover'])if($(field))$(field).oninput=()=>{settingsDirty=true;if($('settingsDirtyBadge'))$('settingsDirtyBadge').hidden=false;portHint()};
  $('autostart').onchange=()=>send('autostart',{enabled:$('autostart').checked});
+ if($('autostartSilent'))$('autostartSilent').onchange=()=>send('autostart',{silent:$('autostartSilent').checked});
+ if($('autostartElevated'))$('autostartElevated').onchange=()=>send('autostart',{elevated:$('autostartElevated').checked});
+ if($('startupModeSelect'))$('startupModeSelect').onchange=()=>send('autostart',{startupMode:$('startupModeSelect').value});
  $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules();renderPresets()};
  $('default').onchange=()=>{ruleDirty=true;$('matched').textContent='';renderPresets()};
  $('pattern').oninput=()=>$('matched').textContent='';
@@ -1222,6 +1225,17 @@ function render(){
  if($('autoTakeoverRow'))$('autoTakeoverRow').hidden=!s.platform?.windows;
  if($('autoTakeoverHint'))$('autoTakeoverHint').hidden=!s.platform?.windows;
  $('autostart').checked=!!s.autostart;
+ if($('autostartBlockedRow'))$('autostartBlockedRow').hidden=!s.autostartBlocked;
+ if($('autostartSilent')){$('autostartSilent').checked=s.autostartSilent!==false;$('autostartSilent').disabled=!s.autostart;}
+ if($('autostartSilentRow')){$('autostartSilentRow').hidden=!s.platform?.windows;$('autostartSilentRow').classList.toggle('is-muted',!s.autostart);}
+ if($('autostartElevated')){$('autostartElevated').checked=!!s.autostartElevated;}
+ if($('autostartElevatedRow')){$('autostartElevatedRow').hidden=!s.platform?.windows;}
+ if($('startupModeSelect')){
+  const sysOpt=$('startupModeSelect').querySelector('option[value="system"]');if(sysOpt)sysOpt.hidden=!s.platform?.windows;
+  const tunOpt=$('startupModeSelect').querySelector('option[value="tun"]');if(tunOpt)tunOpt.hidden=!s.platform?.windows;
+  $('startupModeSelect').value=s.startupMode||'manual';
+ }
+ if($('autostartTip'))$('autostartTip').hidden=!s.platform?.windows;
  if(previousStart!==s.started){
     frozen=null;pause=false;$('pause').textContent=t('conn_pause');oldSample=null;history=[];chHistory={};chLatest={};previousStart=s.started;
     stats({at:Date.now()/1000,up:0,down:0,rows:[],count:0,channels:{}});
@@ -1390,8 +1404,8 @@ function portHint(){
 function openPortDialog(){
  if(settingsDirty)return toast(t('ports_busy'),true);
  const startup=state.startupMode||'manual';
- const choices=['manual','local','follow'];
- if(state.platform?.windows)choices.push('system');
+ const choices=['manual','last','local','follow'];
+ if(state.platform?.windows)choices.push('system','tun');
  const options=(keys,prefix)=>keys.map(k=>'<option value="'+k+'">'+esc(t(prefix+k))+'</option>').join('');
  modal(t('ports_title'),'<div class="port-editor">'
    +'<div class="port-status"><span>'+t(state.running?'ports_active':'ports_idle')+'</span><strong>127.0.0.1:'+(state.port||state.preferredPort||7890)+'</strong></div>'
@@ -1444,7 +1458,10 @@ function probeView(i){
 }
 function probeResult(i){
  const d=state.delays[i],issue=state.probeIssues?.[i];
- if(d>0)return {tone:'ok',text:d+' ms',title:t('probe_ok')};
+ if(d>0){
+  const tone=d<=150?'ok':(d<=300?'warn':'slow');
+  return {tone,text:d+' ms',title:t('probe_ok')};
+ }
  if(d!==-1)return {tone:'idle',text:'',title:''};
  if(issue==='unsupported')return {tone:'idle',text:t('probe_skipped'),title:t('probe_unsupported')};
  const code=/^http_([1-5]\d{2})$/.exec(issue)?.[1];
@@ -1482,7 +1499,8 @@ function drawRegionChips(){
 }
 function probeRate(h){
  if(!h?.total)return '';
- return '<span title="'+esc(t('probe_rate',h))+'" class="delay-pill stab-pill '+(h.loss===0?'ok':'warn')+'">'+(100-h.loss)+'%</span>';
+ const cls=h.loss===0?'ok':(h.loss<50?'warn':'slow');
+ return '<span title="'+esc(t('probe_rate',h))+'" class="delay-pill stab-pill '+cls+'">'+(100-h.loss)+'%</span>';
 }
 function updateDelay(m){
  state.delays[m.index]=m.delay;
@@ -2731,6 +2749,7 @@ function click(op,i){
  case 'delete':lines.splice(i,1);updateRules(lines);break;
  case 'ruleSet':send('ruleSet',{text:$('ruleSetInput').value,action:$('action').value});break;
  case 'saveRules':send('rules',rules());break;
+ case 'unblockAutostart':send('autostart',{unblock:true});break;
  case 'retryPort':case 'saveSettings':send('settings',{retryPort:op==='retryPort',portMode:$('portMode').value,speedRegion:$('autoRegion').value,port:$('port').value,target:$('target').value,auto:$('auto').checked,automatic:$('automatic').checked,autoFast:$('autoFast').checked,fallback:$('fallback').checked,autoTakeover:!!$('setAutoTakeover')?.checked});break;
  case 'quickRule':
    if(i&&i.action&&i.target)send('quickRule',{action:i.action,target:i.target});break;
@@ -2914,7 +2933,7 @@ function checkView(){
  channelsCollapsed=false;
  for(const lang of Object.keys(LANGUAGES))for(const theme of ['light','dark']){
    state={...savedAi.state,theme,appearance:{...defaultAppearance(),lang},active:0,mode:'local',
-    running:true,default:'PROXY',delays:{0:1280,1:-1},probeIssues:{1:'unsupported'},
+    running:true,default:'PROXY',delays:{0:68,1:-1},probeIssues:{1:'unsupported'},
     nodeHealth:{0:{ok:6,total:10,loss:40},1:{ok:0,total:10,loss:100}},
     nodes:[{name:'HK 01',type:'http'},{name:'JP 01',type:'http'}],
     regions:[{code:'HK',label:'香港',indices:[0]},{code:'JP',label:'日本',indices:[1]}],
@@ -2937,9 +2956,11 @@ function checkView(){
      updateDelay({index:0,delay:-1,issue,speedDone:1});
      if($('nodeDelay0').textContent!==label||$('heroDelay').textContent!==label||overflow($('nodeGrid')))throw Error('probe '+issue);
    }
+   updateDelay({index:0,delay:220,health:{ok:7,total:10,loss:30},speedDone:1});
+   if(!$('heroDelay').classList.contains('warn')||!$('nodeDelay0').classList.contains('warn'))throw Error('probe warn tier');
    updateDelay({index:0,delay:1280,health:{ok:7,total:10,loss:30},speedDone:1});
    if(rate(0).textContent!=='70%')throw Error('probe rate update');
-   if(!$('heroDelay').classList.contains('ok')||state.probeIssues[0]||$('nodeDelay0').title!==t('probe_ok'))throw Error('probe recovery');
+   if(!$('heroDelay').classList.contains('slow')||state.probeIssues[0]||$('nodeDelay0').title!==t('probe_ok'))throw Error('probe recovery');
    go('connections');
    for(const tab of ['live','channels','history']){
      setTrafficTab(tab);

@@ -9,10 +9,18 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("HarborWing")]
 [assembly: AssemblyProduct("HarborWing")]
-[assembly: AssemblyInformationalVersion("0.6.6-beta.8")]
+[assembly: AssemblyInformationalVersion("0.6.6")]
 [assembly: AssemblyVersion("0.6.6.0")]
 class Launcher {
     static string ComputePayloadHash() {
+        object[] meta = Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(AssemblyMetadataAttribute), false);
+        if (meta != null) {
+            foreach (object obj in meta) {
+                var attr = obj as AssemblyMetadataAttribute;
+                if (attr != null && attr.Key == "PayloadHash" && !string.IsNullOrEmpty(attr.Value))
+                    return attr.Value;
+            }
+        }
         using (var bytes = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
         using (var sha = SHA256.Create()) {
             byte[] digest = sha.ComputeHash(bytes);
@@ -136,16 +144,24 @@ class Launcher {
         if (attrs != null && attrs.Length > 0) {
             return ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
         }
-        return "0.6.6-beta.8";
+        return "0.6.6";
     }
 
     [STAThread]
     static int Main(string[] args) {
         bool test = args.Length == 1 && args[0] == "--self-test";
+        bool silent = false;
 #if WEB
         bool web = true;
+        foreach (string a in args) {
+            if (a == "--silent") silent = true;
+        }
 #else
-        bool web = args.Length == 1 && args[0] == "--web";
+        bool web = false;
+        foreach (string a in args) {
+            if (a == "--silent") silent = true;
+            else if (a == "--web") web = true;
+        }
 #endif
         if (test && args.Length == 1 && Environment.GetEnvironmentVariable("HARBORWING_TEST_MODE") != null &&
            Environment.GetEnvironmentVariable("HARBORWING_TEST_MODE") != (web ? "Web" : "Desktop")) return 4;
@@ -153,7 +169,10 @@ class Launcher {
         try {
             string hash = ComputePayloadHash();
             folder = PrepareRuntime(hash, test);
-            var info = new ProcessStartInfo(Path.Combine(folder, "pythonw.exe"), test ? "-B smoke.py" : web ? "-B HarborWing.pyw --web" : "-B HarborWing.pyw");
+            string pyArgs = test ? "-B smoke.py"
+                : web ? "-B HarborWing.pyw --web"
+                : (silent ? "-B HarborWing.pyw --silent" : "-B HarborWing.pyw");
+            var info = new ProcessStartInfo(Path.Combine(folder, "pythonw.exe"), pyArgs);
             info.WorkingDirectory = folder;
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
@@ -161,6 +180,8 @@ class Launcher {
             info.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(folder, @"tcl\tk8.6");
             info.EnvironmentVariables["HARBORWING_VERSION"] = AppVersion();
             info.EnvironmentVariables["HARBORWING_BUILD_HASH"] = hash;
+            if (silent && !test) info.EnvironmentVariables["HARBORWING_SILENT_BOOT"] = "1";
+            else info.EnvironmentVariables.Remove("HARBORWING_SILENT_BOOT");
             if (!test) {
                 try {
                     string selfExe = Process.GetCurrentProcess().MainModule.FileName;
@@ -185,13 +206,13 @@ class Launcher {
                 // Release the launcher EXE immediately once pythonw is alive so newer builds
                 // can overwrite this EXE on disk without "file in use" locks.
                 if (child.WaitForExit(400) && child.ExitCode != 0) {
-                    MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。", "HarborWing");
+                    if (!silent) MessageBox.Show("工作台未正常退出，请检查用户目录权限或运行 --self-test。", "HarborWing");
                     return child.ExitCode;
                 }
                 return 0;
             }
         } catch (Exception e) {
-            if (!test) MessageBox.Show(e.Message, "HarborWing");
+            if (!test && !silent) MessageBox.Show(e.Message, "HarborWing");
             return 2;
         } finally {
             if (test && !string.IsNullOrEmpty(folder)) {

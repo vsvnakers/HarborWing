@@ -281,7 +281,14 @@
 <label class="slider-row"><span data-i18n="set_bg_blur">背景模糊度</span><input type="range" id="bgBlur" min="0" max="32" step="1"><b id="bgBlurVal">6px</b></label>
 <label class="slider-row"><span data-i18n="set_card_op">卡片毛玻璃不透明度</span><input type="range" id="cardOpacity" min="10" max="100" step="1"><b id="cardOpacityVal">86%</b></label>
 </div></div>
+<div class="autostart-box" id="autostartBox">
 <label class="check"><input type="checkbox" id="autostart"><span data-i18n="set_autostart">开机自动启动 HarborWing（当前 Windows 用户）</span></label>
+<div class="row wrap autostart-warn" id="autostartBlockedRow" hidden><span class="small" data-i18n="set_autostart_blocked">检测到 Windows 任务管理器「启动应用」已禁用 HarborWing 自启</span><button class="bare right" data-do="unblockAutostart" data-i18n="set_autostart_unblock">一键恢复自启</button></div>
+<label class="check autostart-sub" id="autostartSilentRow"><input type="checkbox" id="autostartSilent"><span data-i18n="set_autostart_silent">开机自启时静默收起到系统托盘（不弹出主窗口）</span></label>
+<label class="check autostart-sub" id="autostartElevatedRow"><input type="checkbox" id="autostartElevated"><span data-i18n="set_autostart_elevated">以最高权限自启（免 UAC 弹窗，支持开机自动开启 TUN）</span></label>
+<div class="field autostart-mode-row"><label for="startupModeSelect" data-i18n="set_startup_mode">开机 / 打开时的启动行为</label><select id="startupModeSelect"><option value="manual" data-i18n="ports_manual">仅打开界面</option><option value="last" data-i18n="ports_last">恢复上次退出前状态</option><option value="system" data-i18n="ports_system">启用系统代理</option><option value="tun" data-i18n="ports_tun">启用 TUN 模式</option><option value="local" data-i18n="ports_local">启动本地代理</option><option value="follow" data-i18n="ports_follow">跟随系统代理</option></select></div>
+<p class="small autostart-tip" id="autostartTip" data-i18n="set_autostart_tip">开启自启时会自动联动启动系统代理，且每次启动自动同步当前 EXE 路径，移动或替换新版程序不会失效。</p>
+</div>
 <p id="systemInfo"></p>
 <button id="recovery" data-do="restore" hidden data-i18n="restore_prev">恢复上次代理设置</button></article>
 <article><div class="row wrap"><h3 data-i18n="set_backup_title">配置备份与换机还原</h3></div>
