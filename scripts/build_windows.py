@@ -29,9 +29,9 @@ FLAVOR="rust-only" if RUST_ONLY else ""
 BUILD=ROOT/"build"/FLAVOR
 DIST=ROOT/"dist"/FLAVOR
 FILES=["HarborWing.pyw","native/windows/HarborWing.ico","THIRD_PARTY.md"]
-FILES+=["src/"+f+".py" for f in "wing panel app service messages clinic cores diagnose apphost geodata migrate takeover ranking processes traffic_history bridge appearance engine filters monitor nodes rule_ui health inherit tray updater".split()]
+FILES+=["src/"+f+".py" for f in "wing panel app service messages clinic cores diagnose apphost geodata migrate takeover ranking processes traffic_history bridge appearance engine filters monitor nodes rule_ui health inherit tray updater snapshots".split()]
 FILES+=["docs/harbor.png"]
-FILES+=["desktop/"+f for f in "home.html shell.css shell.js browser.js icons.js i18n.js".split()]
+FILES+=["desktop/"+f for f in "home.html shell.css shell.js globe.js browser.js icons.js i18n.js".split()]
 def build():
     if sys.platform!="win32" or sys.version_info[:2]!=(3,12) or sys.maxsize<2**32:
         raise SystemExit("Requires Windows x64 CPython 3.12")

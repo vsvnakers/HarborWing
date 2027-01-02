@@ -510,14 +510,16 @@ def _looks_html(text):
     return head.startswith(("<!doctype html","<html","<head","<title")) or "<html" in head
 
 
-def fetch_with_meta(address,proxies=None):
+def fetch_with_meta(address,proxies=None,user_agent=""):
     address=extract_subscribe_url(address)
     if urlsplit(address).scheme!="https": raise ValueError()
     opener=url.build_opener(url.ProxyHandler(proxies or {}),SecureRedirect())
     last_text=""
     last_info=None
     last_err=None
-    uas=("clash.meta/1.19.20","ClashVerge/2.2.3","Shadowrocket/2199","v2rayN/7.0")
+    default_uas=("clash.meta/1.19.20","ClashVerge/2.2.3","Shadowrocket/2199","v2rayN/7.0")
+    custom_ua="".join(ch for ch in str(user_agent or "").strip() if 32<=ord(ch)<=126)[:120]
+    uas=(custom_ua,)+tuple(u for u in default_uas if u!=custom_ua) if custom_ua else default_uas
     for ua in uas:
         req=url.Request(address,headers={"User-Agent":ua,"Accept-Encoding":"gzip, deflate, identity"})
         try:
@@ -543,8 +545,8 @@ def fetch_with_meta(address,proxies=None):
     return "",{"userinfo":None}
 
 
-def fetch(address,proxies=None):
-    text,meta=fetch_with_meta(address,proxies=proxies)
+def fetch(address,proxies=None,user_agent=""):
+    text,meta=fetch_with_meta(address,proxies=proxies,user_agent=user_agent)
     if meta.get("userinfo"):
         _LAST_USERINFO[address]=meta["userinfo"]
     else:

@@ -25,6 +25,7 @@ class TraySnap {
     public bool running;
     public bool busy;
     public bool admin;
+    public bool tempPaused;
     public string mode = "follow";
     public string def = "DIRECT";
     public int port = 7890;
@@ -507,7 +508,20 @@ class TrayMenuForm : Form {
         int swH = Px(34);
         hits.Add(new HitItem { id = "system", rect = new Rectangle(padX, y, innerW, swH), disabled = snap.busy }); y += swH + Px(2);
         hits.Add(new HitItem { id = "tun", rect = new Rectangle(padX, y, innerW, swH), disabled = snap.busy }); y += swH + Px(2);
-        hits.Add(new HitItem { id = "power", rect = new Rectangle(padX, y, innerW, Px(32)), disabled = snap.busy }); y += Px(32) + Px(9);
+        hits.Add(new HitItem { id = "power", rect = new Rectangle(padX, y, innerW, Px(32)), disabled = snap.busy }); y += Px(32) + Px(2);
+        if (snap.tempPaused) {
+            hits.Add(new HitItem { id = "cancelTempPause", rect = new Rectangle(padX, y, innerW, Px(32)), disabled = snap.busy });
+            y += Px(32) + Px(9);
+        } else {
+            hits.Add(new HitItem { id = "tempPause", rect = new Rectangle(padX, y, innerW, Px(32)), disabled = snap.busy });
+            int pW = Px(34), pH = Px(22), pGap = Px(4);
+            int pY = y + (Px(32) - pH) / 2;
+            int pX = padX + innerW - Px(8) - pW * 3 - pGap * 2;
+            hits.Add(new HitItem { id = "tempPause:5", rect = new Rectangle(pX, pY, pW, pH), disabled = snap.busy });
+            hits.Add(new HitItem { id = "tempPause:15", rect = new Rectangle(pX + pW + pGap, pY, pW, pH), disabled = snap.busy });
+            hits.Add(new HitItem { id = "tempPause:60", rect = new Rectangle(pX + (pW + pGap) * 2, pY, pW, pH), disabled = snap.busy });
+            y += Px(32) + Px(9);
+        }
 
         // Navigation & tools
         int rowH = Px(32);
@@ -532,7 +546,7 @@ class TrayMenuForm : Form {
     }
 
     string HitAt(Point p) {
-        for (int i = 0; i < hits.Count; i++) {
+        for (int i = hits.Count - 1; i >= 0; i--) {
             if (!hits[i].disabled && hits[i].rect.Contains(p)) return hits[i].id;
         }
         return null;
@@ -592,6 +606,10 @@ class TrayMenuForm : Form {
             } else if (kind == "power") {
                 g.DrawArc(pen, x + w * 0.16f, y + h * 0.18f, w * 0.68f, h * 0.68f, -52f, 284f);
                 g.DrawLine(pen, x + w * 0.5f, y + h * 0.08f, x + w * 0.5f, y + h * 0.48f);
+            } else if (kind == "tempPause" || kind == "cancelTempPause") {
+                g.DrawEllipse(pen, x + w * 0.10f, y + h * 0.10f, w * 0.80f, h * 0.80f);
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.26f, x + w * 0.50f, y + h * 0.52f);
+                g.DrawLine(pen, x + w * 0.50f, y + h * 0.52f, x + w * 0.72f, y + h * 0.64f);
             } else if (kind == "switchNode") {
                 g.DrawLine(pen, x + w * 0.12f, y + h * 0.32f, x + w * 0.86f, y + h * 0.32f);
                 g.DrawLines(pen, new PointF[] {
@@ -788,20 +806,40 @@ class TrayMenuForm : Form {
             // 3. Toggles & Actions
             for (int i = 4; i < hits.Count; i++) {
                 HitItem hi = hits[i];
+                if (hi.id.StartsWith("tempPause:")) {
+                    bool phov = hoverId == hi.id;
+                    string mins = hi.id.Substring(10) + "m";
+                    Color pBg = phov ? (night ? Color.FromArgb(46, 251, 191, 36) : Color.FromArgb(38, 217, 119, 6)) : trackBg;
+                    Color pFg = phov ? amber : sub;
+                    using (var pb = new SolidBrush(pBg)) TrayGfx.FillRound(g, pb, hi.rect, 5f * sc);
+                    if (phov) {
+                        using (var pp = new Pen(Color.FromArgb(140, amber), 1f)) TrayGfx.DrawRound(g, pp, hi.rect, 5f * sc);
+                    }
+                    using (var fb = new SolidBrush(pFg)) g.DrawString(mins, fSmall, fb, hi.rect, sfCenter);
+                    continue;
+                }
                 bool hov = hoverId == hi.id || (hi.id == "switchNode" && subMenu.Visible);
                 bool isQuit = hi.id == "quit";
-                if (hov) {
+                bool isResumePause = hi.id == "cancelTempPause";
+                if (isResumePause) {
+                    using (var hb = new SolidBrush(hov ? (night ? Color.FromArgb(52, 251, 191, 36) : Color.FromArgb(42, 217, 119, 6)) : (night ? Color.FromArgb(30, 251, 191, 36) : Color.FromArgb(24, 217, 119, 6)))) {
+                        TrayGfx.FillRound(g, hb, hi.rect, 7f * sc);
+                    }
+                } else if (hov) {
                     using (var hb = new SolidBrush(isQuit ? dangerSoft : hoverBg)) {
                         TrayGfx.FillRound(g, hb, hi.rect, 7f * sc);
                     }
                 }
                 Color icCol = isQuit ? (hov ? danger : sub)
+                    : isResumePause ? amber
+                    : (hi.id == "tempPause") ? (hov ? amber : sub)
                     : (hi.id == "system" && isSys) ? emerald
                     : (hi.id == "tun" && isTun) ? sky
                     : (hi.id == "power") ? (snap.running ? amber : emerald)
                     : (hi.id == "switchNode" && hov) ? emerald
                     : (hov ? txt : sub);
                 Color txtCol = isQuit ? (hov ? danger : txt)
+                    : isResumePause ? amber
                     : (hi.disabled ? Color.FromArgb(120, sub) : txt);
 
                 RectangleF icRect = new RectangleF(hi.rect.X + Px(10), hi.rect.Y + (hi.rect.Height - Px(15)) / 2f, Px(15), Px(15));
@@ -811,6 +849,8 @@ class TrayMenuForm : Form {
                 if (hi.id == "system") label = snap.TextFor("mode_system", "系统代理");
                 else if (hi.id == "tun") label = snap.TextFor("mode_tun", "TUN 模式");
                 else if (hi.id == "power") label = snap.running ? snap.TextFor("tray_stop", "停止代理") : snap.TextFor("tray_start", "启动代理");
+                else if (hi.id == "tempPause") label = snap.TextFor("tray_temp_pause", "临时暂停");
+                else if (hi.id == "cancelTempPause") label = snap.TextFor("tray_temp_resume", "恢复代理（暂停中）");
                 else if (hi.id == "switchNode") label = snap.TextFor("tray_switch", "切换节点");
                 else if (hi.id == "open2") label = snap.TextFor("tray_open", "打开工作台");
                 else if (hi.id == "nodes") label = snap.TextFor("nav_nodes", "代理节点");
@@ -818,10 +858,13 @@ class TrayMenuForm : Form {
                 else if (hi.id == "copy") label = snap.TextFor("tray_copy", "复制代理地址");
                 else if (hi.id == "quit") label = snap.TextFor("tray_quit", "退出 HarborWing");
 
-                float rightPad = (hi.id == "system" || hi.id == "tun") ? Px(48) : (hi.id == "copy" ? Px(72) : (hi.id == "switchNode" ? Px(92) : Px(38)));
+                float rightPad = (hi.id == "system" || hi.id == "tun") ? Px(48)
+                    : (hi.id == "tempPause") ? Px(118)
+                    : (hi.id == "cancelTempPause") ? Px(12)
+                    : (hi.id == "copy" ? Px(72) : (hi.id == "switchNode" ? Px(92) : Px(38)));
                 RectangleF lblRect = new RectangleF(icRect.Right + Px(10), hi.rect.Y, hi.rect.Width - (icRect.Right - hi.rect.X) - Px(12) - rightPad, hi.rect.Height);
                 using (var tb = new SolidBrush(txtCol)) {
-                    g.DrawString(label, fRow, tb, lblRect, sfLeft);
+                    g.DrawString(label, isResumePause ? fRowBold : fRow, tb, lblRect, sfLeft);
                 }
 
                 if (hi.id == "system") {
@@ -850,7 +893,7 @@ class TrayMenuForm : Form {
                     }
                 }
 
-                if (hi.id == "power" || hi.id == "copy") {
+                if (hi.id == "tempPause" || hi.id == "cancelTempPause" || hi.id == "copy") {
                     DrawDivider(g, divider, hi.rect.Bottom + Px(4.5f));
                 }
             }
@@ -867,6 +910,205 @@ class TrayMenuForm : Form {
         if (disposing) {
             watchTimer.Dispose();
             if (subMenu != null) subMenu.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+class FloatBarForm : Form {
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int pquns);
+    Action onOpen, onHide;
+    bool night = true, running = false, clickThrough = false, dragging = false;
+    bool autoHideFullscreen = true, hiddenByFullscreen = false, compact = false;
+    double baseOpacity = 0.94;
+    float dpiScale = 1f;
+    string mode = "off", downText = "0 B/s", upText = "0 B/s", delayText = "--";
+    int delayMs = -1;
+    Point dragStart;
+    ContextMenuStrip menu;
+    ToolStripMenuItem miAutoHide, miCompact, miClickThrough, miOp95, miOp80, miOp65;
+    System.Windows.Forms.Timer fsTimer;
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    public FloatBarForm(Action openCb, Action hideCb) {
+        onOpen = openCb; onHide = hideCb;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = false;
+        TopMost = true;
+        DoubleBuffered = true;
+        Opacity = baseOpacity;
+        using (var g = CreateGraphics()) dpiScale = Math.Max(1f, g.DpiX / 96f);
+        Size = new Size((int)Math.Round(248 * dpiScale), (int)Math.Round(36 * dpiScale));
+        var area = Screen.PrimaryScreen.WorkingArea;
+        Location = new Point(area.Right - Width - (int)(18 * dpiScale), area.Bottom - Height - (int)(18 * dpiScale));
+        UpdateRoundRegion();
+
+        menu = new ContextMenuStrip();
+        menu.Items.Add("打开 HarborWing", null, (s, e) => { if (onOpen != null) onOpen(); });
+        menu.Items.Add(new ToolStripSeparator());
+        miAutoHide = new ToolStripMenuItem("全屏游戏 / 视频自动隐藏") { Checked = true };
+        miAutoHide.Click += (s, e) => {
+            autoHideFullscreen = !autoHideFullscreen;
+            miAutoHide.Checked = autoHideFullscreen;
+            if (!autoHideFullscreen && hiddenByFullscreen) { hiddenByFullscreen = false; Show(); }
+        };
+        menu.Items.Add(miAutoHide);
+        miCompact = new ToolStripMenuItem("紧凑尺寸（小号）") { Checked = false };
+        miCompact.Click += (s, e) => SetCompact(!compact);
+        menu.Items.Add(miCompact);
+        var miOpacity = new ToolStripMenuItem("不透明度");
+        miOp95 = new ToolStripMenuItem("95%（默认）") { Checked = true };
+        miOp80 = new ToolStripMenuItem("80%（半透）");
+        miOp65 = new ToolStripMenuItem("65%（轻透）");
+        miOp95.Click += (s, e) => SetBarOpacity(0.95);
+        miOp80.Click += (s, e) => SetBarOpacity(0.80);
+        miOp65.Click += (s, e) => SetBarOpacity(0.65);
+        miOpacity.DropDownItems.AddRange(new ToolStripItem[] { miOp95, miOp80, miOp65 });
+        menu.Items.Add(miOpacity);
+        miClickThrough = new ToolStripMenuItem("开启鼠标穿透（可在设置中关闭悬浮条解除）") { Checked = false };
+        miClickThrough.Click += (s, e) => SetClickThrough(!clickThrough);
+        menu.Items.Add(miClickThrough);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("隐藏桌面悬浮条", null, (s, e) => { if (onHide != null) onHide(); });
+
+        fsTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+        fsTimer.Tick += (s, e) => CheckFullscreen();
+        fsTimer.Start();
+
+        MouseDown += (s, e) => {
+            if (e.Button == MouseButtons.Left) { dragging = true; dragStart = e.Location; }
+            else if (e.Button == MouseButtons.Right) { menu.Show(Cursor.Position); }
+        };
+        MouseMove += (s, e) => {
+            if (!dragging) return;
+            int nx = Left + e.X - dragStart.X, ny = Top + e.Y - dragStart.Y;
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            if (Math.Abs(nx - wa.Left) < 12) nx = wa.Left + 6;
+            if (Math.Abs(nx + Width - wa.Right) < 12) nx = wa.Right - Width - 6;
+            if (Math.Abs(ny - wa.Top) < 12) ny = wa.Top + 6;
+            if (Math.Abs(ny + Height - wa.Bottom) < 12) ny = wa.Bottom - Height - 6;
+            Location = new Point(nx, ny);
+        };
+        MouseUp += (s, e) => { dragging = false; };
+        DoubleClick += (s, e) => { if (onOpen != null) onOpen(); };
+    }
+
+    void CheckFullscreen() {
+        if (IsDisposed || !autoHideFullscreen) return;
+        try {
+            int st;
+            if (SHQueryUserNotificationState(out st) != 0) return;
+            bool isFs = (st == 2 || st == 3 || st == 4); // QUNS_BUSY / D3D_FULL_SCREEN / PRESENTATION_MODE
+            if (isFs && Visible && !dragging) {
+                hiddenByFullscreen = true;
+                Hide();
+            } else if (!isFs && hiddenByFullscreen) {
+                hiddenByFullscreen = false;
+                Show();
+            }
+        } catch { }
+    }
+
+    void SetCompact(bool on) {
+        compact = on;
+        if (miCompact != null) miCompact.Checked = on;
+        int prevRight = Right, prevBottom = Bottom;
+        Size = new Size((int)Math.Round((on ? 184 : 248) * dpiScale), (int)Math.Round((on ? 30 : 36) * dpiScale));
+        var wa = Screen.FromPoint(Location).WorkingArea;
+        int nx = Math.Max(wa.Left + 4, Math.Min(prevRight - Width, wa.Right - Width - 4));
+        int ny = Math.Max(wa.Top + 4, Math.Min(prevBottom - Height, wa.Bottom - Height - 4));
+        Location = new Point(nx, ny);
+        UpdateRoundRegion();
+        Invalidate();
+    }
+
+    void SetBarOpacity(double val) {
+        baseOpacity = val;
+        if (miOp95 != null) miOp95.Checked = Math.Abs(val - 0.95) < 0.02;
+        if (miOp80 != null) miOp80.Checked = Math.Abs(val - 0.80) < 0.02;
+        if (miOp65 != null) miOp65.Checked = Math.Abs(val - 0.65) < 0.02;
+        Opacity = clickThrough ? Math.Min(val, 0.78) : val;
+    }
+
+    void UpdateRoundRegion() {
+        using (var path = new GraphicsPath()) {
+            int r = Height - 2;
+            path.AddArc(0, 0, r, r, 90, 180);
+            path.AddArc(Width - r - 1, 0, r, r, 270, 180);
+            path.CloseFigure();
+            Region = new Region(path);
+        }
+    }
+
+    public void SetClickThrough(bool on) {
+        clickThrough = on;
+        if (miClickThrough != null) miClickThrough.Checked = on;
+        if (!IsHandleCreated) return;
+        int ex = GetWindowLong(Handle, -20);
+        if (on) ex |= 0x80000 | 0x20;
+        else ex &= ~0x20;
+        SetWindowLong(Handle, -20, ex);
+        Opacity = on ? Math.Min(baseOpacity, 0.78) : baseOpacity;
+    }
+
+    public void UpdateMetrics(bool isRunning, string curMode, string down, string up, int ms, bool isNight) {
+        running = isRunning; mode = curMode ?? "off";
+        downText = string.IsNullOrEmpty(down) ? "0 B/s" : down;
+        upText = string.IsNullOrEmpty(up) ? "0 B/s" : up;
+        delayMs = ms;
+        delayText = ms > 0 ? (ms + " ms") : "--";
+        night = isNight;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        Color bg = night ? Color.FromArgb(14, 24, 42) : Color.FromArgb(246, 250, 255);
+        Color border = night ? Color.FromArgb(56, 189, 248) : Color.FromArgb(14, 165, 233);
+        Color fg = night ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+        Color sub = night ? Color.FromArgb(148, 163, 184) : Color.FromArgb(71, 85, 105);
+        Color dot = !running ? Color.FromArgb(148, 163, 184) : (mode == "tun" ? Color.FromArgb(56, 189, 248) : Color.FromArgb(52, 211, 153));
+        Color dCol = delayMs <= 0 ? sub : (delayMs <= 150 ? Color.FromArgb(52, 211, 153) : (delayMs <= 300 ? Color.FromArgb(251, 191, 36) : Color.FromArgb(248, 113, 113)));
+
+        using (var path = new GraphicsPath()) {
+            int r = Height - 2;
+            path.AddArc(1, 1, r - 1, r - 1, 90, 180);
+            path.AddArc(Width - r - 1, 1, r - 1, r - 1, 270, 180);
+            path.CloseFigure();
+            using (var br = new SolidBrush(bg)) g.FillPath(br, path);
+            using (var pen = new Pen(Color.FromArgb(night ? 90 : 75, border), 1.2f)) g.DrawPath(pen, path);
+        }
+        float cy = Height / 2f;
+        float dotR = compact ? 7.5f : 9f;
+        using (var db = new SolidBrush(dot)) g.FillEllipse(db, compact ? 9f : 11f, cy - dotR / 2f, dotR, dotR);
+        using (var f = new Font("Segoe UI", compact ? 8.0f : 8.5f, FontStyle.Bold))
+        using (var sf = new StringFormat { LineAlignment = StringAlignment.Center })
+        using (var brDown = new SolidBrush(night ? Color.FromArgb(56, 189, 248) : Color.FromArgb(2, 132, 199)))
+        using (var brUp = new SolidBrush(night ? Color.FromArgb(251, 191, 36) : Color.FromArgb(217, 119, 6)))
+        using (var brDelay = new SolidBrush(dCol)) {
+            if (compact) {
+                g.DrawString("↓ " + downText, f, brDown, new RectangleF(20f, 0, Width * 0.56f, Height), sf);
+                sf.Alignment = StringAlignment.Far;
+                g.DrawString(delayText, f, brDelay, new RectangleF(Width * 0.54f, 0, Width * 0.40f, Height), sf);
+            } else {
+                g.DrawString("↓ " + downText, f, brDown, new RectangleF(24f, 0, Width * 0.37f, Height), sf);
+                g.DrawString("↑ " + upText, f, brUp, new RectangleF(24f + Width * 0.36f, 0, Width * 0.34f, Height), sf);
+                sf.Alignment = StringAlignment.Far;
+                g.DrawString(delayText, f, brDelay, new RectangleF(Width * 0.68f, 0, Width * 0.28f, Height), sf);
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing) {
+            if (fsTimer != null) fsTimer.Dispose();
+            if (menu != null) menu.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -901,6 +1143,7 @@ class WingView : Form {
     TrayData tray;
     int taskbar = RegisterWindowMessage("TaskbarCreated");
     TrayMenuForm trayMenu;
+    FloatBarForm floatBar;
     TraySnap snap = new TraySnap();
     Image birdImg;
     bool trayLive, quitting;
@@ -926,11 +1169,11 @@ class WingView : Form {
         lastTheme = dark;
         if (DwmSetWindowAttribute(Handle, 20, ref dark, 4) != 0)
             DwmSetWindowAttribute(Handle, 19, ref dark, 4);
-        int capColor = night ? 0x0026160d : 0x00fdfaf8;
-        int txtColor = night ? 0x00f9f5f1 : 0x002a170f;
+        int capColor = night ? 0x0026160d : 0x00f8f2ec;
+        int txtColor = night ? 0x00f9f5f1 : 0x0024130b;
         DwmSetWindowAttribute(Handle, 35, ref capColor, 4);
         DwmSetWindowAttribute(Handle, 36, ref txtColor, 4);
-        BackColor = night ? Color.FromArgb(10, 17, 31) : Color.FromArgb(243, 246, 250);
+        BackColor = night ? Color.FromArgb(10, 17, 31) : Color.FromArgb(229, 236, 244);
         try { view.DefaultBackgroundColor = BackColor; } catch { }
         if (trayMenu != null && !trayMenu.IsDisposed) trayMenu.SetTheme(night);
         if (Visible) {
@@ -997,7 +1240,10 @@ class WingView : Form {
 
     string BuildTooltip() {
         string tip;
-        if (!snap.running) {
+        if (snap.tempPaused) {
+            tip = "HarborWing · " + snap.TextFor("tray_temp_resume", "临时暂停中（点击可恢复）") + "\n" +
+                  snap.TextFor("tray_tip", "左键打开工作台，右键快捷菜单");
+        } else if (!snap.running) {
             tip = "HarborWing · " + snap.TextFor("status_off", "已停止") + "\n" +
                   snap.TextFor("tray_tip", "左键打开工作台，右键快捷菜单");
         } else {
@@ -1053,6 +1299,7 @@ class WingView : Form {
             next.running = ReadBool(d, "running", snap.running);
             next.busy = ReadBool(d, "busy", false);
             next.admin = ReadBool(d, "admin", false);
+            next.tempPaused = ReadBool(d, "tempPaused", false);
             next.mode = ReadStr(d, "mode", "follow");
             next.def = ReadStr(d, "def", "DIRECT");
             next.port = ReadInt(d, "port", 7890);
@@ -1105,6 +1352,12 @@ class WingView : Form {
             object platObj;
             if (d.TryGetValue("platform", out platObj) && platObj is Dictionary<string, object>) {
                 next.admin = ReadBool((Dictionary<string, object>)platObj, "admin", false);
+            }
+            object tempOpsObj;
+            if (d.TryGetValue("tempOps", out tempOpsObj) && tempOpsObj is Dictionary<string, object>) {
+                object pObj;
+                if (((Dictionary<string, object>)tempOpsObj).TryGetValue("pause", out pObj) && pObj != null)
+                    next.tempPaused = true;
             }
             int activeIdx = ReadInt(d, "active", ReadInt(d, "preferred", 0));
             Dictionary<string, object> delays = null;
@@ -1181,6 +1434,15 @@ class WingView : Form {
         } else if (id == "power") {
             if (webReady) Post("{\"trayAction\":\"power\"}");
             else Send("{\"cmd\":\"trayAction\",\"action\":\"power\"}");
+        } else if (id == "tempPause" || id.StartsWith("tempPause:")) {
+            int mins = 15;
+            if (id.StartsWith("tempPause:")) int.TryParse(id.Substring(10), out mins);
+            if (mins < 0 || mins > 240) mins = 15;
+            if (webReady) Post("{\"trayAction\":\"tempPause\",\"minutes\":" + mins + "}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"tempPause\",\"minutes\":" + mins + "}");
+        } else if (id == "cancelTempPause") {
+            if (webReady) Post("{\"trayAction\":\"cancelTempPause\"}");
+            else Send("{\"cmd\":\"trayAction\",\"action\":\"cancelTempPause\"}");
         } else if (id == "system") {
             if (webReady) Post("{\"trayAction\":\"system\"}");
             else Send("{\"cmd\":\"trayAction\",\"action\":\"system\"}");
@@ -1329,6 +1591,27 @@ class WingView : Form {
                     ApplyStatusIcon(msg.Substring(7));
                 } else if (msg.StartsWith("trayState:")) {
                     UpdateTrayState(msg.Substring(10));
+                } else if (msg == "floatBar:on" && !test) {
+                    if (floatBar == null || floatBar.IsDisposed) {
+                        floatBar = new FloatBarForm(
+                            () => RestoreView(),
+                            () => { if (floatBar != null && !floatBar.IsDisposed) { floatBar.Close(); floatBar = null; } Send("{\"cmd\":\"extensions\",\"floatBar\":false}"); }
+                        );
+                    }
+                    floatBar.Show();
+                } else if (msg == "floatBar:off") {
+                    if (floatBar != null && !floatBar.IsDisposed) { floatBar.Close(); floatBar = null; }
+                } else if (msg.StartsWith("floatStats:") && floatBar != null && !floatBar.IsDisposed) {
+                    try {
+                        var fd = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(msg.Substring(11));
+                        if (fd != null) {
+                            floatBar.UpdateMetrics(
+                                ReadBool(fd, "running", false), ReadStr(fd, "mode", "off"),
+                                ReadStr(fd, "down", "0 B/s"), ReadStr(fd, "up", "0 B/s"),
+                                ReadInt(fd, "delay", -1), ReadBool(fd, "night", lastTheme != 0)
+                            );
+                        }
+                    } catch { }
                 } else if (msg == "restore") {
                     RestoreView();
                 } else if (msg == "minimize") { WindowState = FormWindowState.Minimized; }
@@ -1412,6 +1695,7 @@ class WingView : Form {
             if (trayLive) Shell_NotifyIcon(2, ref tray);
             if (restore != null) restore.Dispose();
             if (trayMenu != null) trayMenu.Dispose();
+            if (floatBar != null && !floatBar.IsDisposed) floatBar.Dispose();
             if (iconOn != null) iconOn.Dispose();
             if (iconTun != null) iconTun.Dispose();
             if (iconOff != null) iconOff.Dispose();

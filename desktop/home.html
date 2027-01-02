@@ -15,23 +15,30 @@
 <div class="foot"><button data-page="settings" id="settingsLink"></button><div id="trayInfo"></div></div>
 </aside>
 <main>
-<header><button type="button" class="rail-toggle" id="hdrRailToggle" data-do="toggleRail" aria-expanded="true"></button><h1 id="title">概览</h1><span id="status">正在读取</span><select class="right" id="headerLang" data-i18n-aria="set_lang" data-i18n-title="langTitle"></select><div id="tools"></div></header>
+<header><button type="button" class="rail-toggle" id="hdrRailToggle" data-do="toggleRail" aria-expanded="true"></button><h1 id="title">概览</h1><span id="status">正在读取</span><button type="button" class="hdr-chip right" id="cmdBtn" data-do="openCmdPalette" data-i18n-title="cmd_title" title="命令面板 (Ctrl + K)"><span>Ctrl+K</span></button><button type="button" class="hdr-chip" id="privacyBtn" data-do="togglePrivacy" aria-pressed="false" data-i18n-title="ext_privacy_title" title="隐私遮盖模式"><span data-i18n="privacy_short">隐私</span></button><select id="headerLang" data-i18n-aria="set_lang" data-i18n-title="langTitle"></select><div id="tools"></div></header>
 <div id="scroll"><article id="offline" hidden role="alert" data-i18n="offline">后台连接中断，正在重连。请确认服务仍在运行，未确认的修改请重新检查。</article>
+<article id="tempOpsBanner" class="temp-ops-banner" hidden role="status"></article>
 <section id="home">
 <article id="cnRiskHome" class="cn-risk-banner" hidden role="status"><div class="cn-risk-copy"><strong data-i18n="cn_risk_title">当前未启用「常用服务直连」保护</strong><span data-i18n="cn_risk_desc">部分服务可能经代理连接，触发额外的登录验证</span></div><div class="row wrap cn-risk-acts"><button type="button" class="primary" data-do="ensureCnDirect" data-i18n="cn_risk_fix">一键补齐常用服务直连（保留原规则）</button><button type="button" class="bare" data-page="rules" data-i18n="cn_risk_view">查看规则 ↗</button></div></article>
+<div class="scene-bar row wrap" id="sceneBar">
+<span class="scene-bar-label small" data-i18n="scene_label">场景模式</span>
+<div class="scene-pills row wrap" id="scenePills" role="group"></div>
+<button type="button" class="bare right" id="homeLayoutBtn" data-do="homeLayoutModal" data-i18n="home_customize">自定义卡片</button>
+</div>
 <div class="split">
 <article class="hero">
 <svg class="waves" viewBox="0 0 600 220" preserveAspectRatio="none" aria-hidden="true" id="waves"></svg>
 <div class="hero-copy">
 <div class="eyeline"><span class="lamp"></span><span id="online">连接中</span><span id="clock"></span><span id="heroDelay" class="hero-delay" hidden></span></div>
 <h2 id="active">跟随系统</h2><div id="route"></div><div class="row wrap" id="effectiveMode"></div>
-<div class="heroBottom"><div class="endpoint"><button data-do="portDialog" id="local"></button><button data-do="copy" id="copyPort"></button></div><button data-do="mode" id="modeBtn"></button><button data-do="takeoverModal" id="takeoverBtn" hidden></button><button data-do="importSystem" id="importSysBtn" hidden></button><button data-do="rotate" id="rotateBtn" hidden></button><button data-do="diagnose" id="diagnoseBtn"></button></div>
+<div class="heroBottom"><div class="endpoint"><button data-do="portDialog" id="local"></button><button data-do="copy" id="copyPort"></button></div><button data-do="mode" id="modeBtn"></button><button data-do="openTempPause" id="tempPauseBtn"></button><button data-do="takeoverModal" id="takeoverBtn" hidden></button><button data-do="importSystem" id="importSysBtn" hidden></button><button data-do="rotate" id="rotateBtn" hidden></button><button data-do="diagnose" id="diagnoseBtn"></button></div>
 </div>
 <button class="power" data-do="toggle" id="power" title="启动或停止代理"></button>
 </article>
 <article class="quick"><div class="row"><h3 data-i18n="quick_title">快速设置</h3><span class="small right" id="policyHint"></span></div><div id="policyBar" class="seg-bar" role="group" data-i18n-aria="rules_default" aria-label="默认出口策略"></div><div id="switches"></div></article>
 </div>
-<div class="split">
+<div class="home-flow" id="homeFlow">
+<div class="split" id="homeSecTraffic" data-home-sec="traffic">
 <article class="traffic"><div class="row"><h3 data-i18n="traffic_title">实时流量</h3><div class="small right" data-i18n="traffic_60s">最近 60 秒</div></div>
 <div class="rates" id="rates"></div>
 <div class="rate-split" id="rateSplit" hidden></div>
@@ -39,7 +46,13 @@
 </article>
 <article class="summary"><div class="row"><h3 data-i18n="summary_title">连接概况</h3><button class="bare right" data-do="liveConnections" data-i18n="summary_detail">详情 ↗</button></div><div id="totals"></div></article>
 </div>
-<article class="recent"><div class="row"><h3 data-i18n="recent_title">最近活动</h3><button data-page="logs" class="bare right" data-i18n="recent_all">全部日志 ↗</button></div><div id="last"></div></article>
+<div class="home-widgets" id="homeWidgets" data-home-sec="widgets" hidden></div>
+<article class="mini-globe-card" id="miniGlobeCard" data-home-sec="miniGlobe" hidden>
+<div class="row wrap"><h3 data-i18n="mini_globe_title">实时全球流向</h3><span id="miniGlobeStats" class="small"></span><button class="bare right" data-do="openGlobe" data-i18n="mini_globe_open">打开 3D 全球地图 ↗</button></div>
+<div class="mini-globe-wrap"><canvas id="miniGlobeCanvas"></canvas><div class="mini-globe-legend"><span class="gl-dot direct"></span><span data-i18n="globe_leg_direct">直连</span><span class="gl-dot proxy"></span><span data-i18n="globe_leg_proxy">代理出口</span><span class="gl-dot hop2"></span><span data-i18n="globe_leg_dest">目标地区</span></div></div>
+</article>
+<article class="recent" id="homeSecRecent" data-home-sec="recent"><div class="row"><h3 data-i18n="recent_title">最近活动</h3><button data-page="logs" class="bare right" data-i18n="recent_all">全部日志 ↗</button></div><div id="last"></div></article>
+</div>
 </section>
 <section hidden id="nodes">
 <article class="channels-card" id="channelsCard">
@@ -54,6 +67,8 @@
 <div class="nodes-bar">
 <div class="row wrap"><input id="query" data-i18n-ph="nodes_search" placeholder="搜索节点、地址或协议    Ctrl + F" type="search"><select id="speedArea" data-i18n-aria="area_hint" aria-label="按节点名称识别地区" data-i18n-title="area_hint" title="根据节点名称识别地区，可结合地址搜索"><option value="" data-i18n="nodes_all_regions">全部地区</option></select><select id="sort"><option data-i18n="sort_default">默认顺序</option><option data-i18n="sort_delay">延迟优先</option><option data-i18n="sort_name">按名称</option></select>
 <button id="densityBtn" type="button" class="icon-btn" data-do="density" data-i18n-title="nodes_compact_off" title="切换卡片紧凑度"></button>
+<label class="check hide-fail-chk" data-i18n-title="nodes_hide_fail_tip" title="隐藏测速超时的节点（不删除）"><input type="checkbox" id="hideFailedNodes"><span data-i18n="nodes_hide_fail">隐藏超时</span></label>
+<button id="cleanNodesBtn" type="button" data-do="cleanNodesModal" data-i18n="nodes_clean">整理节点</button>
 <button id="speedButton" data-do="speed" class="right probe" aria-label="全部测速"></button><button data-do="fast" id="fastButton"></button><button data-do="lowest" data-i18n="lowest"></button><button class="primary" data-page="subs" data-i18n="nodes_add">＋ 添加节点</button></div>
 <div id="regionChips" class="region-chips" role="tablist" data-i18n-aria="region" aria-label="按地区快速筛选"></div>
 <div id="probeBar" class="probe-bar" hidden><i id="probeBarFill"></i></div>
@@ -91,6 +106,7 @@
  <button data-do="trafficTab" data-arg="history" data-i18n="usage_title"></button>
  <button data-do="trafficTab" data-arg="live" data-i18n="live_connections"></button>
  <button data-do="trafficTab" data-arg="channels" data-i18n="ch_title"></button>
+ <button data-do="trafficTab" data-arg="globe" id="globeTabBtn" data-i18n="globe_tab">全球地图</button>
 </div>
 <article class="usage-card" id="usageCard">
  <div class="row wrap usage-head">
@@ -149,7 +165,42 @@
 </div>
 </article>
 <div id="connLive" hidden><div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><span id="connChChip" class="tag green conn-ch-chip" hidden></span><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
-<p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></div></section>
+<p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></div>
+<article class="globe-card" id="globeCard" hidden>
+ <div class="row wrap globe-head">
+  <h3 data-i18n="globe_title">3D 全球流量地图</h3>
+  <span id="globeStatsBadge" class="tag"></span>
+  <div class="row wrap right globe-acts">
+   <button type="button" id="globeHudBtn" data-do="globeToggleHud" aria-pressed="true" data-i18n="globe_hud">数据面板</button>
+   <button type="button" id="globePauseBtn" data-do="globePause" data-i18n="globe_pause">暂停旋转</button>
+   <button type="button" data-do="globeReset" data-i18n="globe_reset">重置视角</button>
+   <button type="button" id="globeLowBtn" data-do="globeLowPower" aria-pressed="false" data-i18n="globe_low">低功耗</button>
+   <button type="button" id="globeFullBtn" data-do="globeFullscreen" data-i18n="globe_full">全屏</button>
+   <button type="button" class="primary" data-do="web" data-i18n="globe_browser">在浏览器大屏打开</button>
+  </div>
+ </div>
+ <div class="row wrap globe-filters">
+  <select id="globeRoute" data-i18n-aria="globe_route"><option value="all" data-i18n="globe_route_all">全部流向</option><option value="proxy" data-i18n="globe_route_proxy">仅代理</option><option value="direct" data-i18n="globe_route_direct">仅直连</option></select>
+  <select id="globeNet" data-i18n-aria="conn_col_proto"><option value="" data-i18n="globe_proto_all">全部协议</option><option value="TCP">TCP</option><option value="UDP">UDP</option></select>
+  <input type="search" id="globeApp" data-i18n-ph="globe_app_ph" placeholder="按应用进程筛选…">
+  <input type="search" id="globeExit" data-i18n-ph="globe_exit_ph" placeholder="按出口节点筛选…">
+ </div>
+ <div class="globe-stage" id="globeStage">
+  <canvas id="globeCanvas"></canvas>
+  <aside id="globeHudLeft" class="globe-hud left"></aside>
+  <aside id="globeHudRight" class="globe-hud right"></aside>
+  <div id="globeTooltip" class="globe-tip" hidden></div>
+  <div class="globe-legend">
+   <span><i class="gl-dot home"></i><span data-i18n="globe_leg_home">本机起点</span></span>
+   <span><i class="gl-dot direct"></i><span data-i18n="globe_leg_direct">直连</span></span>
+   <span><i class="gl-dot proxy"></i><span data-i18n="globe_leg_proxy">代理出口</span></span>
+   <span><i class="gl-dot hop2"></i><span data-i18n="globe_leg_dest">目标地区</span></span>
+   <span><i class="gl-dot unknown"></i><span data-i18n="globe_leg_unknown">未知地区（离线估算）</span></span>
+  </div>
+ </div>
+ <p class="small globe-note" data-i18n="globe_note">纯离线地区估算，仅复用当前内存连接快照，不触发额外 DNS 或外部定位请求；切离页面自动暂停渲染。点击任意发光节点或弧线查看对应连接明细。</p>
+ <div id="globeDetail" class="globe-detail"></div>
+</article></section>
 <section hidden id="clinic">
 <article class="clinic-health-card" id="clinicHealthCard">
 <div class="row wrap clinic-health-head"><h3 data-i18n="hl_title">网络健康摘要</h3><span class="small" data-i18n="hl_desc">基于内核实时内存指标汇总，无数据时显示暂无数据</span></div>
@@ -210,6 +261,8 @@
 <input type="file" id="ruleSetFile" accept=".yaml,.yml,.txt,.list,.json" data-i18n-aria="rules_file" aria-label="选择规则集文件">
 <textarea rows="4" id="ruleSetInput" data-i18n-aria="rules_set" aria-label="规则集" placeholder="DOMAIN-SUFFIX,example.org"></textarea>
 <button data-do="ruleSet" data-i18n="rules_import_btn">检查并追加到草稿</button></details>
+<div id="tempRulesBar" class="temp-rules-bar" hidden></div>
+<div id="ruleLintBar" class="rule-lint-bar" hidden></div>
 <p id="matched"></p><div id="ruleList"></div><details><summary data-i18n="rules_raw_edit">批量编辑规则文本</summary><textarea rows="6" id="raw"></textarea></details></article>
 <article><div class="row wrap"><h3 data-i18n="geo_title">远程规则集（自动更新）与完整 Geo 数据库</h3><button class="right" data-do="geoUpdate" data-i18n="geo_txt">更新文本库</button><button data-do="geoDat" data-i18n="geo_dat">下载 / 更新完整 DAT 库</button><button class="primary" data-do="addRuleSource" data-i18n="geo_add">＋ 添加远程规则集</button></div>
 <p data-i18n="geo_desc">远程规则默认每 24 小时更新。完整 DAT 库从 GitHub 下载并校验，保存在本机。支持 geoip:us、geosite:github 等标签。</p>
@@ -259,11 +312,19 @@
 <p class="small" id="autoTakeoverHint" data-i18n="proxy_guard">开启后，启动或开启系统代理时会自动关闭其他代理软件、覆盖原代理与 PAC 并收回 7890 端口；关闭则保留原代理，每次接管前先询问。</p>
 
 <p data-i18n="set_net_note">智能切换、自动优选与请求级换 IP 兜底均至少需要两个节点。系统上游与休眠唤醒网络变化会自动检测。</p><div class="row"><button data-do="saveSettings" class="primary" data-i18n="set_save">保存设置</button></div></article>
+<article id="extensionsCard"><div class="row wrap"><h3 data-i18n="ext_title">功能扩展</h3><span class="small" data-i18n="ext_desc">各项模块独立开关，关闭时不占用后台渲染与系统监听</span><button class="right bare" data-do="resetExt" data-i18n="ext_reset">恢复默认</button></div>
+<div id="extList" class="ext-list"></div></article>
 <article id="advancedCard"><div class="row wrap"><h3 data-i18n="adv_title">进阶配置</h3><span class="small" data-i18n="adv_desc">默认全部关闭，保持自动优化；高级用户可按需展开自定义</span><button class="right bare" data-do="resetAdv" data-i18n="adv_reset">全部恢复默认</button></div>
 <div id="advList" class="adv-list"></div></article>
 <article id="appearanceCard"><div class="row wrap"><h3 data-i18n="set_appearance">外观、语言与自定义背景</h3><button class="right bare" data-do="resetAppearance" data-i18n="set_reset_app">恢复默认外观</button></div>
 <div class="field"><label for="langMode" data-i18n="set_lang">界面语言</label><select id="langMode"></select></div>
 <div class="field"><label for="theme" data-i18n="set_theme">颜色模式</label><select id="theme"><option value="auto" data-i18n="theme_auto">跟随系统</option><option value="light" data-i18n="theme_light">浅色</option><option value="dark" data-i18n="theme_dark">深色</option></select></div>
+<div class="field"><label for="themeSchedule" data-i18n="set_theme_sched">定时深浅主题</label><select id="themeSchedule"><option value="off" data-i18n="dns_off">关闭</option><option value="auto" data-i18n="theme_sched_auto">按昼夜时段自动切换</option></select></div>
+<div class="row wrap theme-sched-hours" id="themeSchedHours" hidden>
+<label class="small"><span data-i18n="theme_light_at">浅色开始</span> <input type="number" id="themeLightHour" min="4" max="12" value="7" style="width:66px">:00</label>
+<label class="small"><span data-i18n="theme_dark_at">深色开始</span> <input type="number" id="themeDarkHour" min="15" max="23" value="19" style="width:66px">:00</label>
+</div>
+<label class="check"><input type="checkbox" id="reduceMotion"><span data-i18n="set_reduce_motion">减少界面过渡动效（省电 / 静态界面）</span></label>
 <div class="field"><label for="radiusMode" data-i18n="set_radius">界面圆角</label><select id="radiusMode"><option value="sharp" data-i18n="rad_sharp">紧凑锐利 (10px)</option><option value="standard" data-i18n="rad_std">标准平衡 (16px)</option><option value="round" data-i18n="rad_round">柔和圆润 (22px)</option></select></div>
 <div class="field"><label for="fontMode" data-i18n="set_font">字体风格</label><select id="fontMode"><option value="system" data-i18n="font_system">默认现代（Segoe UI / 雅黑）</option><option value="modern" data-i18n="font_modern">纤细现代（MiSans / 思源黑体）</option><option value="dengxian" data-i18n="font_dengxian">轻盈等线（等线体）</option><option value="simhei" data-i18n="font_simhei">厚重黑体（黑体 / Bahnschrift）</option><option value="rounded" data-i18n="font_rounded">圆润亲和（幼圆 / 圆体）</option><option value="serif" data-i18n="font_serif">书卷宋体（思源宋体 / 华文中宋）</option><option value="fangsong" data-i18n="font_fangsong">清雅仿宋（仿宋 / 华文仿宋）</option><option value="kaiti" data-i18n="font_kaiti">人文楷体（楷体 / 霞鹜文楷）</option><option value="xingkai" data-i18n="font_xingkai">书法行楷（华文行楷 / 新魏）</option><option value="mono" data-i18n="font_mono">极客等宽（JetBrains / Cascadia）</option></select></div>
 <div class="font-preview-bar" id="fontPreview"><span class="fp-badge">Aa</span><span class="fp-sample" data-i18n="font_preview">HarborWing · 极速畅游 · 127.0.0.1:7890 · 45.1 MiB/s</span></div>
@@ -294,7 +355,8 @@
 <article><div class="row wrap"><h3 data-i18n="set_backup_title">配置备份与换机还原</h3></div>
 <p data-i18n="set_backup_desc">导出分流规则、排除域名、专用频道、外观与网络设置（不含本机路径与订阅密钥链接），换机时一键还原。</p>
 <label class="check"><input type="checkbox" id="backupIncNodes" checked><span data-i18n="set_backup_inc_nodes">导出时包含当前节点列表</span></label>
-<div class="row wrap"><input type="file" id="backupFile" accept=".json,application/json" hidden><button class="primary" data-do="exportBackup" data-i18n="set_backup_export">导出备份文件</button><button data-do="importBackupBtn" data-i18n="set_backup_import">从备份文件恢复</button></div></article>
+<div class="row wrap"><input type="file" id="backupFile" accept=".json,application/json" hidden><button class="primary" data-do="exportBackup" data-i18n="set_backup_export">导出备份文件</button><button data-do="importBackupBtn" data-i18n="set_backup_import">从备份文件恢复</button><button data-do="createSnapshot" data-i18n="snap_create">立即创建本地快照</button></div>
+<div id="snapshotBox" class="snapshot-box"></div></article>
 <article><div class="row wrap"><h3 data-i18n="set_update_title">版本与检查更新</h3><span id="appVersionBadge" class="tag right"></span></div>
 <div class="row wrap" style="margin-top:8px"><button class="primary" id="checkUpdateBtn" data-do="checkUpdate" data-i18n="set_update_check">检查更新</button><span id="updateStatus" class="small"></span></div></article>
 <article><h3 data-i18n="set_web_title">浏览器控制台</h3>
@@ -302,5 +364,6 @@
 <button class="primary" id="webAction" data-do="web">在浏览器打开</button></article></section>
 </div></main>
 <dialog id="modal"><div class="row"><h3 id="modalTitle"></h3><button data-do="dismiss" class="right bare">✕</button></div><div id="modalBody"></div></dialog>
+<dialog id="cmdDialog" class="cmd-dialog"><div class="cmd-head"><input id="cmdInput" type="search" autocomplete="off" spellcheck="false" data-i18n-ph="cmd_ph" placeholder="搜索节点、切换模式、暂停代理或跳转页面… (↑↓ 选择 / Enter 执行 / Esc 关闭)"><button data-do="closeCmdPalette" class="bare">Esc</button></div><div id="cmdList" class="cmd-list"></div></dialog>
 <div role="status" id="toast" hidden></div>
-<script src="icons.js"></script><script src="i18n.js"></script><script src="shell.js"></script></body></html>
+<script src="icons.js"></script><script src="i18n.js"></script><script src="globe.js"></script><script src="shell.js"></script></body></html>

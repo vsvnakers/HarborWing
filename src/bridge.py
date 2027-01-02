@@ -488,6 +488,30 @@ DEFAULT_ADVANCED = {
         "prepend": "",
         "append": "",
     },
+    "sniffer": {
+        "enabled": False,
+        "sniffHttp": True,
+        "sniffTls": True,
+        "sniffQuic": False,
+        "blockQuic": False,
+        "skipDomains": "Mijia Cloud\n+.push.apple.com",
+    },
+    "probe": {
+        "enabled": False,
+        "concurrency": 10,
+        "timeoutMs": 3500,
+        "autoFastDeltaMs": 35,
+        "failThreshold": 2,
+        "cooldownSec": 90,
+    },
+    "subscription": {
+        "enabled": False,
+        "userAgent": "auto",
+        "customUa": "",
+        "refreshHours": 6,
+        "excludeKeywords": "",
+        "stripPrefixes": "",
+    },
     "override": {
         "enabled": False,
         "content": "",
@@ -657,6 +681,46 @@ def normalize_advanced(raw, *, strict=False):
             dummy = {"PROXY": "PROXY", "DIRECT": "DIRECT", "BLOCK": "REJECT"}
             _compile_extra_rules(ber["prepend"], dummy)
             _compile_extra_rules(ber["append"], dummy)
+    sn = raw.get("sniffer")
+    if isinstance(sn, dict):
+        bsn = base["sniffer"]
+        bsn["enabled"] = bool(sn.get("enabled", False))
+        bsn["sniffHttp"] = bool(sn.get("sniffHttp", True))
+        bsn["sniffTls"] = bool(sn.get("sniffTls", True))
+        bsn["sniffQuic"] = bool(sn.get("sniffQuic", False))
+        bsn["blockQuic"] = bool(sn.get("blockQuic", False))
+        bsn["skipDomains"] = str(sn.get("skipDomains") or "")[:2000]
+    pr = raw.get("probe")
+    if isinstance(pr, dict):
+        bpr = base["probe"]
+        bpr["enabled"] = bool(pr.get("enabled", False))
+        for k, lo, hi, df in (("concurrency", 3, 20, 10), ("timeoutMs", 1500, 8000, 3500),
+                              ("autoFastDeltaMs", 10, 200, 35), ("failThreshold", 1, 5, 2),
+                              ("cooldownSec", 30, 300, 90)):
+            try:
+                bpr[k] = max(lo, min(hi, int(pr.get(k, df))))
+            except (TypeError, ValueError):
+                if strict:
+                    raise ValueError(f"测速参数 {k} 需在 {lo}–{hi} 范围内") from None
+    sub = raw.get("subscription")
+    if isinstance(sub, dict):
+        bsub = base["subscription"]
+        bsub["enabled"] = bool(sub.get("enabled", False))
+        ua = str(sub.get("userAgent") or "auto").lower()
+        if ua in ("auto", "flclash", "clash_verge", "mihomo", "custom"):
+            bsub["userAgent"] = ua
+        elif strict:
+            raise ValueError("无效的订阅 User-Agent 预设")
+        cua = "".join(ch for ch in str(sub.get("customUa") or "").strip() if 32 <= ord(ch) <= 126)[:120]
+        bsub["customUa"] = cua
+        try:
+            rh = int(sub.get("refreshHours", 6))
+            bsub["refreshHours"] = rh if rh in (0, 2, 6, 12, 24) else max(0, min(168, rh))
+        except (TypeError, ValueError):
+            if strict:
+                raise ValueError("订阅更新周期必须为整数小时") from None
+        bsub["excludeKeywords"] = str(sub.get("excludeKeywords") or "")[:2000]
+        bsub["stripPrefixes"] = str(sub.get("stripPrefixes") or "")[:2000]
     ov = raw.get("override")
     if isinstance(ov, dict):
         bov = base["override"]
@@ -667,7 +731,7 @@ def normalize_advanced(raw, *, strict=False):
     return base
 
 
-def _apply_advanced(data, advanced, actions, nodes, delays=None, stats=None):
+def _apply_advanced(data, advanced, actions, nodes, delays=None, stats=None, strict_exits=False):
     if not isinstance(advanced, dict):
         return
     adv = normalize_advanced(advanced)
@@ -719,6 +783,30 @@ def _apply_advanced(data, advanced, actions, nodes, delays=None, stats=None):
             rules = list(data.get("rules") or [])
             match_tail = [rules.pop()] if rules and rules[-1].startswith("MATCH,") else []
             data["rules"] = pre + rules + app + match_tail
+    sn = adv["sniffer"]
+    if sn["enabled"]:
+        sniff_map = {}
+        if sn["sniffHttp"]:
+            sniff_map["HTTP"] = {"ports": [80, "8080-8880"], "override-destination": True}
+        if sn["sniffTls"]:
+            sniff_map["TLS"] = {"ports": [443, 8443]}
+        if sn["sniffQuic"]:
+            sniff_map["QUIC"] = {"ports": [443, 8443]}
+        sn_obj = {
+            "enable": True,
+            "parse-pure-ip": True,
+            "override-destination": True,
+            "sniff": sniff_map,
+        }
+        skips = _clean_lines(sn["skipDomains"], limit=80)
+        if skips:
+            sn_obj["skip-domain"] = skips
+        data["sniffer"] = sn_obj
+        if sn["blockQuic"] and not strict_exits:
+            rules = list(data.get("rules") or [])
+            quic_rule = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+            if quic_rule not in rules:
+                data["rules"] = [quic_rule] + rules
     ov = adv["override"]
     if ov["enabled"] and ov["content"].strip():
         patch_obj = _parse_override_yaml(ov["content"])
@@ -774,7 +862,7 @@ def config(nodes,selected,port,default,lines,tun=False,channels=(),delays=None,s
                          "+.alicloudccp.com","+.myquark.cn","+.uc.cn","+.baidupcs.com",
                          "+.115cdn.com","+.123pan.cn","+.xycdn.com"
                      ]}
-    _apply_advanced(data,advanced,actions,nodes,delays=delays,stats=stats)
+    _apply_advanced(data,advanced,actions,nodes,delays=delays,stats=stats,strict_exits=strict_exits)
     return data
 
 def attach_job(pid):

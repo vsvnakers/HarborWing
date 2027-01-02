@@ -535,6 +535,58 @@ def parse_rules(text):
     return rules
 
 
+def lint_rules(text):
+    """Detect invalid, duplicate, conflicting, and shadowed rules without mutating input."""
+    issues = []
+    seen_exact = {}   # (act, norm_val) -> line
+    seen_target = {}  # norm_val -> (line, act)
+    domain_rules = [] # (line, act, domain)
+    for number, raw in enumerate(str(text or "").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(maxsplit=1)
+        act = normalize_action(parts[0]) if len(parts) == 2 else None
+        if len(parts) != 2 or not act:
+            issues.append({"line": number, "kind": "invalid", "target": line[:64], "relatedLine": 0})
+            continue
+        try:
+            val = normalize(parts[1])
+        except ValueError:
+            issues.append({"line": number, "kind": "invalid", "target": parts[1][:64], "relatedLine": 0})
+            continue
+        key = val.lower()
+        if (act, key) in seen_exact:
+            issues.append({"line": number, "kind": "duplicate", "target": val, "relatedLine": seen_exact[(act, key)]})
+            continue
+        if key in seen_target:
+            prev_ln, prev_act = seen_target[key]
+            issues.append({"line": number, "kind": "conflict", "target": val, "relatedLine": prev_ln, "prevAction": prev_act, "action": act})
+            continue
+        is_domain = not key.startswith(("proc:", "geoip:", "geosite:", "port:", "network:", "keyword:")) and key != "<local>" and "/" not in key
+        if is_domain:
+            try:
+                ip_address(key)
+                is_domain = False
+            except ValueError:
+                pass
+        if is_domain:
+            shadowed_by = None
+            for prev_ln, prev_act, prev_dom in domain_rules:
+                if key.endswith("." + prev_dom):
+                    shadowed_by = (prev_ln, prev_act, prev_dom)
+                    break
+            if shadowed_by:
+                issues.append({
+                    "line": number, "kind": "shadowed", "target": val,
+                    "relatedLine": shadowed_by[0], "prevTarget": shadowed_by[2],
+                })
+            domain_rules.append((number, act, key))
+        seen_exact[(act, key)] = number
+        seen_target[key] = (number, act)
+    return issues
+
+
 def describe_action(act, nodes=(), selected=0, delays=None, stats=None, lang="zh"):
     if lang != "zh":
         ex = resolve_exit(act, {"PROXY": f"N{selected}"}, nodes, delays, stats, strict=False)

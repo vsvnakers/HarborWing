@@ -13,12 +13,12 @@ import filters
 import bridge
 
 FILES = {"/"+name: ROOT/"desktop"/name for name in
-         ("shell.css", "shell.js", "icons.js", "i18n.js", "browser.js")}
+         ("shell.css", "shell.js", "globe.js", "icons.js", "i18n.js", "browser.js")}
 FILES["/"] = ROOT/"desktop/home.html"
 FILES["/harbor.png"] = ROOT/"docs/harbor.png"
 TYPES = {".html":"text/html; charset=utf-8", ".css":"text/css",
          ".js":"text/javascript; charset=utf-8", ".png":"image/png"}
-COMMANDS = set("undoSelection trafficLive trafficIdle scanClients importClient getClientUrl selectSource getSourceUrl renameSource importSystem geoUpdate ruleSource appHost diagnose clinic incidents rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove rules settings bypass resume takeover backup checkUpdate serviceCheck usageReport".split())
+COMMANDS = set("undoSelection trafficLive trafficIdle clinicActive clinicIdle sync scanClients importClient getClientUrl selectSource getSourceUrl renameSource importSystem geoUpdate ruleSource appHost diagnose clinic incidents rotate rulePreset appearance autostart quickRule channel ruleSet resolver engine theme preview speed stop restore start import refresh source select rename remove pruneNodes rules settings bypass resume takeover backup exportBackup importBackup openRelease checkUpdate serviceCheck usageReport advanced extensions homeLayout scene snapshot lintRules tempPause cancelTempPause tempRule cancelTempRule tempNode cancelTempNode".split())
 
 
 class Panel:
@@ -62,7 +62,9 @@ class Panel:
             # A fresh tab receives the updated snapshot. Existing tabs only
             # need changes since their last poll, bounded by the node count.
             self.delay_updates[event["index"]] = (self.serial, event)
-        elif kind in ("preview", "notice", "imported", "diagnose", "clinic", "incidents", "appScan"):
+        elif kind in ("preview", "notice", "imported", "diagnose", "clinic", "incidents", "appScan",
+                      "snapshotDiff", "ruleLint", "scenePreview", "backupData", "updateInfo", "clientScan",
+                      "sourceUrl", "clientUrl", "appCmdPreview"):
             self.notices.append((self.serial, event))
 
     async def listen(self, port=None):

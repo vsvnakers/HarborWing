@@ -229,7 +229,7 @@ def main():
                 if not mutex:
                     ct.windll.user32.MessageBoxW(None,"旧版 HarborWing 正在退出，请稍后再试","HarborWing",0)
                     return
-                if prev_mode in ("system","local","follow"):
+                if prev_mode in ("system","local","follow","tun"):
                     os.environ["HARBORWING_RESUME_MODE"]=prev_mode
             elif silent:
                 kernel.CloseHandle(ct.c_void_p(mutex))

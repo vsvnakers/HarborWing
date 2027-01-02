@@ -25,6 +25,7 @@ import messages
 import migrate
 import nodes
 import processes
+import snapshots
 import takeover
 import traffic_history
 import updater
@@ -32,6 +33,44 @@ import updater
 ROOT=b.ROOT
 DEFAULT="https://www.gstatic.com/generate_204"
 MODES=("follow","local","system","tun")
+DEFAULT_EXTENSIONS={"globe":True,"miniGlobe":False,"privacy":False,"commandPalette":True,"floatBar":False}
+DEFAULT_HOME_LAYOUT={
+    "order":["traffic","widgets","miniGlobe","recent"],
+    "show":{"traffic":True,"widgets":True,"recent":True},
+    "widgets":{"subUsage":True,"favNodes":True,"aiQuick":False,"healthMini":False},
+}
+SCENE_IDS=("daily","dev","ai","game","media","eco")
+
+def normalize_extensions(raw):
+    out=dict(DEFAULT_EXTENSIONS)
+    if isinstance(raw,dict):
+        for k in DEFAULT_EXTENSIONS:
+            if k in raw:
+                out[k]=bool(raw[k])
+    return out
+
+def normalize_home_layout(raw):
+    base_order=list(DEFAULT_HOME_LAYOUT["order"])
+    out={
+        "order":list(base_order),
+        "show":dict(DEFAULT_HOME_LAYOUT["show"]),
+        "widgets":dict(DEFAULT_HOME_LAYOUT["widgets"]),
+    }
+    if not isinstance(raw,dict): return out
+    if isinstance(raw.get("order"),list):
+        seen=[]
+        for k in raw["order"]:
+            if k in base_order and k not in seen: seen.append(k)
+        for k in base_order:
+            if k not in seen: seen.append(k)
+        out["order"]=seen
+    if isinstance(raw.get("show"),dict):
+        for k in out["show"]:
+            if k in raw["show"]: out["show"][k]=bool(raw["show"][k])
+    if isinstance(raw.get("widgets"),dict):
+        for k in out["widgets"]:
+            if k in raw["widgets"]: out["widgets"][k]=bool(raw["widgets"][k])
+    return out
 
 def startup_modes():
     return ("manual","last","follow","local","system","tun") if b.WINDOWS else ("manual","last","follow","local")
@@ -101,7 +140,7 @@ def _remove_node_index(d, i, empty_default="BLOCK"):
 UI_LANGUAGES = messages.LANGUAGES
 
 def _default_appearance():
-    return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",font="system",hasBg=False,bgMime="",lang="zh")
+    return dict(style="harbor",bgPreset="none",bgOpacity=55,bgBlur=6,cardOpacity=86,radius="standard",font="system",hasBg=False,bgMime="",lang="zh",themeSchedule="off",themeLightHour=7,themeDarkHour=19,reduceMotion=False)
 
 
 def _validate_image_magic(mime,raw):
@@ -117,9 +156,16 @@ class Service:
                        auto=False,automatic=False,autoFast=False,fallback=True,autoTakeover=False,autostartSilent=True,startupMode="manual",lastActiveMode="",target=DEFAULT,sources=[],activeSource="",ruleSources=[],pins=[],
                        bypass=list(inherit.DEFAULT_BYPASS),
                        channels=[dict(c) for c in filters.DEFAULT_CHANNELS],
-                       advanced=copy.deepcopy(b.DEFAULT_ADVANCED))
+                       advanced=copy.deepcopy(b.DEFAULT_ADVANCED),
+                       extensions=dict(DEFAULT_EXTENSIONS),
+                       activeScene="",
+                       homeLayout=copy.deepcopy(DEFAULT_HOME_LAYOUT))
         self.data.update(b.load())
         self.data["advanced"]=b.normalize_advanced(self.data.get("advanced"))
+        self.data["extensions"]=normalize_extensions(self.data.get("extensions"))
+        self.data["homeLayout"]=normalize_home_layout(self.data.get("homeLayout"))
+        if self.data.get("activeScene") not in SCENE_IDS:
+            self.data["activeScene"]=""
         self.data.pop("manualTakeover", None)
         self.data["autoTakeover"]=bool(self.data.get("autoTakeover",False))
         self.data["autostartSilent"]=bool(self.data.get("autostartSilent",True))
@@ -130,6 +176,9 @@ class Service:
         self.autostart_elevated=False
         self._pending_boot_mode=""
         self._boot_net_timeout=10.0
+        self.temp_pause=None
+        self.temp_rules=[]
+        self.temp_node=None
         if not isinstance(self.data.get("pins"), list):
             self.data["pins"]=[]
         self._last_resume=0.0
@@ -209,9 +258,13 @@ class Service:
                     _f = "modern" if saved.get("font") == "clean" else saved.get("font")
                     if _f in FONT_STYLES: self.appearance["font"]=_f
                     if saved.get("lang") in UI_LANGUAGES: self.appearance["lang"]=saved["lang"]
-                    for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
+                    for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100),("themeLightHour",4,12),("themeDarkHour",15,23)):
                         if k in saved:
                             self.appearance[k]=max(lo,min(hi,int(saved[k])))
+                    if saved.get("themeSchedule") in ("off","auto"):
+                        self.appearance["themeSchedule"]=saved["themeSchedule"]
+                    if "reduceMotion" in saved:
+                        self.appearance["reduceMotion"]=bool(saved["reduceMotion"])
                     if saved.get("bgMime") in ("png","jpeg","webp"):
                         self.appearance["bgMime"]=saved["bgMime"]
             except Exception:
@@ -325,12 +378,17 @@ class Service:
             busy=self.busy,testing=self.testing,theme=self.theme,
             appearance={k:v for k,v in self.appearance.items() if k!="bgMime"},
             advanced=b.normalize_advanced(d.get("advanced")),
+            extensions=normalize_extensions(d.get("extensions")),
+            activeScene=d.get("activeScene",""),
+            homeLayout=normalize_home_layout(d.get("homeLayout")),
+            snapshots=snapshots.list_public(),
+            tempOps=self._temp_ops_state(),
             preferred=d["selected"],active=self.guard.active if self.guard else d["selected"],
             appVersion=updater.current_version(),
             recovery=b.BACKUP.exists() and not self.system,health=messages.localize(self.language,self.health_msg),
             nodes=[dict(name=n["name"],type=n["type"],server=n["server"],port=n["port"],rustIssue=messages.localize(self.language,issue),
                         eligible=filters.eligible(n) and not (d["engine"]=="rust" and issue),
-                        aiEligible=filters.ai_eligible(n),pinned=self._node_key(n) in pinned)
+                        aiEligible=filters.ai_eligible(n),pinned=self._node_key(n) in pinned,info=nodes.is_info_node(n))
                    for n,issue in zip(d["nodes"],self._issues)],
             regions=filters.available_regions(d["nodes"]),
             delays=self.delays,probeIssues=self.probe_issues,nodeHealth=self.node_stats.snapshot(),
@@ -416,7 +474,9 @@ class Service:
         pool=self.policy_nodes(d)
         usable_cnt=sum(n.get("type")!="disabled" for n in pool)
         dynamic=health.GROUP if (d["automatic"] or d.get("autoFast")) and usable_cnt>=2 else None
-        cfg=b.config(pool,d["selected"],port,d["default"],d["lines"],mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()),dynamic_group=dynamic,advanced=d.get("advanced"))
+        temp_prefix="\n".join(f"{r['action']} {r['target']}" for r in self._active_temp_rules())
+        effective_lines=(temp_prefix+"\n"+d["lines"]) if temp_prefix else d["lines"]
+        cfg=b.config(pool,d["selected"],port,d["default"],effective_lines,mode=="tun",d.get("channels",()),delays=self.delays,stats=self.node_stats,rule_sources=d.get("ruleSources",()),strict_exits=d["engine"]=="rust",bypass=d.get("bypass",()),dynamic_group=dynamic,advanced=d.get("advanced"))
         if d["engine"]=="rust" and cfg["proxies"]:
             bad_idx={i for i,n in enumerate(pool) if n.get("type")=="disabled"}
             if bad_idx:
@@ -576,7 +636,15 @@ class Service:
                 raise
         if cfg.get("proxy-groups"):
             eligible=[i for i,n in enumerate(cfg["proxies"]) if n.get("type")!="disabled" and filters.eligible(d["nodes"][i])]
-            self.guard=health.Guard(core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,auto_fast=bool(d.get("autoFast")),eligible=eligible)
+            pr_adv=b.normalize_advanced(d.get("advanced")).get("probe",{})
+            pr_on=bool(pr_adv.get("enabled"))
+            self.guard=health.Guard(
+                core,d["selected"],len(d["nodes"]),d["target"],stats=self.node_stats,
+                auto_fast=bool(d.get("autoFast")),eligible=eligible,
+                fail_threshold=pr_adv.get("failThreshold",2) if pr_on else 2,
+                cooldown_sec=pr_adv.get("cooldownSec",90) if pr_on else 90,
+                auto_fast_delta=pr_adv.get("autoFastDeltaMs",35) if pr_on else 35,
+            )
         if self.port!=preferred:
             self.log(messages.variants("port_changed",preferred,self.port))
         self.log({lang:messages.text(lang,"started",cores.LABELS[d["engine"]],self.port,
@@ -615,16 +683,54 @@ class Service:
         self.log("分流规则已热更新，现有连接继续运行")
         return True
 
-    async def commit(self,d,mode=None,reload=True):
+    def _active_temp_rules(self):
+        now=time.monotonic()
+        return [r for r in self.temp_rules if not r["until"] or r["until"]>now]
+
+    def _temp_ops_state(self):
+        now=time.monotonic()
+        pause=None
+        if self.temp_pause and (not self.temp_pause["until"] or self.temp_pause["until"]>now):
+            pause={k:self.temp_pause[k] for k in ("expiresAt","minutes","resumeMode")}
+        rules=[{k:r[k] for k in ("id","action","target","expiresAt","minutes")} for r in self._active_temp_rules()]
+        tnode=None
+        if self.temp_node and (not self.temp_node["until"] or self.temp_node["until"]>now):
+            tnode={k:self.temp_node[k] for k in ("origIndex","tempIndex","origName","tempName","expiresAt","minutes")}
+        return {"pause":pause,"rules":rules,"node":tnode}
+
+    async def _reload_temp_rules(self):
+        if not self.core or self.mode=="follow":
+            self.route_revision+=1
+            return
+        core=self.core
+        if isinstance(core,cores.RustCore) and core.current_rules is not None:
+            cfg,_,_=self.config(self.mode,self.data,port=self.port)
+            await core.reload_rules(cfg["rules"])
+            self.route_revision+=1
+        else:
+            await self.start(self.mode,self.data)
+            self.route_revision+=1
+
+    def _capture_snapshot_if_needed(self, old, new, reason="auto"):
+        watched=("lines","default","bypass","channels","nodes","port","portMode","startupMode","advanced")
+        if any(old.get(k)!=new.get(k) for k in watched):
+            try: snapshots.capture(old, reason=reason)
+            except OSError: pass
+
+    async def commit(self,d,mode=None,reload=True,*,snapshot_reason="auto",skip_snapshot=False):
         old=self.data
         previous=self.mode
         was_running=bool(self.core)
         apply=mode is not None or (reload and was_running and self.mode!="follow")
         if apply and mode is None and await self.update_rules(d):
+            if not skip_snapshot:
+                self._capture_snapshot_if_needed(old, d, reason=snapshot_reason)
             return
         try:
             before=self.core
             if apply: await self.start(mode or previous,d)
+            if not skip_snapshot:
+                self._capture_snapshot_if_needed(old, d, reason=snapshot_reason)
             b.save(d)
         except Exception:
             if apply and self.core is not before:
@@ -707,14 +813,24 @@ class Service:
                 return
             pool=[d["nodes"][i] for i in probe_chosen]
             await runner.start(b.config(pool,0,0,"DIRECT",""))
-            sem=aio.Semaphore(10)
+            pr_adv=b.normalize_advanced(d.get("advanced")).get("probe",{})
+            pr_on=bool(pr_adv.get("enabled"))
+            conc=int(pr_adv.get("concurrency",10)) if pr_on else 10
+            probe_to=(int(pr_adv.get("timeoutMs",3500))/1000.0) if pr_on else 0.0
+            delta_ms=int(pr_adv.get("autoFastDeltaMs",35)) if pr_on else 35
+            cool_s=int(pr_adv.get("cooldownSec",90)) if pr_on else 90
+            sem=aio.Semaphore(max(3,min(20,conc)))
             async def one(slot,i):
                 async with sem:
                     # Retry a fast disconnect once on the same node and target.
                     # Never double a full timeout or count the retry as a second sample.
                     started=time.monotonic()
                     for attempt in range(2):
-                        try: val,issue=await runner.probe_delay(slot,d["target"])
+                        try:
+                            coro=runner.probe_delay(slot,d["target"])
+                            val,issue=await (aio.wait_for(coro,timeout=probe_to) if probe_to>0 else coro)
+                        except TimeoutError:
+                            val,issue=None,"timeout"
                         except (OSError,ValueError,RuntimeError): val,issue=None,"failed"
                         if self.speed_task.cancelling(): return
                         if (attempt or issue not in ("connect","response","failed")
@@ -743,11 +859,11 @@ class Service:
                     if not valid: return
                     score,ms,best=min(valid)
                     current=self.delays.get(guard.active,-1)
-                    if best!=guard.active and (current<=0 or score+35<self.node_stats.score(guard.active,current)):
+                    if best!=guard.active and (current<=0 or score+delta_ms<self.node_stats.score(guard.active,current)):
                         await aio.to_thread(health.select,self.core,best)
                         guard.active=best
                         guard.failed=0
-                        guard.cooldown=time.monotonic()+90
+                        guard.cooldown=time.monotonic()+cool_s
                         self.health_msg=f"测速自动优选 · {ms} ms · 仅影响新连接"
                         self.log(messages.variants("best",d["nodes"][best]["name"],ms))
         except aio.CancelledError:
@@ -820,10 +936,15 @@ class Service:
             else:
                 ext=inherit.subscription_proxy()
                 attempts=[ext,{}] if ext else [{}]
+            sub_adv=b.normalize_advanced(d.get("advanced")).get("subscription",{})
+            sub_ua=""
+            if sub_adv.get("enabled"):
+                ua_key=sub_adv.get("userAgent","auto")
+                sub_ua={"flclash":"FlClash/0.8.90 clash-verge mihomo/1.19.20","clash_verge":"ClashVerge/2.2.3","mihomo":"clash.meta/1.19.20","custom":sub_adv.get("customUa","")}.get(ua_key,"")
             raw=None
             for px in attempts:
                 try:
-                    raw=await aio.to_thread(nodes.fetch,url,px)
+                    raw=await (aio.to_thread(nodes.fetch,url,px,user_agent=sub_ua) if sub_ua else aio.to_thread(nodes.fetch,url,px))
                     meta={"userinfo":nodes.last_userinfo(url)}
                     break
                 except Exception:
@@ -832,14 +953,41 @@ class Service:
                 raise ValueError("订阅获取失败，请检查网络、代理状态和 HTTPS 地址") from None
         else: raw=msg["text"]
         try: entries,counts=await aio.to_thread(nodes.parse_report,raw,allow_insecure)
-        except ValueError as exc: raise ValueError(str(exc)[:140] or "没有可导入的节点，请检查订阅格式") from None
-        except Exception: raise ValueError("没有可导入的节点，请检查订阅格式或文件大小限制") from None
+        except ValueError as exc:
+            if src and src.get("nodes"):
+                raise ValueError("订阅返回为空或格式异常，已自动保留原有可用节点") from None
+            raise ValueError(str(exc)[:140] or "没有可导入的节点，请检查订阅格式") from None
+        except Exception:
+            if src and src.get("nodes"):
+                raise ValueError("订阅解析异常，已自动保留原有可用节点") from None
+            raise ValueError("没有可导入的节点，请检查订阅格式或文件大小限制") from None
+        if not entries:
+            if src and src.get("nodes"):
+                raise ValueError("订阅返回为空或无有效节点，已自动保留原有可用节点")
+            raise ValueError("没有可导入的节点，请检查订阅格式")
+        sub_adv=b.normalize_advanced(d.get("advanced")).get("subscription",{})
+        if sub_adv.get("enabled"):
+            excl=[x.strip().lower() for x in str(sub_adv.get("excludeKeywords") or "").splitlines() if x.strip()]
+            if excl:
+                kept=[n for n in entries if not any(k in str(n.get("name","")).lower() for k in excl)]
+                if kept:
+                    dropped=len(entries)-len(kept)
+                    if dropped: counts["过滤"]=counts.get("过滤",0)+dropped
+                    entries=kept
+            strips=[x.strip() for x in str(sub_adv.get("stripPrefixes") or "").splitlines() if x.strip()]
+            if strips:
+                for n in entries:
+                    nm=str(n.get("name",""))
+                    for pref in strips:
+                        if nm.startswith(pref) and len(nm)>len(pref):
+                            nm=nm[len(pref):].lstrip(" -_|·")
+                    if nm: n["name"]=nm[:90]
         if len(entries)>1500: raise ValueError("最多支持 1500 个节点")
         usage=meta.get("userinfo") or msg.get("usage") or nodes.infer_userinfo_from_names(entries)
         had_nodes=bool(d["nodes"])
         profile_name=str(msg.get("profileName") or "").strip()[:48]
         create_profile=bool(src or (url and msg.get("remember")) or profile_name)
-        added=updated=0
+        added=updated=removed_sub=0
         if create_profile:
             new_fps={self._node_fp(n) for n in entries}
             if not src:
@@ -858,6 +1006,9 @@ class Service:
                          nodes=[],names=[],owned=[],auto=bool(url and msg.get("remember",True)),updated=0)
                 d["sources"].append(src)
             else:
+                if src.get("nodes"):
+                    try: snapshots.capture(self.data, reason="sub_refresh")
+                    except Exception: pass
                 if profile_name and (not src.get("name") or str(src.get("name","")).isdigit()):
                     src["name"]=profile_name
                 if url and msg.get("remember",True) and not src.get("url"):
@@ -865,6 +1016,7 @@ class Service:
                     src["auto"]=True
             old_fps={self._node_fp(n) for n in (src.get("nodes") or [])}
             old_keys={self._node_key(n):self._node_fp(n) for n in (src.get("nodes") or [])}
+            removed_sub=len(old_fps-new_fps) if not is_new else 0
             for n in entries:
                 fp=self._node_fp(n)
                 if fp in old_fps:
@@ -916,7 +1068,10 @@ class Service:
             self.mode="system" if b.WINDOWS else "local"
         await self.commit(d,reload=bool(added or updated or (create_profile and msg["cmd"]=="import")))
         if added or updated or (create_profile and msg["cmd"]=="import"): self.clear_probes()
-        reasons="，".join(f"{key} {value}" for key,value in counts.items() if value)
+        extra_delta=[]
+        if removed_sub: extra_delta.append(f"移除失效 {removed_sub}")
+        if msg["cmd"]=="refresh" and create_profile: extra_delta.append(f"当前共 {len(entries)} 个")
+        reasons="，".join([f"{key} {value}" for key,value in counts.items() if value]+extra_delta)
         labels=messages.variants("import",added,updated)
         if reasons:
             for lang in labels:
@@ -1025,6 +1180,8 @@ class Service:
         if op=="theme":
             if msg.get("value") not in ("auto","light","dark"): raise ValueError("无效颜色模式")
             self.theme=msg["value"]
+            if self.theme!="auto" and self.appearance.get("themeSchedule")=="auto":
+                self.appearance["themeSchedule"]="off"
             self._save_appearance()
             return
         if op=="appearance":
@@ -1088,9 +1245,16 @@ class Service:
             if "lang" in msg:
                 if msg["lang"] not in UI_LANGUAGES: raise ValueError("不支持的界面语言")
                 self.appearance["lang"]=msg["lang"]
-            for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100)):
+            for k,lo,hi in (("bgOpacity",10,100),("bgBlur",0,32),("cardOpacity",10,100),("themeLightHour",4,12),("themeDarkHour",15,23)):
                 if k in msg:
                     self.appearance[k]=max(lo,min(hi,int(msg[k])))
+            if "themeSchedule" in msg:
+                ts=str(msg["themeSchedule"])
+                if ts not in ("off","auto"): raise ValueError("无效定时主题策略")
+                self.appearance["themeSchedule"]=ts
+                if ts=="auto": self.theme="auto"
+            if "reduceMotion" in msg:
+                self.appearance["reduceMotion"]=bool(msg["reduceMotion"])
             self._save_appearance()
             return
         if op=="ruleSet":
@@ -1102,10 +1266,25 @@ class Service:
                 channels=self.data.get("channels",()),nodes=self.data.get("nodes",()),
                 selected=self.guard.active if self.guard else self.data.get("selected",0),
                 delays=self.delays,stats=self.node_stats,lang=self.language)
+            matched_line=None
+            try:
+                raw_host=str(msg.get("host","")).strip()
+                in_channel=False
+                if not raw_host.lower().startswith(("proc:","process:","network:","port:")):
+                    h=filters.host_of(raw_host)
+                    for ch in self.data.get("channels",()):
+                        if isinstance(ch,dict) and ch.get("enabled"):
+                            doms=list(filters.CHANNEL_DOMAINS.get(ch.get("preset") or "",()))+filters.parse_domain_list(ch.get("domains") or "")
+                            if any(h==dm or h.endswith("."+dm) for dm in doms):
+                                in_channel=True; break
+                if not in_channel:
+                    matched_line,_,_=filters.preview(msg["lines"],msg["host"],msg["default"])
+            except Exception:
+                matched_line=None
             if any(f"{kind}:" in msg["lines"].lower() and geodata.dat_tags(kind)
                    for kind in geodata.DAT_FILES):
                 text+=" · "+messages.text(self.language,"dat")
-            self.send(dict(event="preview",text=text))
+            self.send(dict(event="preview",text=text,line=matched_line))
             return
         if op=="speed":
             if msg.get("cancel"):
@@ -1121,6 +1300,182 @@ class Service:
         if op=="sync":
             self._wallpaper_sent=False
             self.state()
+            return
+        if op=="extensions":
+            d=copy.deepcopy(self.data)
+            if msg.get("reset"):
+                d["extensions"]=dict(DEFAULT_EXTENSIONS)
+            else:
+                cur=normalize_extensions(d.get("extensions"))
+                for k in DEFAULT_EXTENSIONS:
+                    if k in msg:
+                        cur[k]=bool(msg[k])
+                d["extensions"]=cur
+            await self.commit(d, reload=False, skip_snapshot=True)
+            self.log("功能扩展设置已更新")
+            return
+        if op=="homeLayout":
+            d=copy.deepcopy(self.data)
+            if msg.get("reset"):
+                d["homeLayout"]=copy.deepcopy(DEFAULT_HOME_LAYOUT)
+            else:
+                d["homeLayout"]=normalize_home_layout(msg.get("layout"))
+            await self.commit(d, reload=False, skip_snapshot=True)
+            self.log("概览卡片布局已更新")
+            return
+        if op=="scene":
+            act=str(msg.get("action","apply"))
+            sid=str(msg.get("id",""))
+            if act=="clear":
+                d=copy.deepcopy(self.data)
+                d["activeScene"]=""
+                await self.commit(d, reload=False, skip_snapshot=True)
+                self.log("已退出固定场景模式")
+                return
+            if sid not in SCENE_IDS: raise ValueError("未知场景模式")
+            cand,changes=self._build_scene_plan(self.data, sid)
+            if act=="preview":
+                self.send({"event":"scenePreview","id":sid,"changes":changes})
+                return
+            if act=="apply":
+                try: snapshots.capture(self.data, reason=f"scene_{sid}")
+                except Exception: pass
+                await self.commit(cand, reload=bool(self.core and self.mode!="follow"), skip_snapshot=True)
+                if sid=="eco":
+                    self.appearance["reduceMotion"]=True
+                    self._save_appearance()
+                self.log(f"已切换场景模式：{sid}（已自动保存配置快照）")
+                return
+            raise ValueError("未知场景操作")
+        if op=="snapshot":
+            act=str(msg.get("action",""))
+            if act=="create":
+                reason=str(msg.get("reason","manual"))[:48]
+                snapshots.capture(self.data, reason=reason)
+                self.log("已保存配置快照")
+                return
+            if act=="diff":
+                info=snapshots.diff_snapshot(msg.get("id",""), self.data)
+                if info is None: raise ValueError("未找到指定配置快照")
+                self.send({"event":"snapshotDiff",**info})
+                return
+            if act=="delete":
+                snapshots.delete_snapshot(msg.get("id",""))
+                self.log("已删除配置快照")
+                return
+            if act=="restore":
+                snap_data=snapshots.get_data(msg.get("id",""))
+                if snap_data is None: raise ValueError("未找到指定配置快照")
+                try: snapshots.capture(self.data, reason="before_rollback")
+                except OSError: pass
+                d=copy.deepcopy(self.data)
+                for k,v in snap_data.items():
+                    d[k]=v
+                d["advanced"]=b.normalize_advanced(d.get("advanced"))
+                d["extensions"]=normalize_extensions(d.get("extensions"))
+                if isinstance(d.get("channels"),list) and d["channels"]:
+                    filters.complete_channels(d["channels"])
+                else:
+                    d["channels"]=[dict(c) for c in filters.DEFAULT_CHANNELS]
+                if d.get("startupMode") not in startup_modes():
+                    d["startupMode"]="manual"
+                if d.get("nodes"):
+                    d["selected"]=min(max(0,int(d.get("selected",0))),len(d["nodes"])-1)
+                else:
+                    d["selected"]=0
+                await self.commit(d, skip_snapshot=True)
+                self.log("已回滚至所选配置快照")
+                return
+            raise ValueError("未知快照操作")
+        if op=="lintRules":
+            self.send({"event":"ruleLint","issues":filters.lint_rules(msg.get("lines",""))})
+            return
+        if op=="tempPause":
+            minutes=int(msg.get("minutes",15))
+            if minutes<0 or minutes>240: raise ValueError("暂停时长需在 0–240 分钟之间")
+            resume_mode=(self.temp_pause or {}).get("resumeMode") or (self.mode if self.core else "")
+            if self.core:
+                await self.stop()
+            now_m,now_w=time.monotonic(),int(time.time())
+            self.temp_pause={
+                "until": (now_m+minutes*60) if minutes>0 else 0,
+                "expiresAt": (now_w+minutes*60) if minutes>0 else 0,
+                "minutes": minutes,
+                "resumeMode": resume_mode,
+            }
+            self.log(f"已临时暂停代理 {minutes} 分钟（到期自动恢复）" if minutes>0 else "已临时暂停代理（仅本次运行，可随时恢复）")
+            return
+        if op=="cancelTempPause":
+            tp=self.temp_pause
+            self.temp_pause=None
+            if tp and tp.get("resumeMode") and not self.core:
+                await self.action(dict(cmd="start",mode=tp["resumeMode"]))
+            else:
+                self.log("已取消临时暂停")
+            return
+        if op=="tempRule":
+            act=str(msg.get("action","")).upper()
+            target=str(msg.get("target","")).strip()
+            if act not in ("DIRECT","PROXY","BLOCK") or not target:
+                raise ValueError("临时规则仅支持 DIRECT / PROXY / BLOCK")
+            parsed=filters.parse_rules(f"{act} {target}")
+            norm_target=parsed[0][2]
+            minutes=int(msg.get("minutes",15))
+            if minutes<0 or minutes>480: raise ValueError("临时规则时长需在 0–480 分钟之间")
+            now_m,now_w=time.monotonic(),int(time.time())
+            self.temp_rules=[r for r in self._active_temp_rules() if r["target"].lower()!=norm_target.lower()]
+            self.temp_rules.insert(0,{
+                "id": secrets.token_hex(4),
+                "action": act,
+                "target": norm_target,
+                "until": (now_m+minutes*60) if minutes>0 else 0,
+                "expiresAt": (now_w+minutes*60) if minutes>0 else 0,
+                "minutes": minutes,
+            })
+            await self._reload_temp_rules()
+            dur=f"{minutes} 分钟" if minutes>0 else "本次运行"
+            self.log(f"已添加临时规则：{act} {norm_target}（{dur}）")
+            return
+        if op=="cancelTempRule":
+            if msg.get("all"):
+                self.temp_rules=[]
+            else:
+                rid=str(msg.get("id",""))
+                self.temp_rules=[r for r in self._active_temp_rules() if r["id"]!=rid]
+            await self._reload_temp_rules()
+            self.log("已结束临时分流规则")
+            return
+        if op=="tempNode":
+            idx=int(msg.get("index",-1))
+            if not (0<=idx<len(self.data["nodes"])): raise ValueError("节点不存在")
+            minutes=int(msg.get("minutes",15))
+            if minutes<0 or minutes>480: raise ValueError("临时切节点时长需在 0–480 分钟之间")
+            orig_idx=self.temp_node["origIndex"] if self.temp_node else self.data["selected"]
+            orig_idx=orig_idx if 0<=orig_idx<len(self.data["nodes"]) else 0
+            orig_name=self.data["nodes"][orig_idx]["name"]
+            temp_name=self.data["nodes"][idx]["name"]
+            now_m,now_w=time.monotonic(),int(time.time())
+            d=copy.deepcopy(self.data)
+            d["selected"]=idx
+            await self.commit(d, reload=bool(self.core and self.mode!="follow"), skip_snapshot=True)
+            self.temp_node={
+                "origIndex": orig_idx, "tempIndex": idx,
+                "origName": orig_name, "tempName": temp_name,
+                "until": (now_m+minutes*60) if minutes>0 else 0,
+                "expiresAt": (now_w+minutes*60) if minutes>0 else 0,
+                "minutes": minutes,
+            }
+            dur=f"{minutes} 分钟" if minutes>0 else "本次运行"
+            self.log(f"已临时切换节点至 {temp_name}（{dur} 后自动切回 {orig_name}）")
+            return
+        if op=="cancelTempNode":
+            tn=self.temp_node
+            self.temp_node=None
+            if tn and 0<=tn["origIndex"]<len(self.data["nodes"]):
+                d=copy.deepcopy(self.data)
+                d["selected"]=tn["origIndex"]
+                await self.commit(d, reload=bool(self.core and self.mode!="follow"), skip_snapshot=True)
+                self.log(f"已切回原节点 {tn['origName']}")
             return
         if op=="trayAction":
             act=str(msg.get("action",""))
@@ -1154,6 +1509,10 @@ class Service:
                 pol=str(msg.get("value",""))
                 if pol in ("DIRECT","PROXY","BLOCK") and self.mode!="follow" and pol!=self.data.get("default"):
                     await self.action(dict(cmd="rules",lines=self.data.get("lines",""),default=pol))
+            elif act=="tempPause":
+                await self.action(dict(cmd="tempPause",minutes=int(msg.get("minutes",15))))
+            elif act=="cancelTempPause":
+                await self.action(dict(cmd="cancelTempPause"))
             return
         if op=="stop":
             await self.stop()
@@ -1333,6 +1692,7 @@ class Service:
             raise ValueError("未知应用托管操作")
         d=copy.deepcopy(self.data)
         if op=="start":
+            self.temp_pause=None
             previous=self.mode
             running=bool(self.core)
             self._occ_cache=None
@@ -1687,6 +2047,8 @@ class Service:
                 "channels":copy.deepcopy(d.get("channels",[])),
                 "settings":{k:d[k] for k in ("portMode","port","target","speedRegion","auto","automatic","autoFast","fallback","autostartSilent") if k in d},
                 "advanced":b.normalize_advanced(d.get("advanced")),
+                "extensions":normalize_extensions(d.get("extensions")),
+                "homeLayout":normalize_home_layout(d.get("homeLayout")),
                 "appearance":{k:v for k,v in self.appearance.items() if k not in ("bgMime","hasBg")},
                 "theme":self.theme,
                 "pins":list(d.get("pins",[])),
@@ -1741,6 +2103,10 @@ class Service:
                     d["automatic"]=False; d["autoFast"]=False
             if isinstance(parsed.get("advanced"),dict):
                 d["advanced"]=b.normalize_advanced(parsed["advanced"])
+            if isinstance(parsed.get("extensions"),dict):
+                d["extensions"]=normalize_extensions(parsed["extensions"])
+            if isinstance(parsed.get("homeLayout"),dict):
+                d["homeLayout"]=normalize_home_layout(parsed["homeLayout"])
             app_cfg=parsed.get("appearance")
             if isinstance(app_cfg,dict):
                 if app_cfg.get("style") in UI_STYLES: self.appearance["style"]=app_cfg["style"]
@@ -1750,6 +2116,14 @@ class Service:
                 if app_cfg.get("lang") in UI_LANGUAGES: self.appearance["lang"]=app_cfg["lang"]
                 if app_cfg.get("bgPreset") in BG_PRESETS and app_cfg.get("bgPreset")!="custom":
                     self.appearance["bgPreset"]=app_cfg["bgPreset"]
+                if app_cfg.get("themeSchedule") in ("off","auto"):
+                    self.appearance["themeSchedule"]=app_cfg["themeSchedule"]
+                if isinstance(app_cfg.get("themeLightHour"),int):
+                    self.appearance["themeLightHour"]=max(4,min(12,app_cfg["themeLightHour"]))
+                if isinstance(app_cfg.get("themeDarkHour"),int):
+                    self.appearance["themeDarkHour"]=max(15,min(23,app_cfg["themeDarkHour"]))
+                if "reduceMotion" in app_cfg:
+                    self.appearance["reduceMotion"]=bool(app_cfg["reduceMotion"])
                 self._save_appearance()
             if parsed.get("theme") in ("auto","light","dark"):
                 self.theme=parsed["theme"]
@@ -1759,6 +2133,7 @@ class Service:
             self.log("已从备份恢复配置并生效")
             return
         if op in ("select","rotate","undoSelection"):
+            self.temp_node=None
             await self.change_selection(d,msg)
             return
         if op=="advanced":
@@ -1778,7 +2153,14 @@ class Service:
             else:
                 raise ValueError("未知进阶配置项")
             d["advanced"]=b.normalize_advanced(cur,strict=True)
-            await self.commit(d)
+            need_reload=sec not in ("probe","subscription")
+            await self.commit(d,reload=bool(self.core and self.mode!="follow" and need_reload))
+            if self.guard:
+                pr=d["advanced"].get("probe",{})
+                pr_on=bool(pr.get("enabled"))
+                self.guard.fail_threshold=int(pr.get("failThreshold",2)) if pr_on else 2
+                self.guard.cooldown_sec=int(pr.get("cooldownSec",90)) if pr_on else 90
+                self.guard.auto_fast_delta=int(pr.get("autoFastDeltaMs",35)) if pr_on else 35
             self.log("进阶配置已保存并生效")
             return
         if op=="bypass":
@@ -1852,6 +2234,83 @@ class Service:
             except Exception:
                 self.log("节点已更名，历史流量暂未合并","error")
             if self.mode!="follow": self.names["N"+str(msg["i"])]=name
+            return
+        if op=="pruneNodes":
+            rm_dup=bool(msg.get("removeDuplicates"))
+            rm_fail=bool(msg.get("removeFailed"))
+            rm_info=bool(msg.get("removeInfo"))
+            pool=d["nodes"]
+            seen_ep=set()
+            drop=set()
+            dup_n=fail_n=info_n=0
+            for idx,nd in enumerate(pool):
+                if rm_info and nodes.is_info_node(nd):
+                    drop.add(idx); info_n+=1; continue
+                ep=(str(nd.get("type","")).lower(),str(nd.get("server","")).lower(),int(nd.get("port") or 0))
+                if rm_dup and ep in seen_ep:
+                    drop.add(idx); dup_n+=1; continue
+                seen_ep.add(ep)
+                if rm_fail and self.delays.get(idx)==-1:
+                    drop.add(idx); fail_n+=1
+            if not drop:
+                self.log("没有符合清理条件的节点")
+                return
+            try: snapshots.capture(self.data, reason="prune_nodes")
+            except Exception: pass
+            kept=[i for i in range(len(pool)) if i not in drop]
+            old_to_new={old_i:new_i for new_i,old_i in enumerate(kept)}
+            d["nodes"]=[pool[i] for i in kept]
+            old_sel=d.get("selected",0)
+            if old_sel in old_to_new:
+                d["selected"]=old_to_new[old_sel]
+            else:
+                d["selected"]=_pick_real_node(d["nodes"])
+            if len(d["nodes"])<2:
+                d["automatic"]=False
+                d["autoFast"]=False
+            if not d["nodes"] and d["default"]=="PROXY":
+                d["default"]="BLOCK"
+            for ch in d["channels"]:
+                ex=str(ch.get("exit",""))
+                if ex.startswith("N") and ex[1:].isdigit():
+                    idx=int(ex[1:])
+                    if idx in old_to_new:
+                        ch["exit"]=f"N{old_to_new[idx]}"
+                    else:
+                        ch["exit"]="PROXY"
+                        if not d["nodes"]: ch["enabled"]=False
+                elif not d["nodes"] and ex not in ("DIRECT","BLOCK"):
+                    ch["enabled"]=False
+            reindexed=[]
+            for raw_ln in d.get("lines","").splitlines():
+                stripped=raw_ln.strip()
+                prefix=""
+                body=stripped
+                if stripped.startswith("#"):
+                    prefix="# "
+                    body=stripped[1:].strip()
+                parts=body.split()
+                if len(parts)==2 and filters.is_node_action(parts[0].upper()):
+                    idx=int(parts[0][1:])
+                    if idx in old_to_new:
+                        reindexed.append(f"{prefix}N{old_to_new[idx]} {parts[1]}")
+                    else:
+                        reindexed.append(f"{prefix}PROXY {parts[1]}")
+                else:
+                    reindexed.append(raw_ln)
+            d["lines"]="\n".join(reindexed)
+            act_src=next((s for s in d.get("sources",[]) if s.get("id")==d.get("activeSource")),None)
+            if act_src is not None:
+                act_src["nodes"]=list(d["nodes"])
+                act_src["names"]=[x["name"] for x in d["nodes"]]
+            self.clear_probes()
+            self.node_stats.clear()
+            await self.commit(d, reload=bool(self.core and self.mode!="follow"), skip_snapshot=True)
+            parts=[]
+            if dup_n: parts.append(f"重复 {dup_n}")
+            if fail_n: parts.append(f"超时 {fail_n}")
+            if info_n: parts.append(f"提示 {info_n}")
+            self.log(f"已整理节点：清理 {len(drop)} 个（{' / '.join(parts)}），剩余 {len(d['nodes'])} 个（已自动创建快照）")
             return
         if op=="remove":
             i=msg["i"]
@@ -2180,6 +2639,86 @@ class Service:
         await self.commit(d)
         self.log("已保存"+("，跟随系统时沿用上游规则" if self.mode=="follow" else ""))
 
+    def _build_scene_plan(self, cur, sid):
+        d=copy.deepcopy(cur)
+        has_nodes=bool(d.get("nodes"))
+        multi=len(d.get("nodes",[]))>=2
+        ai_ok=any(map(filters.ai_eligible,self.policy_nodes(d)))
+        changes=[]
+        def track(field, before, after):
+            if before!=after:
+                changes.append({"field":field,"from":before,"to":after})
+        def apply_preset(pkey):
+            tpl=diagnose.RULE_PRESETS.get(pkey)
+            if not tpl: return
+            new_def=tpl["default"] if (tpl["default"]!="PROXY" or has_nodes) else "DIRECT"
+            new_lines=tpl["lines"]
+            track("default", d["default"], new_def)
+            if d["lines"]!=new_lines:
+                old_c=len([x for x in d["lines"].splitlines() if x.strip() and not x.strip().startswith("#")])
+                new_c=len([x for x in new_lines.splitlines() if x.strip() and not x.strip().startswith("#")])
+                changes.append({"field":"rules","from":f"{old_c} rules","to":f"{new_c} rules ({pkey})"})
+            d["default"]=new_def
+            d["lines"]=new_lines
+        def set_flag(key, val):
+            val=bool(val)
+            track(key, bool(d.get(key)), val)
+            d[key]=val
+        if sid=="daily":
+            apply_preset("cn_smart")
+            set_flag("auto", True)
+            set_flag("automatic", multi)
+            set_flag("autoFast", False)
+            set_flag("fallback", True)
+        elif sid=="dev":
+            apply_preset("cn_smart")
+            set_flag("auto", True)
+            set_flag("automatic", multi)
+            set_flag("fallback", True)
+            if ai_ok:
+                ch=next((c for c in d.get("channels",[]) if c.get("id")=="ai"),None)
+                if ch and (not ch.get("enabled") or ch.get("exit")!="REGION:AI"):
+                    changes.append({"field":"channel:ai","from":ch.get("exit","PROXY"),"to":"REGION:AI"})
+                    ch["enabled"]=True; ch["exit"]="REGION:AI"
+        elif sid=="ai":
+            apply_preset("ai_light")
+            set_flag("auto", True)
+            set_flag("automatic", multi)
+            set_flag("fallback", True)
+            if ai_ok:
+                ch=next((c for c in d.get("channels",[]) if c.get("id")=="ai"),None)
+                if ch and (not ch.get("enabled") or ch.get("exit")!="REGION:AI"):
+                    changes.append({"field":"channel:ai","from":ch.get("exit","PROXY"),"to":"REGION:AI"})
+                    ch["enabled"]=True; ch["exit"]="REGION:AI"
+        elif sid=="game":
+            apply_preset("cn_smart")
+            merged=inherit.normalize_bypass_list(list(d.get("bypass",[]))+list(inherit.GAME_CN_BYPASS))
+            if len(merged)!=len(d.get("bypass",[])):
+                changes.append({"field":"bypass","from":len(d.get("bypass",[])),"to":len(merged)})
+                d["bypass"]=merged
+            set_flag("auto", True)
+            set_flag("automatic", multi)
+            set_flag("autoFast", multi)
+            set_flag("fallback", True)
+        elif sid=="media":
+            apply_preset("cn_smart")
+            set_flag("auto", True)
+            set_flag("automatic", multi)
+            set_flag("fallback", True)
+            ch=next((c for c in d.get("channels",[]) if c.get("id")=="media"),None)
+            if ch and has_nodes and not ch.get("enabled"):
+                changes.append({"field":"channel:media","from":"off","to":ch.get("exit","PROXY")})
+                ch["enabled"]=True
+        elif sid=="eco":
+            set_flag("auto", False)
+            set_flag("autoFast", False)
+            set_flag("fallback", True)
+            if not self.appearance.get("reduceMotion"):
+                changes.append({"field":"reduceMotion","from":False,"to":True})
+        track("scene", d.get("activeScene") or "custom", sid)
+        d["activeScene"]=sid
+        return d,changes
+
     def renew_details(self,msg):
         # A visible connections view renews its lease every 10 s. Other tabs
         # cannot revoke it and abandoned views automatically expire.
@@ -2283,9 +2822,13 @@ class Service:
     def refresh_due(self, now=None):
         clock = time.time() if now is None else now
         due = []
-        for i,s in enumerate(self.data.get("sources",[])):
-            if s.get("auto") and clock-s["updated"]>=21600:
-                due.append(dict(cmd="refresh",i=i))
+        sub_adv = b.normalize_advanced(self.data.get("advanced")).get("subscription", {})
+        interval_h = int(sub_adv.get("refreshHours", 6)) if sub_adv.get("enabled") else 6
+        if interval_h > 0:
+            interval_s = interval_h * 3600
+            for i,s in enumerate(self.data.get("sources",[])):
+                if s.get("auto") and clock-s["updated"]>=interval_s:
+                    due.append(dict(cmd="refresh",i=i))
         for rs in self.data.get("ruleSources",[]):
             if rs.get("enabled") and rs.get("auto") and clock-int(rs.get("updated",0))>=86400:
                 due.append(dict(cmd="ruleSource",action="refresh",id=rs["id"]))
@@ -2403,7 +2946,7 @@ class Service:
         if silent_boot:
             self.next_test=max(self.next_test, time.monotonic()+8)
         resume=os.environ.pop("HARBORWING_RESUME_MODE","").strip().lower()
-        if resume in ("system","local","tun") and not self.core and not b.BACKUP.exists():
+        if resume in ("system","local","follow","tun") and not self.core and not b.BACKUP.exists():
             # Seamless handoff from an older HarborWing instance: wait briefly for its port to drain.
             target=int(self.data.get("port") or 7890)
             for _ in range(16):
@@ -2479,6 +3022,22 @@ class Service:
                 g=self.guard
                 if g and now>=g.next_at and (not self.guard_task or self.guard_task.done()):
                     self.guard_task=aio.create_task(self.probe(g))
+                # Expire temporary operations cleanly without extra background timers.
+                if self.temp_pause and self.temp_pause["until"] and now>=self.temp_pause["until"]:
+                    tp=self.temp_pause
+                    self.temp_pause=None
+                    if tp.get("resumeMode") and not self.core:
+                        self.log("临时暂停已到期，正在自动恢复转发")
+                        self.task(self.execute(dict(cmd="start",mode=tp["resumeMode"])))
+                    else:
+                        self.state()
+                if self.temp_rules and any(r["until"] and now>=r["until"] for r in self.temp_rules):
+                    self.temp_rules=self._active_temp_rules()
+                    self.log("部分临时分流规则已到期移除")
+                    self.task(self.execute(dict(cmd="cancelTempRule",id="")))
+                if self.temp_node and self.temp_node["until"] and now>=self.temp_node["until"]:
+                    self.log("临时切节点已到期，正在自动切回原节点")
+                    self.task(self.execute(dict(cmd="cancelTempNode")))
             if core and self.core is core and not self.busy:
                 try:
                     sample=await aio.to_thread(processes.describe,core,self.port,self.names,

@@ -10,8 +10,8 @@ GROUP="HarborWing"
 
 
 class NodeStats:
-    """Rolling per-node probe history (last 10 probes) for stability-weighted scoring."""
-    def __init__(self, window=10):
+    """Rolling per-node probe history (last 16 probes) for stability-weighted scoring."""
+    def __init__(self, window=16):
         self.window=window
         self.samples={}
 
@@ -32,7 +32,8 @@ class NodeStats:
         loss=round((total-ok)*100/total)
         avg=round(sum(delays)/len(delays)) if delays else None
         jitter=round(sum(abs(ms-avg) for ms in delays)/len(delays)) if delays else 0
-        return dict(ok=ok,total=total,loss=loss,avg=avg,jitter=jitter)
+        history=[int(d) if (flag and d is not None) else -1 for flag,d in buf]
+        return dict(ok=ok,total=total,loss=loss,avg=avg,jitter=jitter,history=history)
 
     def snapshot(self):
         return {str(i):s for i in sorted(self.samples) if (s:=self.summary(i))}
@@ -78,11 +79,14 @@ def select(core,index):
     if core.call("proxies/"+GROUP)["now"]!=f"N{index}": raise RuntimeError("节点切换未获确认")
 
 class Guard:
-    def __init__(self,core,active,count,target,stats=None,auto_fast=False,eligible=None):
+    def __init__(self,core,active,count,target,stats=None,auto_fast=False,eligible=None,fail_threshold=2,cooldown_sec=90,auto_fast_delta=35):
         self.core,self.active,self.count,self.target=core,active,count,target
         self.stats=stats if stats is not None else NodeStats()
         self.auto_fast=bool(auto_fast)
         self.eligible=set(eligible) if eligible is not None else None
+        self.fail_threshold=max(1,min(5,int(fail_threshold)))
+        self.cooldown_sec=max(30,min(300,int(cooldown_sec)))
+        self.auto_fast_delta=max(10,min(200,int(auto_fast_delta)))
         self.failed=0
         self.next_at=0
         self.next_fast=time.monotonic()+300
@@ -125,15 +129,15 @@ class Guard:
                     self.next_fast=now+300
                     cur_score=self.stats.score(self.active,d)
                     best=await self._scan_best(self.active)
-                    if best and best[0]+35<cur_score:
+                    if best and best[0]+self.auto_fast_delta<cur_score:
                         _,delay,candidate=best
                         await aio.to_thread(select,self.core,candidate)
                         self.active=candidate
-                        self.cooldown=time.monotonic()+90
+                        self.cooldown=time.monotonic()+self.cooldown_sec
                         return f"自动优选节点 · {delay} ms · 仅影响新连接"
                 return f"当前节点健康 · {d} ms"
             self.failed+=1
-            if self.failed<2: return "首次探测失败 · 30 秒后复查"
+            if self.failed<self.fail_threshold: return "首次探测失败 · 30 秒后复查"
             if now<self.cooldown: return "切换冷却中 · 等待复查"
             # Probe small batches to avoid a request burst for large subscriptions.
             others=self._candidates(self.active)
@@ -149,7 +153,7 @@ class Guard:
                     await aio.to_thread(select,self.core,candidate)
                     self.active=candidate
                     self.failed=0
-                    self.cooldown=time.monotonic()+90
+                    self.cooldown=time.monotonic()+self.cooldown_sec
                     return f"故障切换成功 · {delay} ms · 仅影响新连接"
             return "全部节点探测失败 · 保留原出口"
         finally:
