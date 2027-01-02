@@ -242,6 +242,7 @@ impl Core {
             Some("connections") => respond(stats.snapshot(msg["details"] == true)),
             Some("sample") => respond(stats.collect(true, true)),
             Some("usage") => respond(json!(stats.usage())),
+            Some("incidents") if msg["grouped"] == true => respond(stats.grouped_incidents_json()),
             Some("incidents") => respond(stats.incidents_json()),
             Some("metrics") => respond(self.metrics()),
             Some("disable_tun") => {

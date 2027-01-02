@@ -478,8 +478,11 @@ fn cn_domain_set() -> &'static HashSet<String> {
             "ksapisrv.com", "kwaicdn.com", "kwaizt.com",
             "icbc.com.cn", "ccb.com", "cmbchina.com", "boc.cn", "abchina.com", "bankcomm.com",
             "10086.cn", "189.cn", "10010.com", "cctv.com", "xinhuanet.com", "people.com.cn",
-            // OS connectivity checks, Windows Update & Apple CN CDN (prevents false offline icons & slow updates)
+            // OS connectivity checks, Windows Update, M365/Edge/Steam & Apple CN-edge CDNs (direct-first, auto-rescued via proxy if blocked)
             "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "delivery.mp.microsoft.com",
+            "microsoftonline.com", "msftauth.net", "msauth.net", "cloud.microsoft", "msedge.net",
+            "officecdn.microsoft.com", "steamcontent.com", "steamstatic.com", "steamserver.net",
+            "dl.steam.clngaa.com", "st.dl.eccdnx.com", "st.dl.bscstorage.net",
             "icloud.com.cn", "apple-cloudkit.cn", "cdn-apple.com", "mzstatic.com", "aaplimg.com",
             // Major Mainland China CDNs & cloud edge networks
             "kunluncan.com", "kunlunar.com", "kunlunsl.com", "alikunlun.com",
@@ -695,6 +698,29 @@ pub fn match_geosite(tag: GeoSiteTag, host: &str) -> bool {
     }
 }
 
+fn direct_first_cdn_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        [
+            "microsoftonline.com", "msftauth.net", "msauth.net", "cloud.microsoft",
+            "msedge.net", "office.com", "office365.com", "officecdn.microsoft.com",
+            "live.com", "outlook.com", "windowsupdate.com", "delivery.mp.microsoft.com",
+            "msftconnecttest.com", "msftncsi.com",
+            "cdn-apple.com", "mzstatic.com", "aaplimg.com", "icloud.com.cn", "apple-cloudkit.cn",
+            "steamcontent.com", "steamstatic.com", "steamserver.net",
+            "dl.steam.clngaa.com", "st.dl.eccdnx.com", "st.dl.bscstorage.net",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+/// High-bandwidth global services with nearby CN edge nodes that should try DIRECT first
+/// to save proxy bandwidth, and transparently rescue via proxy if direct fails or resets.
+pub fn is_direct_first_cdn(host: &str) -> bool {
+    matches_suffix_set(host, direct_first_cdn_set())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,6 +776,12 @@ mod tests {
         assert!(!match_geosite(GeoSiteTag::Gfw, "www.baidu.com"));
         assert!(match_geosite(GeoSiteTag::Proxy, "github.com"));
         assert!(!match_geosite(GeoSiteTag::Proxy, "www.baidu.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "login.microsoftonline.com"));
+        assert!(match_geosite(GeoSiteTag::Cn, "cr.m365copilotapp.svc.cloud.microsoft"));
+        assert!(is_direct_first_cdn("login.microsoftonline.com"));
+        assert!(is_direct_first_cdn("cr.m365copilotapp.svc.cloud.microsoft"));
+        assert!(!is_direct_first_cdn("copilot.microsoft.com"));
+        assert!(!is_direct_first_cdn("www.douyin.com"));
     }
 
     #[test]

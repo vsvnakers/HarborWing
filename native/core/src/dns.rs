@@ -31,6 +31,8 @@ use tokio::{
 const SYSTEM_TTL: u32 = 30;
 const MAX_TTL: u32 = 3600;
 const NEG_TTL: u32 = 5;
+const SERVFAIL_WINDOW: Duration = Duration::from_millis(250);
+const SERVFAIL_SLOTS: usize = 128;
 const MAX_LEASES: usize = 16_384;
 const MAX_CACHE: usize = 4_096;
 
@@ -99,9 +101,29 @@ struct Pool {
     generation: u64,
     wire_cache: HashMap<WireKey, WireCacheEntry>,
     expiry: BTreeMap<(Instant, u64), WireKey>,
+    failures: Vec<Option<(Instant, Vec<u8>)>>,
 }
 
 impl Pool {
+    fn failure_slot(&self, question: &[u8]) -> usize {
+        use std::hash::BuildHasher;
+        self.wire_cache.hasher().hash_one(question) as usize % SERVFAIL_SLOTS
+    }
+
+    fn recently_failed(&self, question: &[u8]) -> bool {
+        !self.failures.is_empty() && self.failures[self.failure_slot(question)]
+            .as_ref().is_some_and(|(until, key)| key == question && Instant::now() < *until)
+    }
+
+    fn remember_failure(&mut self, generation: u64, question: &[u8]) {
+        if self.generation != generation || question.len() > 269 {
+            return;
+        }
+        let slot = self.failure_slot(question);
+        self.failures.resize_with(SERVFAIL_SLOTS, || None);
+        self.failures[slot] = Some((Instant::now() + SERVFAIL_WINDOW, question.to_vec()));
+    }
+
     fn cache_packet(&mut self, key: WireKey, packet: bytes::Bytes, expires: Instant, address_ttl: Option<usize>) {
         // One index entry per live key. Evict the first expiry, including stale
         // entries, without scanning every cached response while holding a write lock.
@@ -459,6 +481,7 @@ impl Resolver {
         pool.generation = pool.generation.wrapping_add(1);
         pool.wire_cache.clear();
         pool.expiry.clear();
+        pool.failures.clear();
         self.doh_pool.slots.lock().unwrap().clear();
     }
 
@@ -470,11 +493,18 @@ impl Resolver {
         Ok((ips, ttl))
     }
 
-    fn cached_reply(&self, key: &WireKey, tx_id: [u8; 2]) -> io::Result<Option<Vec<u8>>> {
+    fn cached_reply(&self, key: &WireKey, tx_id: [u8; 2], question: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let (packet, remaining) = {
             let p = self.pool.read().unwrap();
             let now = Instant::now();
             let Some(entry) = p.wire_cache.get(key).filter(|e| e.expires > now) else {
+                if key.2 != p.generation {
+                    return Ok(None);
+                }
+                if p.recently_failed(question) {
+                    self.hits.fetch_add(1, Relaxed);
+                    return Err(bad());
+                }
                 return Ok(None);
             };
             (entry.packet.clone(), (entry.expires - now).as_secs() as u32)
@@ -511,10 +541,14 @@ impl Resolver {
     }
 
     async fn exchange_wire(&self, host: &str, qtype: u16, raw_query: &[u8]) -> io::Result<Vec<u8>> {
-        let key = (host.to_owned(), qtype, self.pool.read().unwrap().generation);
+        // Match the entire question, including flags and options, except the
+        // transaction ID. A hit follows the original failure handling path.
+        let question = &raw_query[2..];
+        let generation = self.pool.read().unwrap().generation;
+        let key = (host.to_owned(), qtype, generation);
         let tx_id = [raw_query[0], raw_query[1]];
         {
-            if let Some(reply) = self.cached_reply(&key, tx_id)? {
+            if let Some(reply) = self.cached_reply(&key, tx_id, question)? {
                 return Ok(reply);
             }
             // Singleflight: coalesce concurrent identical upstream queries.
@@ -547,7 +581,7 @@ impl Resolver {
             }
             let _flight = Flight(self, key.clone());
             // Another leader may have finished between the miss and registration.
-            if let Some(reply) = self.cached_reply(&key, tx_id)? {
+            if let Some(reply) = self.cached_reply(&key, tx_id, question)? {
                 if let Some(tx) = sender {
                     tx.send_replace(Some(bytes::Bytes::copy_from_slice(&reply)));
                 }
@@ -556,7 +590,12 @@ impl Resolver {
             self.misses.fetch_add(1, Relaxed);
             let result = self.race_upstreams(raw_query).await;
             let resp = match result {
-                Ok(r) => r,
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    self.pool.write().unwrap().remember_failure(key.2, question);
+                    self.upstream_errors.fetch_add(1, Relaxed);
+                    return Err(bad());
+                }
                 Err(e) => {
                     self.upstream_errors.fetch_add(1, Relaxed);
                     return Err(e);
@@ -596,7 +635,9 @@ impl Resolver {
         }
     }
 
-    async fn race_upstreams(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+    // Only unanimous, validated SERVFAIL answers can suppress another race.
+    // Transport errors, timeouts and malformed replies remain uncached.
+    async fn race_upstreams(&self, query: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let wire: Vec<Upstream> = self
             .upstreams
             .iter()
@@ -610,6 +651,8 @@ impl Resolver {
         let expected = request.questions.first().ok_or_else(bad)?;
         let mut set = JoinSet::new();
         let iface = self.outbound_if.load(Relaxed);
+        let total = wire.len();
+        let mut failures = 0;
         for up in wire {
             let q = query.to_vec();
             let doh_pool = self.doh_pool.clone();
@@ -631,10 +674,15 @@ impl Resolver {
                                     .qname
                                     .to_string()
                                     .eq_ignore_ascii_case(&expected.qname.to_string())
-                                && parsed.rcode() != RCODE::ServerFailure
                             {
+                                if parsed.rcode() == RCODE::ServerFailure {
+                                    if !parsed.has_flags(PacketFlag::TRUNCATION) {
+                                        failures += 1;
+                                    }
+                                    continue;
+                                }
                                 set.abort_all();
-                                return Ok(pkt);
+                                return Ok(Some(pkt));
                             }
                         }
                     }
@@ -643,7 +691,7 @@ impl Resolver {
                 Err(_) => {}
             }
         }
-        Err(last)
+        if failures == total && total == self.upstreams.len() { Ok(None) } else { Err(last) }
     }
 }
 
@@ -1163,6 +1211,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transient_failure_slots_are_bounded_expire_and_retire_with_the_network() {
+        let mut pool = Pool::default();
+        for i in 0..2048u16 {
+            pool.remember_failure(0, &i.to_be_bytes());
+        }
+        assert_eq!(pool.failures.len(), SERVFAIL_SLOTS);
+        let key = b"query";
+        pool.remember_failure(0, key);
+        assert!(pool.recently_failed(key));
+        let slot = pool.failure_slot(key);
+        pool.failures[slot].as_mut().unwrap().0 = Instant::now();
+        assert!(!pool.recently_failed(key));
+        pool.generation += 1;
+        pool.remember_failure(0, key);
+        assert!(!pool.recently_failed(key));
+    }
+
+    #[tokio::test]
+    async fn only_matching_servfail_replies_delay_a_new_query() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c = Config::read(&json!({
+            "proxies": [], "rules": ["MATCH,DIRECT"],
+            "dns": {"enable":true,"nameserver":[upstream.local_addr().unwrap().to_string()]}
+        })).unwrap();
+        let server = tokio::spawn(async move {
+            let mut packet = [0; 512];
+            for (id, code) in [(1, 2), (3, 2), (4, 0)] {
+                let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+                assert_eq!(packet[1], id);
+                packet[2] = 0x81;
+                packet[3] = 0x80 | code;
+                upstream.send_to(&packet[..len], peer).await.unwrap();
+            }
+        });
+        let mut query = *b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04host\x04test\0\0\x01\0\x01";
+        for id in 1..=4 {
+            query[1] = id;
+            if id == 3 { query[24] = 28; }
+            if id == 4 { c.network_changed(); }
+            let response = c.dns.exchange_wire("host.test", query[24] as u16, &query).await;
+            assert_eq!(response.is_ok(), id == 4);
+        }
+        server.await.unwrap();
+        assert_eq!(c.dns.misses.load(Relaxed), 3);
+        assert_eq!(c.dns.upstream_errors.load(Relaxed), 2);
+    }
+
+    #[test]
     fn wire_expiry_index_stays_bounded_when_keys_refresh() {
         let mut pool = Pool::default();
         let now = Instant::now();
@@ -1193,12 +1289,12 @@ mod tests {
         c.dns.pool.write().unwrap().cache_packet(
             key.clone(), raw, Instant::now() + Duration::from_secs(15), None,
         );
-        let reply = c.dns.cached_reply(&key, [0x12, 0x34]).unwrap().unwrap();
+        let reply = c.dns.cached_reply(&key, [0x12, 0x34], &[]).unwrap().unwrap();
         let parsed = Packet::parse(&reply).unwrap();
         assert_eq!(parsed.id(), 0x1234);
         assert!(parsed.answers[0].ttl <= 15);
         c.dns.clear_cache();
-        assert!(c.dns.cached_reply(&key, [0, 0]).unwrap().is_none());
+        assert!(c.dns.cached_reply(&key, [0, 0], &[]).unwrap().is_none());
         assert!(c.dns.pool.read().unwrap().expiry.is_empty());
     }
 

@@ -260,7 +260,9 @@ async fn connect_local(addr: SocketAddr) -> io::Result<TcpStream> {
     // blocking lane. A cancelled caller can't release a still-running slot.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let Ok(slot) = SLOTS.try_acquire() else {
-        let stream = TcpStream::connect(addr).await?;
+        // Bursts spill into the reactor. Give it the same single fresh
+        // socket on a local port collision, inside the caller's dial budget.
+        let stream = retry_async_port_collision(|| TcpStream::connect(addr)).await?;
         configure_tcp(&stream);
         return Ok(stream);
     };
@@ -284,6 +286,17 @@ async fn connect_local(addr: SocketAddr) -> io::Result<TcpStream> {
         Ok(stream)
     })
     .await?
+}
+
+#[cfg(any(windows, test))]
+async fn retry_async_port_collision<T, F>(mut dial: impl FnMut() -> F) -> io::Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
+    match dial().await {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => dial().await,
+        result => result,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -496,8 +509,7 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
         };
         s.write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n").as_bytes())
             .await?;
-        let response = protocol::header(&mut s).await?;
-        if !matches!(response_status(&response), Some(200..=299)) {
+        if !matches!(protocol::header(&mut s, response_status).await?, Some(200..=299)) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 TargetRejected,
@@ -519,7 +531,17 @@ pub async fn dial_node(c: &Config, d: &Endpoint, i: usize) -> io::Result<Pipe> {
         protocol::address(&mut s).await?;
         s.read_u16().await?;
     }
-    Ok(Box::new(s))
+    Ok(finish_handshake(s))
+}
+
+fn finish_handshake(reader: BufReader<Pipe>) -> Pipe {
+    // CONNECT and SOCKS replies may include the start of the tunnel payload.
+    // Retain the reader only when it owns bytes still owed to the client.
+    if reader.buffer().is_empty() {
+        reader.into_inner()
+    } else {
+        Box::new(reader)
+    }
 }
 
 // One retry ledger for dialing and the optional TLS first flight. Client
@@ -528,6 +550,7 @@ pub struct DialPlan {
     pub remaining: Duration,
     pub tried: Vec<usize>,
     pub current: Option<crate::route::Attempt>,
+    retry_after_target_failure: bool,
 }
 
 impl DialPlan {
@@ -536,6 +559,7 @@ impl DialPlan {
             remaining: Duration::from_millis(11900),
             tried: Vec::new(),
             current: None,
+            retry_after_target_failure: false,
         }
     }
 
@@ -547,7 +571,8 @@ impl DialPlan {
 
     pub fn target_failed(&mut self, c: &Config, d: &Endpoint) {
         if let Some(attempt) = self.current.take() {
-            c.failure(&d.host, &attempt, false);
+            c.failover.target_failure(d, &attempt);
+            self.retry_after_target_failure = true;
         }
     }
 
@@ -581,9 +606,15 @@ impl DialPlan {
             if self.remaining.is_zero() {
                 break;
             }
-            let Some(attempt) = c.failover.begin(idx, strict) else {
+            let Some(mut attempt) = c.failover.begin(idx, strict) else {
                 continue;
             };
+            if !udp && !strict && self.retry_after_target_failure
+                && !c.failover.allow_target_retry(d, &mut attempt)
+            {
+                continue;
+            }
+            self.retry_after_target_failure = false;
             if !self.tried.is_empty() {
                 c.failover.attempts.fetch_add(1, Relaxed);
             }
@@ -602,7 +633,7 @@ impl DialPlan {
             self.remaining = self.remaining.saturating_sub(elapsed);
             match result {
                 Ok(pipe) => {
-                    c.failover.observe(&attempt, elapsed, true);
+                    c.failover.observe(&attempt, elapsed);
                     if first_dial && self.tried.len() > 1 {
                         c.failover.recovered.fetch_add(1, Relaxed);
                     }
@@ -618,10 +649,12 @@ impl DialPlan {
                         Interrupted | WouldBlock | AddrInUse | AddrNotAvailable | OutOfMemory
                     ) {
                         let node_fault = !err.get_ref().is_some_and(|e| e.is::<TargetRejected>());
-                        if node_fault {
-                            c.failover.observe(&attempt, elapsed, false);
+                        if !udp && !node_fault {
+                            c.failover.target_failure(d, &attempt);
+                            self.retry_after_target_failure = true;
+                        } else {
+                            c.failure(&d.host, &attempt, node_fault);
                         }
-                        c.failure(&d.host, &attempt, node_fault);
                     }
                     last = err;
                 }
@@ -639,6 +672,43 @@ impl std::fmt::Display for TargetRejected {
     }
 }
 impl std::error::Error for TargetRejected {}
+
+pub fn direct_rescue_allowed(c: &Config, d: &Endpoint, exit: Exit, rule: &str) -> bool {
+    exit == Exit::Direct
+        && c.fallback
+        && !c.nodes.is_empty()
+        && (rule == "MATCH" || crate::geo::is_direct_first_cdn(&d.host))
+        && crate::is_public_domain_host(&d.host)
+}
+
+pub async fn dial_resolved_for_rule(
+    c: &Config,
+    d: &Endpoint,
+    exit: Exit,
+    rule: &str,
+) -> io::Result<(Pipe, Exit, DialPlan)> {
+    if exit == Exit::Direct && direct_rescue_allowed(c, d, exit, rule) {
+        let mut plan = DialPlan::new();
+        let started = tokio::time::Instant::now();
+        let direct_budget = Duration::from_secs(4);
+        match tokio::time::timeout(direct_budget, tcp_if(d, c.port, c.outbound_if.load(Relaxed))).await {
+            Ok(Ok(p)) => {
+                plan.remaining = plan.remaining.saturating_sub(started.elapsed());
+                return Ok((p, Exit::Direct, plan));
+            }
+            _ => {
+                plan.remaining = plan.remaining.saturating_sub(started.elapsed());
+                c.failover.attempts.fetch_add(1, Relaxed);
+                let (pipe, idx) = plan
+                    .next(c, d, Exit::Node(c.active_index()), false, |i| dial_node(c, d, i))
+                    .await?;
+                c.failover.recovered.fetch_add(1, Relaxed);
+                return Ok((pipe, Exit::Node(idx), plan));
+            }
+        }
+    }
+    dial_resolved(c, d, exit).await
+}
 
 pub async fn dial_resolved(
     c: &Config,
@@ -686,13 +756,38 @@ pub async fn probe(c: &Config, i: usize, url: &str) -> Result<(), String> {
     )
     .await
     .map_err(|_| "response")?;
-    let header = protocol::header(&mut s).await.map_err(|_| "response")?;
-    let code = response_status(&header).ok_or("response")?;
+    let code = protocol::header(&mut s, response_status).await.map_err(|_| "response")?
+        .ok_or("response")?;
     if !(200..=299).contains(&code) {
         return Err(format!("http_{code}"));
     }
     c.failover.success(&d.host, &attempt);
     Ok(())
+}
+
+#[tokio::test]
+async fn tunnel_handoff_releases_empty_reader_and_preserves_read_ahead() {
+    for prefix in [&b""[..], &b"first"[..]] {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let inner: Pipe = Box::new(stream);
+        let original = std::ptr::from_ref(&*inner).cast::<()>() as usize;
+        let mut reader = BufReader::new(inner);
+        peer.write_all(&[b"ok".as_slice(), prefix].concat()).await.unwrap();
+        let mut reply = [0; 2];
+        reader.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reader.buffer(), prefix);
+        let mut tunnel = finish_handshake(reader);
+        assert_eq!(std::ptr::from_ref(&*tunnel).cast::<()>() as usize == original, prefix.is_empty());
+        peer.write_all(b"next").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut result = Vec::new();
+        tunnel.read_to_end(&mut result).await.unwrap();
+        assert_eq!(result, [prefix, b"next"].concat());
+        tunnel.write_all(b"ack").await.unwrap();
+        let mut ack = [0; 3];
+        peer.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"ack");
+    }
 }
 
 #[test]
@@ -712,6 +807,79 @@ fn port_collision_retry_is_bounded_and_preserves_refusals() {
         assert_eq!(error.kind(), kind);
         assert_eq!(calls, expected);
     }
+}
+
+#[tokio::test]
+async fn reactor_retries_only_one_port_collision() {
+    use io::ErrorKind::{AddrInUse, ConnectionRefused, TimedOut};
+    for (first, second, count) in [
+        (AddrInUse, Ok(7), 2),
+        (AddrInUse, Err(AddrInUse), 2),
+        (AddrInUse, Err(ConnectionRefused), 2),
+        (ConnectionRefused, Ok(7), 1),
+        (TimedOut, Ok(7), 1),
+    ] {
+        let mut calls = 0;
+        let result = retry_async_port_collision(|| {
+            calls += 1;
+            let reply = if calls == 1 { Err(first) } else { second };
+            std::future::ready(reply.map_err(io::Error::from))
+        }).await;
+        assert_eq!(calls, count);
+        assert_eq!(result.map_err(|e| e.kind()), if count == 1 { Err(first) } else { second });
+    }
+}
+
+#[tokio::test]
+async fn target_backoff_preserves_first_dials_pins_and_healthy_alternates() {
+    use std::cell::Cell;
+    let c = Config::read(&serde_json::json!({
+        "fallback": true, "rules": ["MATCH,N0"],
+        "proxies": [
+            {"name":"N0","type":"http","server":"127.0.0.1","port":1234},
+            {"name":"N1","type":"http","server":"127.0.0.1","port":1235}
+        ]
+    })).unwrap();
+    let d = Endpoint::new("blocked.test", 443).unwrap();
+    let calls = Cell::new(0);
+    let reject = |_| {
+        calls.set(calls.get() + 1);
+        std::future::ready(Err::<(), _>(io::Error::new(io::ErrorKind::ConnectionRefused, TargetRejected)))
+    };
+    for _ in 0..2 {
+        let mut plan = DialPlan::new();
+        assert!(plan.next(&c, &d, Exit::Node(0), false, reject).await.is_err());
+        assert_eq!(plan.tried.len(), 2);
+        tokio::task::yield_now().await;
+    }
+    let mut plan = DialPlan::new();
+    assert!(plan.next(&c, &d, Exit::Node(0), false, reject).await.is_err());
+    assert_eq!(plan.tried.len(), 1);
+    assert_eq!(calls.get(), 5);
+    assert_eq!(c.failover.open_count(), 0);
+    let mut pin = DialPlan::new();
+    assert!(pin.next(&c, &d, Exit::Pinned(1), false, reject).await.is_err());
+    assert_eq!(pin.tried, [1]);
+    for other in [Endpoint::new("other.test", 443).unwrap(), Endpoint::new(&d.host, 80).unwrap()] {
+        let mut plan = DialPlan::new();
+        let seen = Cell::new(0);
+        let result = plan.next(&c, &other, Exit::Node(0), false, |_| {
+            let n = seen.get();
+            seen.set(n + 1);
+            std::future::ready(if n == 0 {
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, TargetRejected))
+            } else {
+                Ok(())
+            })
+        }).await;
+        assert!(result.is_ok());
+        assert_eq!(seen.get(), 2);
+        plan.delivered(&c, &other);
+    }
+    c.network_changed();
+    let mut next = DialPlan::new();
+    assert!(next.next(&c, &d, Exit::Node(0), false, reject).await.is_err());
+    assert_eq!(next.tried.len(), 2);
 }
 
 #[test]

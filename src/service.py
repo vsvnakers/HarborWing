@@ -168,6 +168,7 @@ class Service:
         self.history=traffic_history.History(b.HOME,b.RUST_ONLY)
         self.usage_session=None
         self.detail_views={}
+        self.clinic_views={}
         self.node_stats=health.NodeStats()
         self.next_test=self.next_follow=self.next_refresh=0
         self.next_geo_sync=0
@@ -1121,14 +1122,7 @@ class Service:
             self.send(dict(event="clinic",revision=self.route_revision,**report))
             return
         if op=="incidents":
-            rows=[]
-            if isinstance(self.core,cores.RustCore):
-                try:
-                    raw=await self.core.incidents()
-                    rows=clinic.format_incidents((raw or {}).get("incidents",()),self.names,self.language)
-                except Exception:
-                    rows=[]
-            self.send(dict(event="incidents",rows=rows))
+            self.send(await self.fetch_incidents(msg))
             return
         if op=="appHost":
             act=str(msg.get("action",""))
@@ -2055,9 +2049,42 @@ class Service:
         finally:
             self.checking_service=False
 
+    def renew_clinic(self,msg):
+        view=msg.get("view")
+        if msg.get("active") is True and isinstance(view,str) and 0<len(view)<=64:
+            now=time.monotonic()
+            self.clinic_views={k:v for k,v in self.clinic_views.items() if v>now}
+            if view in self.clinic_views or len(self.clinic_views)<64:
+                self.clinic_views[view]=now+15
+
+    async def fetch_incidents(self,msg=None):
+        grouped=True if not isinstance(msg,dict) else bool(msg.get("grouped",True))
+        rows=[]
+        kernel_grouped=False
+        core=self.core
+        if isinstance(core,cores.RustCore):
+            try:
+                raw=await core.incidents(grouped=grouped)
+                raw_list=(raw or {}).get("incidents",())
+                kernel_grouped=any(isinstance(r,dict) and ("count" in r or "firstTs" in r) for r in raw_list)
+                rows=clinic.format_incidents(raw_list,self.names,self.language,grouped=grouped)
+            except Exception:
+                rows=[]
+        return dict(event="incidents",rows=rows,grouped=grouped,kernelGrouped=kernel_grouped,capacity=clinic.INCIDENT_GROUP_CAPACITY)
+
     async def execute(self,msg):
         if msg.get("cmd")=="serviceCheck":
             self.send(await self.service_check(msg.get("service")))
+            return
+        if msg.get("cmd")=="incidents":
+            self.send(await self.fetch_incidents(msg))
+            return
+        if msg.get("cmd")=="clinicActive":
+            self.renew_clinic(msg)
+            return
+        if msg.get("cmd")=="clinicIdle":
+            if isinstance(msg.get("view"),str):
+                self.clinic_views.pop(msg["view"],None)
             return
         if msg.get("cmd")=="trafficLive":
             self.renew_details(msg)
@@ -2249,14 +2276,19 @@ class Service:
                         sample["native"]={k:metrics[k] for k in ("activeTcp","activeUdp","udpDrops","failedDials","rejected")}
                         sample["native"]["dialErrors"]=metrics.get("dialErrors",{})
                         sample["native"]["recovered"]=metrics.get("fallbackRecovered",0)
+                        sample["native"]["suppressedTargetRetries"]=metrics.get("suppressedTargetRetries",0)
                         sample["native"].update({k:metrics.get(k,0) for k in
                             ("addressRecovered","addressRefresh","addressV4","addressV6","largeRelays")})
                         sample["native"].update({k:metrics["dns"][k] for k in ("hits","misses","activeLeases","upstreamErrors")})
-                        try:
-                            inc=await core.incidents()
-                            sample["incidents"]=clinic.format_incidents((inc or {}).get("incidents",()),self.names,self.language)
-                        except Exception:
-                            sample["incidents"]=[]
+                        if time.monotonic()<max(self.clinic_views.values(),default=0):
+                            try:
+                                inc=await core.incidents(grouped=True)
+                                raw_list=(inc or {}).get("incidents",())
+                                sample["incidents"]=clinic.format_incidents(raw_list,self.names,self.language,grouped=True)
+                                sample["incidentsGrouped"]=True
+                                sample["incidentsCapacity"]=clinic.INCIDENT_GROUP_CAPACITY
+                            except Exception:
+                                sample["incidents"]=[]
                     if self.core is core: self.send(dict(event="stats",at=time.time(),**sample))
                     self.retries=0
                 except Exception:

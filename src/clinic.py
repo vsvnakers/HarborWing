@@ -634,7 +634,8 @@ async def _diagnose_url(svc, raw_target):
 
 _REASON_LABELS = {
     "reset": "连接被重置（ERR_CONNECTION_RESET）",
-    "direct_reset": "直连握手被重置（疑似 GFW / 策略阻断）",
+    "direct_reset": "直连握手被重置（疑似链路或策略阻断）",
+    "direct_failed": "直连建连失败（已尝试代理兜底）",
     "timeout": "连接或握手超时",
     "direct_timeout": "直连超时",
     "refused": "目标端口拒绝连接",
@@ -645,27 +646,187 @@ _REASON_LABELS = {
     "other": "连接异常中断",
 }
 
+_ERROR_CODES = {
+    "reset": "ERR_CONNECTION_RESET",
+    "direct_reset": "ERR_CONNECTION_RESET",
+    "direct_failed": "ERR_CONNECTION_FAILED",
+    "timeout": "ERR_CONNECTION_TIMED_OUT",
+    "direct_timeout": "ERR_CONNECTION_TIMED_OUT",
+    "refused": "ERR_CONNECTION_REFUSED",
+    "unreachable": "ERR_NETWORK_UNREACHABLE",
+    "resolution": "ERR_NAME_NOT_RESOLVED",
+    "protocol": "ERR_SSL_PROTOCOL_ERROR",
+    "denied": "ERR_ACCESS_DENIED",
+    "other": "ERR_CONNECTION_ABORTED",
+}
 
-def format_incidents(raw_rows, names, lang="zh"):
-    out = []
-    for row in raw_rows or ():
-        if not isinstance(row, dict):
-            continue
+_REASON_EXPLAINS_ZH = {
+    "reset": "连接在传输或握手过程中被中途关闭（ERR_CONNECTION_RESET），可能涉及目标服务、出口节点、当前网络环境或访问策略。",
+    "direct_reset": "直连握手被中途关闭（ERR_CONNECTION_RESET），可能是网络链路限制、访问策略或目标站点的连接中断。",
+    "direct_failed": "直连尝试未能在时限内建立连接，可能受本地网络或目标可达性影响。",
+    "timeout": "连接或握手在时限内未收到响应（ERR_CONNECTION_TIMED_OUT），可能是节点高延迟、链路抖动或目标服务响应过慢。",
+    "direct_timeout": "直连请求超时未响应（ERR_CONNECTION_TIMED_OUT），可能是直连链路拥塞或目标网络不可直接到达。",
+    "refused": "目标端口主动拒绝连接（ERR_CONNECTION_REFUSED），可能是目标服务未开放、临时维护或出口访问受限。",
+    "unreachable": "无法找到到达目标的可用网络路径（ERR_NETWORK_UNREACHABLE），可能涉及本地网络变动或上游路由异常。",
+    "resolution": "域名未能解析出有效 IP 地址（ERR_NAME_NOT_RESOLVED），可能涉及上游 DNS 异常、域名拼写或网络拦截。",
+    "protocol": "协议或 TLS 握手未能正常完成（ERR_SSL_PROTOCOL_ERROR），可能是节点协议配置不匹配或中间链路干扰。",
+    "denied": "当前出口节点拒绝转发或处于不可用状态（ERR_ACCESS_DENIED），建议检查节点配置或切换其他节点。",
+    "other": "连接在完成前意外中断，可能是瞬时网络抖动或上游连接关闭。",
+}
+
+_REASON_SUGGESTIONS_ZH = {
+    "reset": "可点击「深度排查」确认是目标服务、节点还是分流规则问题；若频繁出现可尝试切换出口节点。",
+    "direct_reset": "若已自动恢复可继续正常使用；若未恢复可点击「深度排查」，确认是否需要改走代理。",
+    "direct_failed": "若已由代理自动接管通常无需处理；如仍打不开请点击「深度排查」。",
+    "timeout": "建议观察是否偶发；若持续超时，可点击「深度排查」对比备用节点延迟。",
+    "direct_timeout": "建议点击「深度排查」，判断该地址是否更适合走代理出口。",
+    "refused": "若多个节点均出现拒绝连接，疑似目标服务本身异常或维护中，可稍后重试。",
+    "unreachable": "请先确认本地 Wi-Fi / 宽带正常，再点击「深度排查」定位具体环节。",
+    "resolution": "建议检查 DNS 设置或切换 DoH 上游，也可点击「深度排查」验证本地解析结果。",
+    "protocol": "建议切换其他节点对比，或检查订阅中该节点的协议与 TLS 参数。",
+    "denied": "建议刷新订阅并切换到其他健康节点。",
+    "other": "偶发中断通常刷新页面即可恢复；如持续出现请点击「深度排查」。",
+}
+
+INCIDENT_GROUP_WINDOW_SECS = 30
+INCIDENT_GROUP_CAPACITY = 48
+
+
+def _fallback_group_incidents(raw_rows):
+    """Fallback 30s-window grouping ONLY for legacy cores that omit count/firstTs."""
+    items = [r for r in (raw_rows or ()) if isinstance(r, dict)]
+    if not items:
+        return []
+    # Process oldest -> newest to match Rust core's firstTs + 30s window semantics.
+    ordered = list(reversed(items))
+    groups = []
+    for row in ordered:
+        ts = int(row.get("ts", 0))
+        key = (
+            str(row.get("host", "")),
+            int(row.get("port", 443)),
+            str(row.get("rule", "")),
+            str(row.get("exit", "")),
+            str(row.get("stage", "")),
+            str(row.get("reason", "other")),
+            bool(row.get("recovered")),
+            str(row.get("recoveredBy") or ""),
+        )
+        matched = None
+        for idx in range(len(groups) - 1, -1, -1):
+            g_key, g = groups[idx]
+            if g_key == key and abs(ts - g["firstTs"]) <= INCIDENT_GROUP_WINDOW_SECS:
+                matched = groups.pop(idx)[1]
+                break
+        if matched is not None:
+            matched["ts"] = max(matched["ts"], ts)
+            matched["elapsedMs"] = int(row.get("elapsedMs", matched["elapsedMs"]))
+            matched["count"] += 1
+            groups.append((key, matched))
+        else:
+            if len(groups) >= INCIDENT_GROUP_CAPACITY:
+                groups.pop(0)
+            entry = dict(row)
+            entry["firstTs"] = ts
+            entry["count"] = 1
+            groups.append((key, entry))
+    return [g for _, g in reversed(groups)]
+
+
+def _severity_for(row, host_exits, exit_hosts):
+    reason = row["reason"]
+    stage = row["stage"]
+    if row["recovered"]:
+        return "recovered", "ok"
+    if reason == "resolution" or stage == "dns":
+        return "dns", "warn"
+    target_key = (row["host"], row["port"])
+    exits_for_target = host_exits.get(target_key, set())
+    if len(exits_for_target) >= 2:
+        if reason == "refused" or "DIRECT" in exits_for_target:
+            return "target_down", "elevated"
+        return "multi_node", "elevated"
+    if reason == "refused" and row["count"] >= 3:
+        return "target_down", "elevated"
+    exit_raw = row["exitRaw"]
+    if exit_raw and exit_raw != "DIRECT":
+        if len(exit_hosts.get(exit_raw, set())) >= 2 or reason in ("denied", "protocol"):
+            return "node_fault", "warn"
+    span = max(0, row["ts"] - row["firstTs"])
+    if row["count"] >= 3 or (row["count"] >= 2 and span >= 15):
+        return "persistent", "warn"
+    return "intermittent", "info"
+
+
+def format_incidents(raw_rows, names, lang="zh", grouped=False):
+    rows_in = [r for r in (raw_rows or ()) if isinstance(r, dict)]
+    kernel_grouped = any(("count" in r or "firstTs" in r) for r in rows_in)
+    if grouped and rows_in and not kernel_grouped:
+        rows_in = _fallback_group_incidents(rows_in)
+    is_grouped = bool(kernel_grouped or grouped)
+
+    prepared = []
+    host_exits = {}
+    exit_hosts = {}
+    for idx, row in enumerate(rows_in):
         ex = str(row.get("exit", ""))
-        rec_by = row.get("recoveredBy")
+        rec_by_raw = str(row.get("recoveredBy") or "")
         reason = str(row.get("reason", "other"))
-        out.append(dict(
-            ts=int(row.get("ts", 0)),
-            host=str(row.get("host", "")),
-            port=int(row.get("port", 443)),
-            rule=str(row.get("rule", "")),
-            exit=names.get(ex, ex),
-            stage=str(row.get("stage", "")),
+        ts = int(row.get("ts", 0))
+        first_ts = int(row.get("firstTs") or ts)
+        count = max(1, int(row.get("count", 1)))
+        recovered = bool(row.get("recovered"))
+        host = str(row.get("host", ""))
+        port = int(row.get("port", 443))
+        rule = str(row.get("rule", ""))
+        stage = str(row.get("stage", ""))
+        exit_name = names.get(ex, ex)
+        rec_by_name = names.get(rec_by_raw, rec_by_raw) if rec_by_raw else ""
+
+        if not recovered and host:
+            if ex:
+                host_exits.setdefault((host, port), set()).add(ex)
+            if ex and ex != "DIRECT":
+                exit_hosts.setdefault(ex, set()).add((host, port))
+
+        if is_grouped:
+            inc_id = f"g|{host}:{port}|{rule}|{ex}|{stage}|{reason}|{int(recovered)}|{rec_by_raw}|{first_ts}"
+        else:
+            inc_id = f"r|{ts}|{host}:{port}|{ex}|{stage}|{reason}|{int(recovered)}|{idx}"
+
+        reason_key = "network" if reason == "unreachable" else ("reset" if reason == "direct_failed" else reason)
+        reason_text = (
+            _REASON_LABELS.get(reason, reason)
+            if lang == "zh" or reason not in _REASON_LABELS
+            else messages.text(lang, reason_key if reason_key in messages.CATALOG else "error")
+        )
+        prepared.append(dict(
+            id=inc_id,
+            ts=ts,
+            firstTs=first_ts,
+            count=count,
+            grouped=is_grouped,
+            host=host,
+            port=port,
+            rule=rule,
+            exit=exit_name,
+            exitRaw=ex,
+            stage=stage,
             reason=reason,
-            reasonText=(_REASON_LABELS.get(reason, reason) if lang == "zh" or reason not in _REASON_LABELS
-                        else messages.text(lang, "network" if reason == "unreachable" else reason)),
-            recovered=bool(row.get("recovered")),
-            recoveredBy=names.get(rec_by, rec_by) if rec_by else "",
+            errorCode=_ERROR_CODES.get(reason, "ERR_CONNECTION_ABORTED"),
+            reasonText=reason_text,
+            explain=_REASON_EXPLAINS_ZH.get(reason, _REASON_EXPLAINS_ZH["other"]),
+            suggestion=_REASON_SUGGESTIONS_ZH.get(reason, _REASON_SUGGESTIONS_ZH["other"]),
+            recovered=recovered,
+            recoveredBy=rec_by_name,
             elapsedMs=int(row.get("elapsedMs", 0)),
         ))
-    return out
+
+    for item in prepared:
+        sev, sev_level = _severity_for(item, host_exits, exit_hosts)
+        item["severity"] = sev
+        item["severityLevel"] = sev_level
+        exits_set = host_exits.get((item["host"], item["port"]), set())
+        item["affectedExits"] = sorted(names.get(e, e) for e in exits_set) if len(exits_set) >= 2 else []
+        item["affectedHostsCount"] = len(exit_hosts.get(item["exitRaw"], set())) if item["exitRaw"] and item["exitRaw"] != "DIRECT" else 0
+    return prepared

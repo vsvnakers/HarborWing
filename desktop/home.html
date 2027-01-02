@@ -150,6 +150,10 @@
 <div id="connLive" hidden><div class="row wrap"><input type="search" id="filter" data-i18n-ph="conn_filter_ph" placeholder="进程、目标、规则或出口"><span id="connChChip" class="tag green conn-ch-chip" hidden></span><label class="check"><input type="checkbox" id="group"><span data-i18n="conn_group">按进程汇总</span></label><button id="pause" data-do="pause" data-i18n="conn_pause">暂停刷新</button></div>
 <p id="connHint"></p><article class="table"><table><thead id="columns"></thead><tbody id="connectionsList"></tbody></table><div id="noConnections"></div></article></div></section>
 <section hidden id="clinic">
+<article class="clinic-health-card" id="clinicHealthCard">
+<div class="row wrap clinic-health-head"><h3 data-i18n="hl_title">网络健康摘要</h3><span class="small" data-i18n="hl_desc">基于内核实时内存指标汇总，无数据时显示暂无数据</span></div>
+<div id="clinicHealthGrid" class="health-grid"></div>
+</article>
 <article><div class="row wrap"><h3 data-i18n="service_check"></h3>
 <select id="checkService" data-i18n-aria="service_check"><option value="chatgpt">ChatGPT</option><option value="gemini">Gemini</option><option value="claude">Claude</option></select>
 <button data-do="serviceCheck" data-i18n="service_try" id="checkServiceBtn"></button></div>
@@ -160,8 +164,26 @@
 <div class="gp-pills clinic-samples"><span class="small" data-i18n="clinic_quick">常用测试：</span><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.google.com">Google</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://github.com">GitHub</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://chatgpt.com">ChatGPT</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://gemini.google.com">Gemini</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://claude.ai">Claude</button><button type="button" class="gp-pill" data-do="clinicQuick" data-arg="https://www.baidu.com" data-i18n="baidu">百度 (直连)</button></div>
 <div id="clinicResult"></div>
 </article>
-<article class="clinic-radar-card">
-<div class="row wrap"><h3 data-i18n="clinic_radar_title">内核实时异常雷达</h3><span id="incidentBadge" class="tag"></span><span class="small" data-i18n="clinic_radar_desc">自动捕获重置/超时及内核无感自愈记录（仅驻留内存，不落盘）</span><button class="bare right" data-do="refreshIncidents" data-i18n="clinic_refresh">刷新</button></div>
+<article class="clinic-radar-card" id="clinicRadarCard">
+<div class="row wrap clinic-radar-head">
+ <h3 data-i18n="clinic_radar_title">内核实时异常雷达</h3>
+ <span id="incidentBadge" class="tag"></span>
+ <div class="inc-head-acts right">
+  <div class="chart-mode-seg" id="incModeSeg" role="group">
+   <button type="button" data-do="incMode" data-arg="grouped" aria-pressed="true" data-i18n="inc_mode_grouped">聚合视图</button>
+   <button type="button" data-do="incMode" data-arg="raw" aria-pressed="false" data-i18n="inc_mode_raw">原始记录</button>
+  </div>
+  <button class="bare" data-do="refreshIncidents" data-i18n="clinic_refresh">刷新</button>
+ </div>
+</div>
+<p class="small inc-radar-note" data-i18n="clinic_radar_desc">自动捕获重置/超时及内核无感自愈记录（仅驻留内存，不落盘）</p>
+<div class="row wrap inc-filters" id="incFilters">
+ <select id="incFilterSev" data-i18n-aria="inc_sev_all"></select>
+ <select id="incFilterRec" data-i18n-aria="inc_rec_all"></select>
+ <select id="incFilterExit" data-i18n-aria="inc_exit_all"></select>
+ <input type="search" id="incFilterHost" data-i18n-ph="inc_host_ph" placeholder="按域名筛选…">
+ <button type="button" class="bare" id="incFilterClear" data-do="incClearFilters" data-i18n="inc_clear" hidden>清除筛选</button>
+</div>
 <div id="incidentList"></div>
 </article>
 </section>

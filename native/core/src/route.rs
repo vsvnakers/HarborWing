@@ -41,7 +41,7 @@ pub struct Attempt {
     pub started: Instant,
     generation: u64,
     pub network: u64,
-    _probe: Option<Arc<()>>,
+    probe: Option<Arc<()>>,
     needs_recovery: bool,
 }
 
@@ -66,6 +66,67 @@ struct NodeStatus {
     quality: Option<Quality>,
 }
 
+struct Cooldown {
+    until: Instant,
+    target: Option<TargetRetry>,
+}
+
+// Only redundant TCP fallback attempts are gated. A new connection always
+// gets its first allowed dial, including while an alternate is half open.
+struct TargetRetry {
+    port: u16,
+    last: Instant,
+    waves: u8,
+    probe: std::sync::Weak<()>,
+}
+
+impl TargetRetry {
+    fn delay(&self) -> Duration {
+        Duration::from_millis(250 << self.waves.saturating_sub(2).min(3))
+    }
+}
+
+#[derive(Default)]
+struct Cooling {
+    hosts: HashMap<String, HashMap<usize, Cooldown>>,
+    len: usize,
+}
+
+impl Cooling {
+    fn remove(&mut self, host: &str, index: usize) {
+        if let Some(entries) = self.hosts.get_mut(host) {
+            if entries.remove(&index).is_some() {
+                self.len -= 1;
+            }
+            if entries.is_empty() {
+                self.hosts.remove(host);
+            }
+        }
+    }
+
+    fn entry(&mut self, host: &str, index: usize, until: Instant) -> &mut Cooldown {
+        if self.len == FAILOVER_MAX_ENTRIES
+            && !self.hosts.get(host).is_some_and(|m| m.contains_key(&index))
+        {
+            let oldest = self.hosts.iter()
+                .flat_map(|(h, m)| m.iter().map(move |(&i, c)| (h, i, c.until)))
+                .min_by_key(|entry| entry.2)
+                .map(|(h, i, _)| (h.clone(), i));
+            if let Some((h, i)) = oldest {
+                self.remove(&h, i);
+            }
+        }
+        if !self.hosts.contains_key(host) {
+            self.hosts.insert(host.to_owned(), HashMap::new());
+        }
+        let entries = self.hosts.get_mut(host).unwrap();
+        entries.entry(index).or_insert_with(|| {
+            self.len += 1;
+            Cooldown { until, target: None }
+        })
+    }
+}
+
 /// Per-host bad-node short-term cooldown memory so requests that failed on one proxy IP
 /// immediately route around it for 5 minutes without stalling other hosts.
 #[derive(Default)]
@@ -74,8 +135,9 @@ pub struct FailoverMemory {
     network: AtomicU64,
     pub opened: AtomicU64,
     pub coalesced: AtomicU64,
-    cooling: RwLock<HashMap<(String, usize), Instant>>,
+    cooling: RwLock<Cooling>,
     cooling_count: AtomicUsize,
+    pub suppressed_retries: AtomicU64,
     pub attempts: AtomicU64,
     pub recovered: AtomicU64,
 }
@@ -96,25 +158,21 @@ impl FailoverMemory {
         for state in &mut nodes {
             **state = NodeStatus::default();
         }
-        cooling.clear();
+        *cooling = Cooling::default();
         self.cooling_count.store(0, Ordering::Release);
     }
 
-    pub fn observe(&self, attempt: &Attempt, elapsed: Duration, success: bool) {
+    pub fn observe(&self, attempt: &Attempt, elapsed: Duration) {
         let ms = elapsed.as_millis().clamp(1, 6000) as u64;
         let now = Instant::now();
         let mut node = self.nodes[attempt.index].lock().unwrap();
         if attempt.network != self.network.load(Ordering::Relaxed) { return; }
         let old = node.quality.as_ref().filter(|q| q.until > now);
-        let (mean, jitter, penalty) = if success {
-            old.map_or((ms, 0, 0), |q| (
-                (3 * q.mean + ms) / 4,
-                (3 * q.jitter + q.mean.abs_diff(ms)) / 4,
-                3 * q.penalty / 4,
-            ))
-        } else {
-            old.map_or((1000, 0, 1500), |q| (q.mean, q.jitter, (q.penalty + 1500).min(6000)))
-        };
+        let (mean, jitter, penalty) = old.map_or((ms, 0, 0), |q| (
+            (3 * q.mean + ms) / 4,
+            (3 * q.jitter + q.mean.abs_diff(ms)) / 4,
+            3 * q.penalty / 4,
+        ));
         node.quality = Some(Quality { mean, jitter, penalty, until: now + Duration::from_secs(300) });
     }
 
@@ -122,8 +180,7 @@ impl FailoverMemory {
     pub fn is_cooling(&self, host: &str, idx: usize) -> bool {
         let now = Instant::now();
         let map = self.cooling.read().unwrap();
-        map.get(&(host.to_owned(), idx))
-            .is_some_and(|&exp| exp > now)
+        map.hosts.get(host).and_then(|m| m.get(&idx)).is_some_and(|c| c.until > now)
     }
 
     pub fn begin(&self, index: usize, strict: bool) -> Option<Attempt> {
@@ -145,7 +202,7 @@ impl FailoverMemory {
             started,
             generation: state.generation,
             network: self.network.load(Ordering::Relaxed),
-            _probe: probe,
+            probe,
             needs_recovery: state.last_failure.is_some() || state.open_until.is_some(),
         })
     }
@@ -153,14 +210,13 @@ impl FailoverMemory {
     pub fn success(&self, host: &str, attempt: &Attempt) {
         // A later strike advances generation, so a clean attempt can never
         // repair a failure that occurred after it began.
-        let key = (self.cooling_count.load(Ordering::Acquire) != 0)
-            .then(|| (host.to_owned(), attempt.index))
-            .filter(|key| self.cooling.read().unwrap().contains_key(key));
-        if !attempt.needs_recovery && key.is_none() {
+        let cooled = self.cooling_count.load(Ordering::Acquire) != 0
+            && self.cooling.read().unwrap().hosts.get(host).is_some_and(|m| m.contains_key(&attempt.index));
+        if !attempt.needs_recovery && !cooled {
             return;
         }
         // Recheck both generations under the locks before removing a cooldown.
-        let cooling = key.map(|key| (self.cooling.write().unwrap(), key));
+        let cooling = cooled.then(|| self.cooling.write().unwrap());
         let mut node = self.nodes[attempt.index].lock().unwrap();
         if attempt.network != self.network.load(Ordering::Relaxed) {
             return;
@@ -175,9 +231,9 @@ impl FailoverMemory {
                 ..Health::default()
             };
         }
-        if let Some((mut cooling, key)) = cooling {
-            cooling.remove(&key);
-            self.cooling_count.store(cooling.len(), Ordering::Release);
+        if let Some(mut cooling) = cooling {
+            cooling.remove(host, attempt.index);
+            self.cooling_count.store(cooling.len, Ordering::Release);
         }
     }
 
@@ -186,13 +242,20 @@ impl FailoverMemory {
         if attempt.network != self.network.load(Ordering::Relaxed) {
             return false;
         }
-        let state = &mut node.health;
-        if state.generation != attempt.generation {
+        if node.health.generation != attempt.generation {
             self.coalesced.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        state.generation = state.generation.wrapping_add(1);
+        // Apply the quality penalty under the same generation check as the
+        // strike. A burst on one broken transport produces one penalty.
         let now = Instant::now();
+        let old = node.quality.as_ref().filter(|q| q.until > now);
+        let (mean, jitter, penalty) = old.map_or((1000, 0, 1500), |q| {
+            (q.mean, q.jitter, (q.penalty + 1500).min(6000))
+        });
+        node.quality = Some(Quality { mean, jitter, penalty, until: now + Duration::from_secs(300) });
+        let state = &mut node.health;
+        state.generation = state.generation.wrapping_add(1);
         let repeat = state
             .last_failure
             .replace(now)
@@ -219,28 +282,55 @@ impl FailoverMemory {
     }
 
     pub fn cool(&self, host: &str, idx: usize, network: u64) {
-        let now = Instant::now();
+        self.cool_target(host, idx, network, None);
+    }
+
+    pub fn target_failure(&self, d: &Endpoint, attempt: &Attempt) {
+        self.cool_target(&d.host, attempt.index, attempt.network, Some((d.port, attempt.started)));
+    }
+
+    fn cool_target(&self, host: &str, idx: usize, network: u64, failure: Option<(u16, Instant)>) {
         let mut map = self.cooling.write().unwrap();
         if network != self.network.load(Ordering::Relaxed) {
             return;
         }
-        if map.len() >= FAILOVER_MAX_ENTRIES {
-            map.retain(|_, exp| *exp > now);
-            if map.len() >= FAILOVER_MAX_ENTRIES {
-                if let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, exp)| *exp)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest);
+        let now = Instant::now();
+        let until = now + Duration::from_secs(FAILOVER_COOLDOWN_SECS);
+        let entry = map.entry(host, idx, until);
+        entry.until = until;
+        if let Some((port, started)) = failure {
+            match &mut entry.target {
+                Some(t) if t.port == port && now.duration_since(t.last) < FAILURE_WINDOW => {
+                    // Count one wave, not every stream in a concurrent burst.
+                    if started > t.last && (t.waves == 1 || now.duration_since(t.last) >= t.delay()) {
+                        t.waves = t.waves.saturating_add(1);
+                        t.last = now;
+                    }
                 }
+                _ => entry.target = Some(TargetRetry {
+                    port, last: now, waves: 1, probe: std::sync::Weak::new(),
+                }),
             }
         }
-        map.insert(
-            (host.to_owned(), idx),
-            now + Duration::from_secs(FAILOVER_COOLDOWN_SECS),
-        );
-        self.cooling_count.store(map.len(), Ordering::Release);
+        self.cooling_count.store(map.len, Ordering::Release);
+    }
+
+    pub fn allow_target_retry(&self, d: &Endpoint, attempt: &mut Attempt) -> bool {
+        let mut map = self.cooling.write().unwrap();
+        let Some(t) = map.hosts.get_mut(&d.host).and_then(|m| m.get_mut(&attempt.index))
+            .and_then(|c| c.target.as_mut()) else { return true };
+        if t.port != d.port || t.last.elapsed() >= FAILURE_WINDOW
+            || attempt.network != self.network.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        if (t.waves >= 2 && t.last.elapsed() < t.delay()) || t.probe.strong_count() > 0 {
+            self.suppressed_retries.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        // Both probe slots expire when this same attempt is dropped.
+        t.probe = Arc::downgrade(attempt.probe.get_or_insert_with(|| Arc::new(())));
+        true
     }
 
     #[cfg(test)]
@@ -259,18 +349,16 @@ impl FailoverMemory {
         regional: bool,
     ) -> Vec<usize> {
         let now = Instant::now();
-        let cooling = self.cooling.read().unwrap();
+        let cooling = (self.cooling_count.load(Ordering::Acquire) != 0)
+            .then(|| self.cooling.read().unwrap());
+        let entries = cooling.as_ref().and_then(|c| c.hosts.get(host));
         let mut best = Vec::with_capacity(4);
-        let mut key = (!cooling.is_empty()).then(|| (host.to_owned(), 0));
         for &idx in eligible {
             let preferred = idx == primary || peers.binary_search(&idx).is_ok();
             if regional && !preferred {
                 continue;
             }
-            let stale = key.as_mut().and_then(|key| {
-                key.1 = idx;
-                cooling.get(key).filter(|&&until| until > now).copied()
-            });
+            let stale = entries.and_then(|m| m.get(&idx)).map(|c| c.until).filter(|&until| until > now);
             let node = self.nodes[idx].lock().unwrap();
             let state = &node.health;
             let open = state.open_until
@@ -1283,6 +1371,79 @@ mod tests {
     }
 
     #[test]
+    fn target_retry_is_bounded_exclusive_and_scoped() {
+        let f = FailoverMemory::new(2);
+        let d = Endpoint::new("one.test", 443).unwrap();
+        let begin = || f.begin(0, false).unwrap();
+        let old = begin();
+        f.target_failure(&d, &begin());
+        f.target_failure(&d, &old);
+        let mut probe = begin();
+        assert!(f.allow_target_retry(&d, &mut probe));
+        assert!(!f.allow_target_retry(&d, &mut begin()));
+        drop(probe);
+        assert!(f.allow_target_retry(&d, &mut begin()));
+        let advance = |elapsed| {
+            f.cooling.write().unwrap().hosts.get_mut(&d.host).unwrap()
+                .get_mut(&0).unwrap().target.as_mut().unwrap().last -= elapsed;
+        };
+        advance(Duration::from_millis(10));
+        f.target_failure(&d, &begin());
+        assert!(!f.allow_target_retry(&d, &mut begin()));
+        assert!(f.allow_target_retry(&Endpoint::new("two.test", 443).unwrap(), &mut begin()));
+        assert!(f.allow_target_retry(&Endpoint::new("one.test", 80).unwrap(), &mut begin()));
+        assert!(f.allow_target_retry(&d, &mut f.begin(1, false).unwrap()));
+        assert_eq!(f.open_count(), 0);
+        assert!(f.nodes[0].lock().unwrap().quality.is_none());
+        for delay in [250, 500, 1000, 2000, 2000] {
+            assert!(!f.allow_target_retry(&d, &mut begin()));
+            advance(Duration::from_millis(delay));
+            let mut attempt = begin();
+            assert!(f.allow_target_retry(&d, &mut attempt));
+            assert!(!f.allow_target_retry(&d, &mut begin()));
+            f.target_failure(&d, &attempt);
+        }
+        f.success(&d.host, &begin());
+        assert!(!f.is_cooling(&d.host, 0));
+        f.target_failure(&d, &begin());
+        f.clear();
+        f.target_failure(&d, &old);
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cancelled_dual_probe_releases_both_slots() {
+        let f = FailoverMemory::new(1);
+        let d = Endpoint::new("one.test", 443).unwrap();
+        f.target_failure(&d, &f.begin(0, false).unwrap());
+        assert!(!f.strike(&f.begin(0, false).unwrap()));
+        assert!(f.strike(&f.begin(0, false).unwrap()));
+        f.nodes[0].lock().unwrap().health.open_until = Some(Instant::now());
+        for _ in 0..2 {
+            let mut probe = f.begin(0, false).unwrap();
+            let node_lease = Arc::downgrade(probe.probe.as_ref().unwrap());
+            assert!(f.allow_target_retry(&d, &mut probe));
+            assert_eq!(node_lease.strong_count(), 1);
+            assert!(f.begin(0, false).is_none());
+            drop(probe);
+            assert_eq!(node_lease.strong_count(), 0);
+        }
+    }
+
+    #[test]
+    fn refreshing_a_full_cooldown_table_does_not_evict_a_peer() {
+        let f = FailoverMemory::new(1);
+        for i in 0..FAILOVER_MAX_ENTRIES {
+            f.mark_bad(&format!("h{i}.test"), 0);
+        }
+        f.mark_bad("h2.test", 0);
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), FAILOVER_MAX_ENTRIES);
+        f.mark_bad("new.test", 0);
+        assert_eq!(f.cooling_count.load(Ordering::Acquire), FAILOVER_MAX_ENTRIES);
+        assert!(f.is_cooling("new.test", 0));
+    }
+
+    #[test]
     fn cooling_count_tracks_overwrite_success_and_network_change() {
         let f = FailoverMemory::new(2);
         f.mark_bad("a.test", 0);
@@ -1327,6 +1488,7 @@ mod tests {
             assert!(!f.strike(attempt));
         }
         assert_eq!(f.coalesced.load(Ordering::Relaxed), 99);
+        assert_eq!(f.nodes[0].lock().unwrap().quality.as_ref().unwrap().penalty, 1500);
         assert!(f.strike(&f.begin(0, false).unwrap()));
         assert!(f.begin(0, false).is_none());
         assert!(f.begin(1, false).is_some());
@@ -1430,12 +1592,12 @@ mod tests {
         let a = f.begin(1, true).unwrap();
         let b = f.begin(2, true).unwrap();
         for ms in [10, 180, 10, 180, 10] {
-            f.observe(&a, Duration::from_millis(ms), true);
-            f.observe(&b, Duration::from_millis(90), true);
+            f.observe(&a, Duration::from_millis(ms));
+            f.observe(&b, Duration::from_millis(90));
         }
         assert_eq!(f.candidates("x", 0, &[0,1,2], &[], false), [0,2,1]);
         f.clear();
-        f.observe(&b, Duration::from_millis(20), true);
+        f.observe(&b, Duration::from_millis(20));
         assert!(f.nodes.iter().all(|n| n.lock().unwrap().quality.is_none()));
     }
 
@@ -1505,13 +1667,13 @@ mod tests {
             vec![1]
         );
         assert!(Arc::ptr_eq(&c.node_peers[0], &c.node_peers[2]));
-        c.failover.observe(&c.failover.begin(3, true).unwrap(), Duration::from_millis(12), true);
+        c.failover.observe(&c.failover.begin(3, true).unwrap(), Duration::from_millis(12));
         assert_eq!(
             c.failover
                 .candidates("x", 0, &c.eligible, c.peers_of(0), false),
             vec![0, 2, 3, 1]
         );
-        c.failover.observe(&c.failover.begin(3, true).unwrap(), Duration::from_millis(10), false);
+        c.failover.strike(&c.failover.begin(3, true).unwrap());
         assert_eq!(
             c.failover
                 .candidates("x", 0, &c.eligible, c.peers_of(0), false),

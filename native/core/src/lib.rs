@@ -116,8 +116,8 @@ pub(crate) struct ConnMeta {
     pub process: process::Owner,
 }
 
-struct Incident {
-    ts: u64,
+struct IncidentKey {
+    truncated: bool,
     host: String,
     port: u16,
     rule: &'static str,
@@ -126,7 +126,38 @@ struct Incident {
     reason: &'static str,
     recovered: bool,
     recovered_by: Option<String>,
+}
+
+#[derive(Clone)]
+struct Incident {
+    key: Arc<IncidentKey>,
+    ts: u64,
     elapsed_ms: u64,
+}
+
+struct IncidentGroup {
+    last: Incident,
+    started: Instant,
+    first_ts: u64,
+    count: u64,
+}
+
+#[derive(Default)]
+struct IncidentLog {
+    recent: VecDeque<Incident>,
+    groups: VecDeque<IncidentGroup>,
+}
+
+impl Incident {
+    fn json(&self) -> Value {
+        let k = &self.key;
+        json!({
+            "ts": self.ts, "host": k.host, "port": k.port, "rule": k.rule,
+            "exit": k.exit, "stage": k.stage, "reason": k.reason,
+            "recovered": k.recovered, "recoveredBy": k.recovered_by,
+            "elapsedMs": self.elapsed_ms,
+        })
+    }
 }
 
 fn classify_io_err(error: &io::Error) -> &'static str {
@@ -222,7 +253,7 @@ struct Stats {
     large_relays: tokio::sync::Semaphore,
     medium_relays: tokio::sync::Semaphore,
     closed: Mutex<Vec<ClosedFlow>>,
-    incidents: Mutex<VecDeque<Incident>>,
+    incidents: Mutex<IncidentLog>,
 }
 
 impl Default for Stats {
@@ -244,7 +275,7 @@ impl Default for Stats {
             large_relays: tokio::sync::Semaphore::new(LARGE_RELAYS),
             medium_relays: tokio::sync::Semaphore::new(MEDIUM_RELAYS),
             closed: Mutex::new(Vec::new()),
-            incidents: Mutex::new(VecDeque::with_capacity(MAX_INCIDENTS)),
+            incidents: Mutex::default(),
         }
     }
 }
@@ -267,47 +298,64 @@ impl Stats {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut list = self.incidents.lock().unwrap();
-        if list.len() >= MAX_INCIDENTS {
-            list.pop_front();
-        }
-        list.push_back(Incident {
-            ts,
-            host: host.chars().take(120).collect(),
-            port,
-            rule,
-            exit,
-            stage,
-            reason,
-            recovered,
-            recovered_by,
-            elapsed_ms,
+        let mut log = self.incidents.lock().unwrap();
+        let now = Instant::now();
+        // Keep distinct outcomes and routes separate. Never merge two names
+        // just because their display prefixes happen to be identical.
+        let matched = log.groups.iter().rposition(|g| {
+            let k = &g.last.key;
+            !k.truncated && k.port == port && k.host == host && k.exit == exit && k.rule == rule
+                && k.stage == stage && k.reason == reason && k.recovered == recovered
+                && k.recovered_by == recovered_by
+                && now.duration_since(g.started) < Duration::from_secs(30)
         });
+        let group = if let Some(i) = matched {
+            let mut g = log.groups.remove(i).unwrap();
+            g.last.ts = ts;
+            g.last.elapsed_ms = elapsed_ms;
+            g.count = g.count.saturating_add(1);
+            g
+        } else {
+            if log.groups.len() == MAX_INCIDENTS {
+                log.groups.pop_front();
+            }
+            let label: String = host.chars().take(120).collect();
+            let key = Arc::new(IncidentKey {
+                truncated: label.len() != host.len(),
+                host: label,
+                port, rule, exit, stage, reason, recovered, recovered_by,
+            });
+            IncidentGroup {
+                last: Incident { key, ts, elapsed_ms },
+                started: now,
+                first_ts: ts,
+                count: 1,
+            }
+        };
+        if log.recent.len() == MAX_INCIDENTS {
+            log.recent.pop_front();
+        }
+        log.recent.push_back(group.last.clone());
+        log.groups.push_back(group);
     }
 
     fn incidents_json(&self) -> Value {
-        let rows: Vec<_> = self
-            .incidents
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .map(|x| {
-                json!({
-                    "ts": x.ts,
-                    "host": x.host,
-                    "port": x.port,
-                    "rule": x.rule,
-                    "exit": x.exit,
-                    "stage": x.stage,
-                    "reason": x.reason,
-                    "recovered": x.recovered,
-                    "recoveredBy": x.recovered_by,
-                    "elapsedMs": x.elapsed_ms,
-                })
-            })
-            .collect();
-        json!({ "incidents": rows })
+        // Keep allocation and serialization of the JSON object off the writer lock.
+        let rows: Vec<_> = self.incidents.lock().unwrap().recent.iter().rev().cloned().collect();
+        let values = rows.iter().map(Incident::json).collect();
+        Value::Object([("incidents".into(), Value::Array(values))].into_iter().collect())
+    }
+
+    fn grouped_incidents_json(&self) -> Value {
+        let groups: Vec<_> = self.incidents.lock().unwrap().groups.iter().rev()
+            .map(|g| (g.last.clone(), g.first_ts, g.count)).collect();
+        let values = groups.into_iter().map(|(last, first, count)| {
+            let mut row = last.json();
+            row["firstTs"] = first.into();
+            row["count"] = count.into();
+            row
+        }).collect();
+        Value::Object([("incidents".into(), Value::Array(values))].into_iter().collect())
     }
 
     // Count final failures once across HTTP, SOCKS and TUN. Never retain
@@ -528,6 +576,7 @@ impl Stats {
             "circuitsOpened": c.failover.opened.load(Relaxed),
             "circuitsPending": c.failover.open_count(),
             "coalescedFailures": c.failover.coalesced.load(Relaxed),
+            "suppressedTargetRetries": c.failover.suppressed_retries.load(Relaxed),
             "fallbackAttempts": c.failover.attempts.load(Relaxed),
             "fallbackRecovered": c.failover.recovered.load(Relaxed),
             "udpDrops": self.udp_drops.load(Relaxed),
@@ -636,6 +685,60 @@ impl Stats {
     }
 }
 
+// Short exchanges borrow the first-flight scratch space. Only a partially
+// written block must stay with its task while the opposite direction runs.
+enum RelayStart {
+    Reading,
+    Writing(Flight, usize),
+    Flushing(usize),
+    Closing,
+    Closed,
+}
+
+impl RelayStart {
+    fn step<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+        writer: &mut W,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        if matches!(self, Self::Reading) {
+            let mut data = Flight(SCRATCH.take());
+            data.0.reserve_exact(FLIGHT_WINDOW);
+            let mut buf = bytes::BufMut::limit(&mut data.0, limit.min(FLIGHT_WINDOW));
+            let n = std::task::ready!(tokio_util::io::poll_read_buf(Pin::new(reader), cx, &mut buf))?;
+            *self = if n == 0 { Self::Closing } else { Self::Writing(data, 0) };
+        }
+        if let Self::Writing(data, pos) = self {
+            let n = std::task::ready!(Pin::new(&mut *writer).poll_write(cx, &data.0[*pos..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            *pos += n;
+            if *pos < data.0.len() {
+                return Poll::Ready(Ok(0));
+            }
+            *self = Self::Flushing(*pos);
+        }
+        if let Self::Flushing(len) = *self {
+            std::task::ready!(Pin::new(writer).poll_flush(cx))?;
+            *self = Self::Reading;
+            return Poll::Ready(Ok(len));
+        }
+        if let Self::Closing = self {
+            std::task::ready!(Pin::new(writer).poll_shutdown(cx))?;
+            *self = Self::Closed;
+            return Poll::Ready(Ok(0));
+        }
+        Poll::Pending
+    }
+
+    fn drained(&self) -> bool {
+        matches!(self, Self::Reading | Self::Closed)
+    }
+}
+
 async fn relay_stream<C: AsyncRead + AsyncWrite + Unpin>(
     client: &mut C,
     remote: &mut Meter,
@@ -645,6 +748,44 @@ async fn relay_stream<C: AsyncRead + AsyncWrite + Unpin>(
     let stats = remote.stats.clone();
     let (block, _permit) = stats.relay_block();
     let (size, down) = relay_sizes(direct, block);
+    if !LOW_MEMORY && !direct && block >= MEDIUM_BLOCK {
+        let (mut up, mut back) = (RelayStart::Reading, RelayStart::Reading);
+        let mut budget = SMALL_BLOCK;
+        std::future::poll_fn(|cx| {
+            // Bound work per poll and drain both directions before switching.
+            for _ in 0..8 {
+                let a = up.step(cx, client, remote, size)?;
+                let b = back.step(cx, remote, client, down)?;
+                if a.is_pending() && b.is_pending() {
+                    return Poll::Pending;
+                }
+                for n in [a, b] {
+                    if let Poll::Ready(n) = n {
+                        budget = budget.saturating_sub(n);
+                    }
+                }
+                if (budget == 0 && up.drained() && back.drained())
+                    || matches!((&up, &back), (RelayStart::Closed, RelayStart::Closed))
+                {
+                    return Poll::Ready(Ok::<_, io::Error>(()));
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }).await?;
+        match (up, back) {
+            (RelayStart::Closed, RelayStart::Closed) => return Ok(()),
+            (RelayStart::Closed, _) => {
+                tokio::io::copy_buf(&mut BufReader::with_capacity(down, remote), client).await?;
+                return client.shutdown().await;
+            }
+            (_, RelayStart::Closed) => {
+                tokio::io::copy_buf(&mut BufReader::with_capacity(size, client), remote).await?;
+                return remote.shutdown().await;
+            }
+            _ => {}
+        }
+    }
     tokio::io::copy_bidirectional_with_sizes(client, remote, size, down).await?;
     Ok(())
 }
@@ -677,7 +818,7 @@ fn is_replayable_first_flight(buf: &[u8]) -> bool {
         && u32::from_be_bytes([0, buf[6], buf[7], buf[8]]) as usize == expected - 9
 }
 
-fn is_public_domain_host(host: &str) -> bool {
+pub(crate) fn is_public_domain_host(host: &str) -> bool {
     host.contains('.')
         && host.parse::<IpAddr>().is_err()
         && !host.ends_with(".local")
@@ -729,11 +870,7 @@ pub(crate) async fn relay_with_handshake_failover<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let direct_rescue_eligible = used_exit == Exit::Direct
-        && c.fallback
-        && !c.nodes.is_empty()
-        && rule == "MATCH"
-        && is_public_domain_host(&d.host);
+    let direct_rescue_eligible = upstream::direct_rescue_allowed(c, d, used_exit, rule);
 
     let mut active_idx = match used_exit {
         Exit::Node(i) => Some(i),
@@ -822,7 +959,7 @@ where
         match first_resp {
             Ok(Ok(data)) if !data.0.is_empty() => {
                 if let Some(attempt) = &plan.current {
-                    c.failover.observe(attempt, attempt_started.elapsed(), true);
+                    c.failover.observe(attempt, attempt_started.elapsed());
                     plan.delivered(c, d);
                 }
                 if let Some(reason) = first_fail_reason {
@@ -929,7 +1066,7 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
         if client.fill_buf().await?.first() == Some(&5) {
             return protocol::socks(&mut client).await;
         }
-        match protocol::http_request(&protocol::header(&mut client).await?) {
+        match protocol::header(&mut client, protocol::http_request).await? {
             Ok(v) => Ok(v),
             Err(e) => {
                 client
@@ -958,8 +1095,25 @@ async fn connection(stream: TcpStream, c: Arc<Config>, stats: Arc<Stats>) -> io:
     }
     let dial_started = Instant::now();
     let (pipe, used_exit, mut plan) =
-        match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await {
-            Ok(pair) => pair,
+        match stats.dial(12, upstream::dial_resolved_for_rule(&c, &d, exit, rule)).await {
+            Ok(pair) => {
+                if exit == Exit::Direct {
+                    if let Exit::Node(idx) = pair.1 {
+                        stats.record_incident(
+                            &d.host,
+                            d.port,
+                            rule,
+                            "DIRECT".into(),
+                            "dial",
+                            "direct_failed",
+                            true,
+                            Some(format!("N{idx}")),
+                            dial_started.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
+                pair
+            }
             Err(err) => {
                 let exit_lbl = match exit {
                     Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => {
@@ -1293,6 +1447,47 @@ mod stats_tests {
     }
 
     #[tokio::test]
+    async fn relay_preserves_split_writes_half_closes_and_bulk_handoff() {
+        for (capacity, upload, download) in [(7, 73, 113), (128, 1, 65537), (8192, 33001, 66001)] {
+            let (client, mut incoming) = tokio::io::duplex(capacity);
+            let (pipe, server) = tokio::io::duplex(capacity);
+            let traffic = Arc::new(Traffic::default());
+            let mut remote = Meter {
+                first_read: None,
+                pipe: Box::new(pipe),
+                stats: Arc::new(Stats::default()),
+                id: 1,
+                t: traffic.clone(),
+            };
+            let exchange = |stream, sent: Vec<u8>, expected: Vec<u8>| async move {
+                let (mut rx, mut tx) = tokio::io::split::<tokio::io::DuplexStream>(stream);
+                let write = async {
+                    tx.write_all(&sent).await.unwrap();
+                    tx.shutdown().await.unwrap();
+                };
+                let read = async {
+                    let mut reply = Vec::new();
+                    rx.read_to_end(&mut reply).await.unwrap();
+                    assert_eq!(reply, expected);
+                };
+                tokio::join!(read, write);
+            };
+            let up: Vec<_> = (0..upload).map(|n| n as u8).collect();
+            let down: Vec<_> = (0..download).map(|n| !(n as u8)).collect();
+            timeout(Duration::from_secs(5), async {
+                let (relay, _, _) = tokio::join!(
+                    relay_stream(&mut incoming, &mut remote, false),
+                    exchange(client, up.clone(), down.clone()),
+                    exchange(server, down, up)
+                );
+                relay.unwrap();
+            }).await.unwrap();
+            assert_eq!(traffic.up.load(Relaxed), upload as u64);
+            assert_eq!(traffic.down.load(Relaxed), download as u64);
+        }
+    }
+
+    #[tokio::test]
     async fn tls_handshake_reset_transparently_fails_over_without_client_reset() {
         check_fragmented_failover(69, 20).await;
     }
@@ -1529,6 +1724,55 @@ mod stats_tests {
     }
 
     #[test]
+    fn incident_groups_keep_routes_outcomes_and_legacy_history_distinct() {
+        let stats = Stats::default();
+        let push = |exit: &str, recovered, elapsed| stats.record_incident(
+            "x.test", 443, "MATCH", exit.into(), "tls_handshake", "reset",
+            recovered, recovered.then(|| "N2".to_owned()), elapsed,
+        );
+        push("N0", false, 1);
+        push("N1", false, 2);
+        push("N0", true, 3);
+        for elapsed in 4..104 {
+            push("N0", false, elapsed);
+        }
+        let rows = stats.incidents_json();
+        assert_eq!(rows["incidents"].as_array().unwrap().len(), MAX_INCIDENTS);
+        assert!(rows["incidents"][0].get("count").is_none());
+        let groups = stats.grouped_incidents_json();
+        let rows = groups["incidents"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["count"], 101);
+        assert_eq!(rows[0]["elapsedMs"], 103);
+        assert_eq!(rows[1]["recoveredBy"], "N2");
+        assert_eq!(rows[2]["exit"], "N1");
+        stats.incidents.lock().unwrap().groups.back_mut().unwrap().started -= Duration::from_secs(31);
+        push("N0", false, 104);
+        let rows = stats.grouped_incidents_json();
+        assert_eq!(rows["incidents"][0]["count"], 1);
+        assert_eq!(rows["incidents"][1]["count"], 101);
+    }
+
+    #[test]
+    fn incident_groups_count_concurrent_writers_without_truncation_collisions() {
+        let stats = Stats::default();
+        let push = |host: &str| stats.record_incident(
+            host, 443, "MATCH", "N1".into(), "dial", "refused", false, None, 1,
+        );
+        let prefix = "x".repeat(120);
+        push(&format!("{prefix}.test"));
+        push(&prefix);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| for _ in 0..128 { push("many.test"); });
+            }
+        });
+        let groups = stats.grouped_incidents_json();
+        assert_eq!(groups["incidents"].as_array().unwrap().len(), 3);
+        assert_eq!(groups["incidents"][0]["count"], 1024);
+    }
+
+    #[test]
     fn incident_ring_buffer_is_bounded_and_classifies_errors() {
         let stats = Stats::default();
         for i in 0..64 {
@@ -1547,6 +1791,7 @@ mod stats_tests {
         let rows = stats.incidents_json();
         let arr = rows["incidents"].as_array().unwrap();
         assert_eq!(arr.len(), MAX_INCIDENTS);
+        assert_eq!(stats.incidents.lock().unwrap().groups.len(), MAX_INCIDENTS);
         // Newest-first order
         assert_eq!(arr[0]["host"], "h63.example");
         assert_eq!(arr[0]["reason"], "reset");

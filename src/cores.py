@@ -439,7 +439,14 @@ class RustCore:
     async def metrics(self):
         return await self.request("metrics")
 
-    async def incidents(self):
+    async def incidents(self, grouped=False):
+        if grouped:
+            try:
+                res = await self.request("incidents", grouped=True)
+                if isinstance(res, dict) and isinstance(res.get("incidents"), list):
+                    return res
+            except Exception:
+                pass
         return await self.request("incidents")
 
     async def stop(self):

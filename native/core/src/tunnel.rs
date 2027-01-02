@@ -35,7 +35,9 @@ use tokio::{
 const FIRST_FRAME: usize = 4096;
 const VMESS_TCP_CHUNK: usize = 15000;
 const VMESS_WRITE_BATCH: usize = 65536;
-const SS_PIPE_READ_BUF: usize = 80 * 1024;
+// Enough for a 16 KiB record plus framing. Large reads bypass the staging
+// buffer below, so idle and short-lived flows need not retain 80 KiB each.
+const SS_PIPE_READ_BUF: usize = 20 * 1024;
 // Small AEAD records still benefit from batching. A full AEAD-2022 record
 // is already one large write, so don't copy it into a second staging buffer.
 const SS_DIRECT_THRESHOLD: usize = 32 * 1024;

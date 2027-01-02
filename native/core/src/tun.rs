@@ -517,9 +517,26 @@ async fn handle_tun_tcp(
     }
 
     let started = tokio::time::Instant::now();
-    let (pipe, used_exit, plan) = match stats.dial(12, upstream::dial_resolved(&c, &d, exit)).await
-    {
-        Ok(pair) => pair,
+    let (pipe, used_exit, plan) =
+        match stats.dial(12, upstream::dial_resolved_for_rule(&c, &d, exit, rule)).await {
+            Ok(pair) => {
+                if exit == Exit::Direct {
+                    if let Exit::Node(idx) = pair.1 {
+                        stats.record_incident(
+                            &d.host,
+                            d.port,
+                            rule,
+                            "DIRECT".into(),
+                            "dial",
+                            "direct_failed",
+                            true,
+                            Some(format!("N{idx}")),
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                }
+                pair
+            }
         Err(err) => {
             let label = match exit {
                 Exit::Node(i) | Exit::Pinned(i) | Exit::Regional(i) | Exit::Ai(i) => format!("N{i}"),

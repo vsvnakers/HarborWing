@@ -3,7 +3,7 @@ const $=id=>document.getElementById(id);
 const browserMode=!!window.browserPanel;
 const macDesktop=!!window.macPanel;
 const host=window.macPanel||window.browserPanel||window.chrome?.webview;
-const send=(cmd,data={})=>host?.postMessage(JSON.stringify({cmd,...data}));
+let send=(cmd,data={})=>host?.postMessage(JSON.stringify({cmd,...data}));
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const nav=['home','nodes','subs','connections','clinic','rules','apps','logs','settings'];
 const modes={follow:'change',local:'nodes',system:'pc',tun:'shield'};
@@ -20,6 +20,10 @@ let connFilterCh='';
 let liveRates={up:0,down:0};
 let chHistory={},chLatest={};
 let clinicReport=null,clinicLoading=false,incidentsList=[];
+let incidentViewMode='grouped',incidentsCapacity=48,clinicLeaseNext=0;
+let incFilterSev='',incFilterRec='',incFilterExit='',incFilterHost='';
+const expandedIncidents=new Set();
+let lastIncidentSig='',lastHealthSig='',prevHealthVals={},prevIncRowSnap={};
 const channelTemplates=[
  ['tpl_video','disneyplus.com\nbamgrid.com\ndssott.com\nhbo.com\nmax.com'],
  ['tpl_game','discord.com\ndiscordapp.com\ndiscordapp.net\ndiscord.gg'],
@@ -169,6 +173,7 @@ function initUsage(){
  $('usageApp').onchange=()=>{usageApp=$('usageApp').value;refreshUsage()};
  document.addEventListener('visibilitychange',()=>{
   if(page==='connections'){if(document.hidden)stopDetails();else refreshTraffic()}
+  if(page==='clinic'){if(document.hidden)stopClinic();else{renewClinic();requestIncidents()}}
  });
  $('usageExit').onchange=()=>{usageExit=$('usageExit').value;refreshUsage()};
  $('usageSave').onchange=()=>{
@@ -221,20 +226,153 @@ function usageName(row,by=usageBy){
  }
  return row.name||(['system','direct','unassigned'].includes(row.id)?t('usage_'+row.id):t('usage_old')+' · '+row.id.slice(0,6));
 }
+let usageChartType=prefGet('hw_usage_chart_type','area')==='bar'?'bar':'area';
+function niceCeil(max){
+ if(!max||max<=0)return 1024;
+ let unit=1;
+ while(max/unit>=1024&&unit<1099511627776)unit*=1024;
+ const v=max/unit,mag=Math.pow(10,Math.floor(Math.log10(Math.max(1,v))));
+ const n=v/mag;
+ const step=n<=1?1:n<=1.2?1.2:n<=1.5?1.5:n<=2?2:n<=2.5?2.5:n<=3?3:n<=4?4:n<=5?5:n<=6?6:n<=8?8:10;
+ return step*mag*unit;
+}
+function topRoundRect(x,y,w,h,r){
+ const rr=Math.min(r,w/2,h);
+ if(rr<=0.1)return 'M'+x.toFixed(1)+' '+y.toFixed(1)+' H'+(x+w).toFixed(1)+' V'+(y+h).toFixed(1)+' H'+x.toFixed(1)+' Z';
+ return 'M'+x.toFixed(1)+' '+(y+rr).toFixed(1)
+  +' Q'+x.toFixed(1)+' '+y.toFixed(1)+' '+(x+rr).toFixed(1)+' '+y.toFixed(1)
+  +' H'+(x+w-rr).toFixed(1)
+  +' Q'+(x+w).toFixed(1)+' '+y.toFixed(1)+' '+(x+w).toFixed(1)+' '+(y+rr).toFixed(1)
+  +' V'+(y+h).toFixed(1)+' H'+x.toFixed(1)+' Z';
+}
 function usagePlot(d){
  const el=$('usageChart');
  el.hidden=!$('usageGraph').checked||!d?.points?.length||!d.rows.length||!d.points.some(([up,down])=>up+down);
  if(el.hidden){el.replaceChildren();return}
- const max=Math.max(1,...d.points.map(([u,v])=>u+v)),w=720/d.points.length;
- const bars=d.points.map(([up,down],i)=>{
-  const x=i*w,h1=up/max*92,h2=down/max*92,from=d.start+i*d.step;
-  const tip=usageStamp(from)+' – '+usageStamp(Math.min(from+d.step,d.end))+' · ↓ '+fmt(down)+' ↑ '+fmt(up);
-  const bw=w*.76;
-  return '<g data-do="usageZoom" data-arg="'+i+'" role="button" tabindex="0" aria-label="'+esc(tip)+'"><title>'+esc(tip)+'</title><rect x="'+x+'" width="'+w+'" height="100" fill="transparent"/>'+
-   '<rect x="'+(x+w*.12)+'" y="'+(100-h2)+'" width="'+bw+'" height="'+h2+'" fill="var(--blue)"/>'+
-   '<rect x="'+(x+w*.12)+'" y="'+(100-h1-h2)+'" width="'+bw+'" height="'+h1+'" fill="var(--accent)"/></g>';
+ const pts=d.points,n=pts.length,isBar=usageChartType==='bar';
+ const totals=pts.map(([u,v])=>u+v);
+ const peakTotal=Math.max(1,...totals),peakIdx=totals.indexOf(peakTotal);
+ const seriesMax=isBar?peakTotal:Math.max(1,...pts.flatMap(([u,v])=>[u,v]));
+ const ceilMax=niceCeil(seriesMax);
+ const cw=Math.max(320,Math.round((el.clientWidth||720)-32)),ch=164;
+ const left=58,right=12,top=12,bottom=10,plotW=Math.max(120,cw-left-right),plotH=ch-top-bottom,baseY=top+plotH;
+ const yAt=v=>baseY-(plotH*Math.min(ceilMax,Math.max(0,v))/ceilMax);
+ const slotW=plotW/n;
+ const fmtTick=v=>v<=0?'0':fmt(v).replace(/\.0(?=\s)/,'');
+ const grid=[0,ceilMax/2,ceilMax].map((v,idx)=>{
+  const yy=yAt(v).toFixed(1);
+  return '<text class="u-ylab" x="'+(left-10)+'" y="'+(yAt(v)+3.5).toFixed(1)+'" text-anchor="end">'+(idx?fmtTick(v):'0')+'</text>'
+   +'<line x1="'+left+'" y1="'+yy+'" x2="'+(cw-right)+'" y2="'+yy+'" stroke="var(--line)" stroke-opacity="'+(idx?'.42':'.72')+'" stroke-width="1"/>';
  }).join('');
- el.innerHTML='<div class="usage-peak"><button class="bare" data-do="usageZoom" data-arg="'+d.points.findIndex(([u,v])=>u+v===max)+'">'+t('see_peak')+'</button> '+t('usage_peak',{step:d.step,amount:fmt(max)})+'</div><svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 720 100" preserveAspectRatio="none"><path d="M0 8H720M0 54H720M0 99H720" stroke="var(--line)" stroke-dasharray="4 4"/>'+bars+'</svg><div class="usage-axis"><span>'+usageStamp(d.start)+'</span><span>'+usageStamp(d.end)+'</span></div>';
+ let body='',defs='';
+ const xCenter=i=>n===1?left+plotW/2:(isBar?left+(i+0.5)*slotW:left+plotW*i/(n-1));
+ if(isBar){
+  const bw=Math.max(3,Math.min(22,slotW*0.62));
+  body=pts.map(([up,down],i)=>{
+   const sx=left+i*slotW,bx=sx+(slotW-bw)/2,from=d.start+i*d.step,to=Math.min(from+d.step,d.end);
+   const tip=usageStamp(from)+' – '+usageStamp(to)+' · ↓ '+fmt(down)+' ↑ '+fmt(up);
+   const hDown=down>0?Math.max(1.5,down/ceilMax*plotH):0;
+   const hUp=up>0?Math.max(1.5,up/ceilMax*plotH):0;
+   const yDown=baseY-hDown,yUp=Math.max(top,yDown-hUp),effUp=Math.max(0,yDown-yUp);
+   let segs='';
+   if(hDown>0)segs+='<path class="u-bar" d="'+topRoundRect(bx,yDown,bw,hDown,effUp>0?0:2.5)+'" fill="var(--chart-down)" fill-opacity=".88"/>';
+   if(effUp>0)segs+='<path class="u-bar" d="'+topRoundRect(bx,yUp,bw,effUp,2.5)+'" fill="var(--chart-up)" fill-opacity=".92"/>';
+   if(hDown>0&&effUp>0)segs+='<line x1="'+bx.toFixed(1)+'" y1="'+yDown.toFixed(1)+'" x2="'+(bx+bw).toFixed(1)+'" y2="'+yDown.toFixed(1)+'" stroke="var(--paper)" stroke-opacity=".7" stroke-width="1" pointer-events="none"/>';
+   return '<g class="u-col" data-do="usageZoom" data-arg="'+i+'" role="button" tabindex="0" aria-label="'+esc(tip)+'">'
+    +'<rect class="u-hit" x="'+sx.toFixed(1)+'" y="'+top+'" width="'+Math.max(2,slotW).toFixed(1)+'" height="'+plotH+'" fill="transparent"/>'
+    +segs+'</g>';
+  }).join('');
+ }else{
+  defs='<linearGradient id="uAreaDown" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="var(--chart-down)" stop-opacity=".26"/><stop offset="85%" stop-color="var(--chart-down)" stop-opacity=".02"/><stop offset="100%" stop-color="var(--chart-down)" stop-opacity="0"/></linearGradient>'
+   +'<linearGradient id="uAreaUp" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="var(--chart-up)" stop-opacity=".20"/><stop offset="85%" stop-color="var(--chart-up)" stop-opacity=".01"/><stop offset="100%" stop-color="var(--chart-up)" stop-opacity="0"/></linearGradient>';
+  const downPts=pts.map(([,down],i)=>[xCenter(i),yAt(down)]);
+  const upPts=pts.map(([up],i)=>[xCenter(i),yAt(up)]);
+  const dPath=smoothPath(downPts,top,baseY),uPath=smoothPath(upPts,top,baseY);
+  const firstX=xCenter(0).toFixed(1),lastX=xCenter(n-1).toFixed(1);
+  if(n>1){
+   body+='<path d="'+dPath+' L'+lastX+' '+baseY+' H'+firstX+' Z" fill="url(#uAreaDown)" pointer-events="none"/>'
+    +'<path d="'+uPath+' L'+lastX+' '+baseY+' H'+firstX+' Z" fill="url(#uAreaUp)" pointer-events="none"/>'
+    +'<path d="'+dPath+'" fill="none" stroke="var(--chart-down)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>'
+    +'<path d="'+uPath+'" fill="none" stroke="var(--chart-up)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>';
+  }
+  const hitW=n>1?plotW/(n-1):plotW;
+  body+=pts.map(([up,down],i)=>{
+   const cx=xCenter(i),hx=Math.max(left,cx-hitW/2),hw=Math.min(cw-right,cx+hitW/2)-hx;
+   const from=d.start+i*d.step,to=Math.min(from+d.step,d.end);
+   const tip=usageStamp(from)+' – '+usageStamp(to)+' · ↓ '+fmt(down)+' ↑ '+fmt(up);
+   return '<g class="u-col" data-do="usageZoom" data-arg="'+i+'" role="button" tabindex="0" aria-label="'+esc(tip)+'">'
+    +'<rect class="u-hit" x="'+hx.toFixed(1)+'" y="'+top+'" width="'+Math.max(2,hw).toFixed(1)+'" height="'+plotH+'" fill="transparent"/>'
+    +'</g>';
+  }).join('');
+  body+='<g class="u-guide" style="display:none" pointer-events="none">'
+   +'<line x1="0" y1="'+top+'" x2="0" y2="'+baseY+'" stroke="var(--sub)" stroke-opacity=".45" stroke-width="1" stroke-dasharray="3 3"/>'
+   +'<circle class="ug-down" r="4" fill="var(--chart-down)" stroke="var(--paper)" stroke-width="2"/>'
+   +'<circle class="ug-up" r="3.6" fill="var(--chart-up)" stroke="var(--paper)" stroke-width="2"/>'
+   +'</g>';
+ }
+ const ticks=cw>=460?[0,.25,.5,.75,1]:[0,.5,1];
+ const axis=ticks.map(f=>'<span>'+usageStamp(Math.round(d.start+(d.end-d.start)*f))+'</span>').join('');
+ el.innerHTML='<div class="usage-chart-card">'
+  +'<div class="usage-chart-head">'
+   +'<div class="usage-chart-legend">'
+    +'<span class="chart-leg down"><i></i>'+esc(t('usage_down'))+'</span>'
+    +'<span class="chart-leg up"><i></i>'+esc(t('usage_up'))+'</span>'
+    +'<div class="chart-mode-seg" role="group">'
+     +'<button type="button" data-do="usageChartMode" data-arg="area" aria-pressed="'+(!isBar)+'">'+esc(t('chart_area'))+'</button>'
+     +'<button type="button" data-do="usageChartMode" data-arg="bar" aria-pressed="'+isBar+'">'+esc(t('chart_bar'))+'</button>'
+    +'</div>'
+   +'</div>'
+   +'<div class="usage-peak"><span>'+esc(t('usage_peak',{step:d.step,amount:fmt(peakTotal)}))+'</span><button type="button" class="usage-peak-btn" data-do="usageZoom" data-arg="'+peakIdx+'">'+esc(t('see_peak'))+' ↗</button></div>'
+  +'</div>'
+  +'<div class="usage-chart-stage">'
+   +'<svg role="img" aria-label="'+esc(t('usage_trend'))+'" viewBox="0 0 '+cw+' '+ch+'">'
+    +(defs?'<defs>'+defs+'</defs>':'')
+    +grid+body
+   +'</svg>'
+   +'<div class="usage-hover" hidden></div>'
+  +'</div>'
+  +'<div class="usage-axis" style="padding-left:'+left+'px;padding-right:'+right+'px">'+axis+'</div>'
+ +'</div>';
+ const stage=el.querySelector('.usage-chart-stage'),tip=el.querySelector('.usage-hover');
+ if(stage&&tip){
+  const cols=stage.querySelectorAll('g.u-col');
+  const guide=stage.querySelector('.u-guide');
+  let hot=-1;
+  stage.onmousemove=e=>{
+   const r=stage.getBoundingClientRect();
+   const relX=e.clientX-r.left,svgX=relX*(cw/Math.max(1,r.width));
+   const idx=isBar
+    ?Math.max(0,Math.min(n-1,Math.floor((svgX-left)/slotW)))
+    :(n<=1?0:Math.max(0,Math.min(n-1,Math.round((svgX-left)/plotW*(n-1)))));
+   if(idx!==hot){
+    if(hot>=0&&cols[hot])cols[hot].classList.remove('is-hot');
+    hot=idx;
+    if(cols[hot])cols[hot].classList.add('is-hot');
+   }
+   const [up,down]=pts[idx],from=d.start+idx*d.step,to=Math.min(from+d.step,d.end);
+   if(guide){
+    const gx=xCenter(idx).toFixed(1);
+    guide.style.display='';
+    const ln=guide.querySelector('line'),c1=guide.querySelector('.ug-down'),c2=guide.querySelector('.ug-up');
+    if(ln){ln.setAttribute('x1',gx);ln.setAttribute('x2',gx);}
+    if(c1){c1.setAttribute('cx',gx);c1.setAttribute('cy',yAt(down).toFixed(1));}
+    if(c2){c2.setAttribute('cx',gx);c2.setAttribute('cy',yAt(up).toFixed(1));}
+   }
+   tip.innerHTML='<div class="uh-time">'+esc(usageStamp(from)+' – '+usageStamp(to))+'</div>'
+    +'<div class="uh-row"><span class="uh-dot down"></span><span>'+esc(t('usage_down'))+'</span><b>'+esc(fmt(down))+'</b></div>'
+    +'<div class="uh-row"><span class="uh-dot up"></span><span>'+esc(t('usage_up'))+'</span><b>'+esc(fmt(up))+'</b></div>'
+    +'<div class="uh-total"><span>'+esc(t('usage_total'))+'</span><b>'+esc(fmt(up+down))+'</b></div>';
+   tip.hidden=false;
+   const tw=tip.offsetWidth||168;
+   tip.style.left=Math.max(6,Math.min(r.width-tw-6,relX-tw/2))+'px';
+  };
+  stage.onmouseleave=()=>{
+   tip.hidden=true;
+   if(guide)guide.style.display='none';
+   if(hot>=0&&cols[hot])cols[hot].classList.remove('is-hot');
+   hot=-1;
+  };
+ }
 }
 function usageFilters(d){
  const kind=usageKinds[$('usageSearch').value&&usageSearchBy||usageBy];
@@ -338,6 +476,10 @@ function init(){
  $('raw').oninput=()=>{ruleDirty=true;$('matched').textContent='';drawRules();renderPresets()};
  $('default').onchange=()=>{ruleDirty=true;$('matched').textContent='';renderPresets()};
  $('pattern').oninput=()=>$('matched').textContent='';
+ if($('incFilterSev'))$('incFilterSev').onchange=()=>{incFilterSev=$('incFilterSev').value;drawIncidents(true)};
+ if($('incFilterRec'))$('incFilterRec').onchange=()=>{incFilterRec=$('incFilterRec').value;drawIncidents(true)};
+ if($('incFilterExit'))$('incFilterExit').onchange=()=>{incFilterExit=$('incFilterExit').value;drawIncidents(true)};
+ if($('incFilterHost'))$('incFilterHost').oninput=()=>{incFilterHost=$('incFilterHost').value.trim();drawIncidents(true)};
  for(const code of Object.keys(regionFlags))$('autoRegion').add(new Option(regionLabel(code),code));
  $('portMode').onchange=portHint;
  $('speedArea').onchange=$('query').oninput=$('sort').onchange=drawNodes;
@@ -394,18 +536,19 @@ function init(){
     $('text').value=await file.text();$('filename').textContent=file.name;
  };
  $('plot').onmousemove=e=>showPlotHover(e,$('plot'),$('hover'),history);
- $('plot').onmouseleave=()=>$('hover').hidden=true;
+ $('plot').onmouseleave=()=>hidePlotHover($('plot'),$('hover'));
  if($('chPlot')){
    $('chPlot').onmousemove=e=>showPlotHover(e,$('chPlot'),$('chHover'),chHistory[selectedMonCh]||[]);
-   $('chPlot').onmouseleave=()=>$('chHover').hidden=true;
+   $('chPlot').onmouseleave=()=>hidePlotHover($('chPlot'),$('chHover'));
  }
- window.addEventListener('resize',()=>{plot();if(page==='connections'&&!chMonCollapsed)drawChannelPlot();});
+ window.addEventListener('resize',()=>{plot();if(page==='connections'&&!chMonCollapsed)drawChannelPlot();if(page==='connections'&&trafficTab==='history'&&usageData)usagePlot(usageData);});
  dark.onchange=paintTheme;
  $('scroll').addEventListener('scroll',queueNodeWindow,{passive:true});
  new ResizeObserver(queueNodeWindow).observe($('nodeGrid'));
  document.addEventListener('keydown',e=>{
    if($('modal').open)return;
    if(e.key==='Enter'&&e.target.matches('.node')){e.preventDefault();e.target.click()}
+   if(['Enter',' '].includes(e.key)&&e.target.matches('.sub-card[data-do=selectSource]')){e.preventDefault();e.target.click()}
    if(['Enter',' '].includes(e.key)&&e.target.matches('g[data-do=usageZoom]')){e.preventDefault();click('usageZoom',e.target.dataset.arg)}
    if(!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='f')return;
    e.preventDefault();
@@ -432,9 +575,23 @@ function setTrafficTab(next){
    refreshTraffic();
  }
 }
+function renewClinic(){
+ if(page==='clinic'&&!document.hidden){
+  clinicLeaseNext=Date.now()+10000;
+  send('clinicActive',{view:usageView,active:true});
+ }
+}
+function stopClinic(){
+ clinicLeaseNext=0;
+ send('clinicIdle',{view:usageView});
+}
+function requestIncidents(){
+ send('incidents',{grouped:incidentViewMode==='grouped'});
+}
 function go(next){
  if(!nav.includes(next))return;
  if(page==='connections'&&next!==page)stopDetails();
+ if(page==='clinic'&&next!==page)stopClinic();
  page=next;$('title').textContent=navTitle(page);
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==page);
  document.querySelectorAll('aside [data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===page));
@@ -443,7 +600,7 @@ function go(next){
  if(page==='rules'){fillActionSelect();drawBypass();drawRules();}
  if(page==='apps')drawApps();
  if(page==='connections')setTrafficTab(trafficTab);
- if(page==='clinic'){showServiceCheck();drawClinic();drawIncidents();send('incidents');}
+ if(page==='clinic'){showServiceCheck();drawClinic();drawClinicHealth(true);drawIncidents(true);renewClinic();requestIncidents();}
  if(page==='home')plot();
 }
 function paintTheme(){
@@ -549,50 +706,87 @@ function drawLogs(){
  $('logList').innerHTML=lines.join('')||'<p>'+t('no_logs')+'</p>';
 }
 function smoothPath(pts,top,bottom){
- if(pts.length<2)return '';
+ const n=pts.length;
+ if(n<2)return '';
  const clamp=v=>Math.max(top,Math.min(bottom,v));
+ if(n===2)return 'M'+pts[0][0].toFixed(1)+' '+pts[0][1].toFixed(1)+' L'+pts[1][0].toFixed(1)+' '+pts[1][1].toFixed(1);
+ const dx=[],dy=[],m=[];
+ for(let i=0;i<n-1;i++){dx.push(pts[i+1][0]-pts[i][0]);dy.push(pts[i+1][1]-pts[i][1]);m.push(dx[i]?dy[i]/dx[i]:0);}
+ const t=new Array(n).fill(0);
+ t[0]=m[0];t[n-1]=m[n-2];
+ for(let i=1;i<n-1;i++){
+  if(m[i-1]*m[i]<=0)t[i]=0;
+  else{const w1=2*dx[i]+dx[i-1],w2=dx[i]+2*dx[i-1];t[i]=(w1+w2)/(w1/m[i-1]+w2/m[i]);}
+ }
+ for(let i=0;i<n-1;i++){
+  if(m[i]===0){t[i]=0;t[i+1]=0;}
+  else{const a=t[i]/m[i],b=t[i+1]/m[i],s=a*a+b*b;if(s>9){const k=3/Math.sqrt(s);t[i]=k*a*m[i];t[i+1]=k*b*m[i];}}
+ }
  let d='M'+pts[0][0].toFixed(1)+' '+pts[0][1].toFixed(1);
- for(let i=0;i<pts.length-1;i++){
-  const p0=pts[Math.max(0,i-1)],p1=pts[i],p2=pts[i+1],p3=pts[Math.min(pts.length-1,i+2)];
-  const cp1x=p1[0]+(p2[0]-p0[0])/6,cp1y=clamp(p1[1]+(p2[1]-p0[1])/6);
-  const cp2x=p2[0]-(p3[0]-p1[0])/6,cp2y=clamp(p2[1]-(p3[1]-p1[1])/6);
-  d+=' C'+cp1x.toFixed(1)+' '+cp1y.toFixed(1)+','+cp2x.toFixed(1)+' '+cp2y.toFixed(1)+','+p2[0].toFixed(1)+' '+p2[1].toFixed(1);
+ for(let i=0;i<n-1;i++){
+  const h=dx[i]/3;
+  const c1x=pts[i][0]+h,c1y=clamp(pts[i][1]+t[i]*h);
+  const c2x=pts[i+1][0]-h,c2y=clamp(pts[i+1][1]-t[i+1]*h);
+  d+=' C'+c1x.toFixed(1)+' '+c1y.toFixed(1)+','+c2x.toFixed(1)+' '+c2y.toFixed(1)+','+pts[i+1][0].toFixed(1)+' '+pts[i+1][1].toFixed(1);
  }
  return d;
 }
+function hidePlotHover(el,tip){
+ if(tip)tip.hidden=true;
+ const guide=el?.querySelector('.plot-guide');
+ if(guide)guide.style.display='none';
+}
 function showPlotHover(e,el,tip,series){
  if(!series||!series.length)return;
- const r=el.getBoundingClientRect(),x=Math.max(0,Math.min(1,(e.clientX-r.left-52)/(r.width-61)));
- const ts=series.at(-1).at-60*(1-x);
- const h=series.reduce((p,q)=>Math.abs(p.at-ts)<Math.abs(q.at-ts)?p:q);
+ const r=el.getBoundingClientRect(),w=r.width,h=r.height;
+ const left=56,end=w-10,bottom=h-24,top=10;
+ const ratio=Math.max(0,Math.min(1,(e.clientX-r.left-left)/Math.max(1,end-left)));
+ const ts=series.at(-1).at-60*(1-ratio);
+ const sample=series.reduce((p,q)=>Math.abs(p.at-ts)<Math.abs(q.at-ts)?p:q);
+ const guide=el.querySelector('.plot-guide');
+ if(guide){
+  const max=niceCeil(Math.max(1024,...series.flatMap(s=>[s.down,s.up])));
+  const px=Math.max(left,Math.min(end,end-(end-left)*(series.at(-1).at-sample.at)/60));
+  const yDown=bottom-(bottom-top)*Math.min(max,sample.down)/max;
+  const yUp=bottom-(bottom-top)*Math.min(max,sample.up)/max;
+  guide.style.display='';
+  const ln=guide.querySelector('line'),c1=guide.querySelector('.pd-down'),c2=guide.querySelector('.pd-up');
+  if(ln){ln.setAttribute('x1',px.toFixed(1));ln.setAttribute('x2',px.toFixed(1));}
+  if(c1){c1.setAttribute('cx',px.toFixed(1));c1.setAttribute('cy',yDown.toFixed(1));}
+  if(c2){c2.setAttribute('cx',px.toFixed(1));c2.setAttribute('cy',yUp.toFixed(1));}
+ }
  tip.hidden=false;
- tip.style.left=Math.min(r.width-152,Math.max(5,e.clientX-r.left))+'px';
- tip.textContent='↑ '+fmt(h.up,true)+'   ↓ '+fmt(h.down,true);
+ tip.innerHTML='<span class="ph-item"><i class="ph-dot down"></i>↓ '+esc(fmt(sample.down,true))+'</span><span class="ph-item"><i class="ph-dot up"></i>↑ '+esc(fmt(sample.up,true))+'</span>';
+ const tw=tip.offsetWidth||164;
+ tip.style.left=Math.min(w-tw-6,Math.max(6,e.clientX-r.left-tw/2))+'px';
 }
 function renderTrafficSvg(el,series,gradPrefix,label){
  if(!el)return;
  const w=el.clientWidth,h=el.clientHeight;
  if(w<100||h<50)return;
- const left=55,end=w-9,bottom=h-23,top=10;
+ const left=56,end=w-10,bottom=h-24,top=10;
  const pts=series||[];
- const max=Math.max(1024,...pts.flatMap(s=>[s.down,s.up]))*1.12;
- const x=tSec=>end-(end-left)*tSec/60,y=v=>bottom-(bottom-top)*v/max;
+ const max=niceCeil(Math.max(1024,...pts.flatMap(s=>[s.down,s.up])));
+ const x=tSec=>end-(end-left)*tSec/60,y=v=>bottom-(bottom-top)*Math.min(max,Math.max(0,v))/max;
  let output='';
- for(const v of [0,max/2,max]){
-    output+='<text x="0" y="'+(y(v)+4)+'">'+fmt(v)+'</text><path d="M'+left+' '+y(v).toFixed(1)+'H'+end+'" stroke="var(--line)" stroke-opacity=".65" stroke-dasharray="3 4"/>';
+ const fmtTick=v=>v<=0?'0':fmt(v).replace(/\.0(?=\s)/,'');
+ for(const [idx,v] of [0,max/2,max].entries()){
+    output+='<text x="'+(left-8)+'" y="'+(y(v)+3.5).toFixed(1)+'" text-anchor="end">'+(idx?fmtTick(v):'0')+'</text><line x1="'+left+'" y1="'+y(v).toFixed(1)+'" x2="'+end+'" y2="'+y(v).toFixed(1)+'" stroke="var(--line)" stroke-opacity="'+(idx?'.42':'.72')+'" stroke-width="1"/>';
  }
- for(const tSec of [60,45,30,15,0])output+='<text text-anchor="middle" x="'+x(tSec).toFixed(1)+'" y="'+(h-3)+'">'+(tSec?'-'+tSec+'s':t('traffic_now'))+'</text>';
- for(const [k,c] of [['down','var(--blue)'],['up','var(--aqua)']]){
+ for(const tSec of [60,45,30,15,0])output+='<text text-anchor="middle" x="'+x(tSec).toFixed(1)+'" y="'+(h-4)+'">'+(tSec?'-'+tSec+'s':t('traffic_now'))+'</text>';
+ let defs='';
+ for(const [k,c,sw] of [['down','var(--chart-down)','2'],['up','var(--chart-up)','1.75']]){
     if(!pts.length)continue;
     const points=pts.map(s=>[x(pts.at(-1).at-s.at),y(s[k])]);
     const path=smoothPath(points,top,bottom);
     const gid=gradPrefix+k;
-    output+='<defs><linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="'+c+'" stop-opacity=".26"/><stop offset=".85" stop-color="'+c+'" stop-opacity=".03"/><stop offset="1" stop-color="'+c+'" stop-opacity="0"/></linearGradient></defs>';
-    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#'+gid+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
+    defs+='<linearGradient id="'+gid+'" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="'+c+'" stop-opacity=".24"/><stop offset="80%" stop-color="'+c+'" stop-opacity=".02"/><stop offset="100%" stop-color="'+c+'" stop-opacity="0"/></linearGradient>';
+    if(points.length>1)output+='<path d="'+path+' L'+end+' '+bottom+' H'+points[0][0].toFixed(1)+'Z" fill="url(#'+gid+')"/><path d="'+path+'" stroke="'+c+'" stroke-width="'+sw+'" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
     const last=points.at(-1);
-    output+='<circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity=".25" r="7"/><circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" r="3.5"/>';
+    output+='<circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" fill-opacity=".22" r="6"/><circle cx="'+end+'" cy="'+last[1].toFixed(1)+'" fill="'+c+'" stroke="var(--paper)" stroke-width="1.5" r="3.4"/>';
  }
- el.innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+esc(label)+'">'+output+'</svg>';
+ output+='<g class="plot-guide" style="display:none" pointer-events="none"><line x1="0" y1="'+top+'" x2="0" y2="'+bottom+'" stroke="var(--sub)" stroke-opacity=".45" stroke-dasharray="3 3"/><circle class="pd-down" r="4" fill="var(--chart-down)" stroke="var(--paper)" stroke-width="2"/><circle class="pd-up" r="3.6" fill="var(--chart-up)" stroke="var(--paper)" stroke-width="2"/></g>';
+ el.innerHTML='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+esc(label)+'"><defs>'+defs+'</defs>'+output+'</svg>';
 }
 function plot(){
  renderTrafficSvg($('plot'),history,'g',t('usage_trend')+' · '+t('traffic_60s'));
@@ -764,9 +958,17 @@ function stats(sample){
  }).join('');
  $('totals').innerHTML=[['connections',t('summary_active'),sample.count],['down',t('summary_tdown'),fmt(sample.down)],['up',t('summary_tup'),fmt(sample.up)],['nodes',t('summary_nodes'),state.nodes.length]].map(([glyph,title,n])=>'<div class="item"><i>'+icon(glyph,17)+'</i>'+title+'<b>'+n+'</b></div>').join('');
  drawRailCard();
- plot();
+ if(page==='home')plot();
  if(page==='nodes')updateChannelCardBadges();
- if(Array.isArray(sample.incidents)){incidentsList=sample.incidents;if(page==='clinic')drawIncidents();}
+ if(page==='clinic'&&!document.hidden){
+  if(Date.now()>=clinicLeaseNext)renewClinic();
+  if(Array.isArray(sample.incidents)&&incidentViewMode==='grouped'){
+   incidentsList=sample.incidents;
+   if(sample.incidentsCapacity)incidentsCapacity=sample.incidentsCapacity;
+   drawIncidents();
+  }
+  drawClinicHealth();
+ }
  if(page==='connections'&&trafficTab==='channels')drawChannelMonitor();
  if(page==='connections'&&trafficTab==='live'&&!pause)drawConnections();
 }
@@ -983,7 +1185,7 @@ function render(){
  portHint();regionChoices();drawPolicyBar();updateHeroDelay();drawRailCard();
  paintTheme();fillActionSelect();clock();drawChannels();drawNodes();drawBypass();drawApps();drawLogs();
  if(ruleDirty)drawRules();
- if(page==='clinic'){drawClinic();drawIncidents()}
+ if(page==='clinic'){drawClinic();drawClinicHealth(true);drawIncidents(true)}
  if(page==='connections'){drawChannelMonitor();drawConnections();drawUsage();}
 }
 const channelGlyphs={
@@ -1453,25 +1655,265 @@ function drawClinic(){
  }).join('');
  el.innerHTML='<div class="clinic-verdict '+(v.level||'warn')+'"><strong>'+esc(v.title||'')+'</strong><p>'+esc(v.summary||'')+'</p>'+(acts?'<div class="row wrap">'+acts+'</div>':'')+'</div><div class="clinic-steps">'+steps+'</div>';
 }
-function drawIncidents(){
+const INC_SEVERITIES=['recovered','intermittent','persistent','multi_node','target_down','node_fault','dns'];
+const INC_ERROR_CODES={reset:'ERR_CONNECTION_RESET',direct_reset:'ERR_CONNECTION_RESET',direct_failed:'ERR_CONNECTION_FAILED',timeout:'ERR_CONNECTION_TIMED_OUT',direct_timeout:'ERR_CONNECTION_TIMED_OUT',refused:'ERR_CONNECTION_REFUSED',unreachable:'ERR_NETWORK_UNREACHABLE',resolution:'ERR_NAME_NOT_RESOLVED',protocol:'ERR_SSL_PROTOCOL_ERROR',denied:'ERR_ACCESS_DENIED',other:'ERR_CONNECTION_ABORTED'};
+function normIncident(raw,idx){
+ const ts=Number(raw.ts||0),firstTs=Number(raw.firstTs||ts),count=Math.max(1,Number(raw.count||1));
+ const reason=String(raw.reason||'other'),recovered=!!raw.recovered;
+ const sev=raw.severity||(recovered?'recovered':(reason==='resolution'||raw.stage==='dns'?'dns':(count>=3?'persistent':'intermittent')));
+ const sevLevel=raw.severityLevel||(sev==='recovered'?'ok':(sev==='intermittent'?'info':(sev==='multi_node'||sev==='target_down'?'elevated':'warn')));
+ const id=String(raw.id||((incidentViewMode==='grouped'?'g':'r')+'|'+raw.host+':'+raw.port+'|'+raw.exit+'|'+reason+'|'+(recovered?1:0)+'|'+firstTs+'|'+idx));
+ return {
+  ...raw,id,ts,firstTs,count,reason,recovered,severity:sev,severityLevel:sevLevel,
+  errorCode:raw.errorCode||INC_ERROR_CODES[reason]||'ERR_CONNECTION_ABORTED',
+  affectedExits:Array.isArray(raw.affectedExits)?raw.affectedExits:[],
+ };
+}
+function incFmtTime(ts){
+ if(!ts)return '';
+ const d=new Date(ts*1000);
+ return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0');
+}
+function drawClinicHealth(force=false){
+ const grid=$('clinicHealthGrid');
+ if(!grid)return;
+ const nat=data?.native||null;
+ const running=!!state.running;
+ const activeNode=state.nodes?.[state.active];
+ const activeDelay=activeNode?state.delays?.[state.active]:null;
+ const connVal=running?(activeNode?activeNode.name:t('hl_conn_run')):t('hl_conn_stopped');
+ const connSub=running?(activeDelay>0?t('hl_conn_run')+' · '+activeDelay+' ms':modeTitle(state.mode)):t('hl_nodata');
+ const connDot=running?'ok':'';
+
+ const hasNative=!!nat;
+ const recVal=hasNative?String(Number(nat.recovered||0)):(incidentsList.length?String(incidentsList.filter(x=>x.recovered).reduce((a,x)=>a+Math.max(1,Number(x.count||1)),0)):t('hl_nodata'));
+ const recEmpty=!hasNative&&!incidentsList.length;
+ const recDot=recEmpty?'':(Number(recVal)>0?'ok':'info');
+
+ const hasSup=hasNative&&typeof nat.suppressedTargetRetries==='number';
+ const supVal=hasSup?String(nat.suppressedTargetRetries):t('hl_nodata');
+ const supDot=hasSup?(nat.suppressedTargetRetries>0?'info':'ok'):'';
+
+ const nh=state.nodeHealth||{};
+ const dmap=state.delays||{};
+ let okNodes=0,warnNodes=0;
+ (state.nodes||[]).forEach((_,idx)=>{
+  const h=nh[idx]||nh[String(idx)];
+  const dl=dmap[idx]??dmap[String(idx)];
+  if(h&&typeof h.score==='number'){if(h.score>=80)okNodes++;else warnNodes++;}
+  else if(h&&typeof h.loss==='number'&&h.total>0){if(h.loss<20&&!(dl<0))okNodes++;else warnNodes++;}
+  else if(typeof dl==='number'){if(dl>0)okNodes++;else if(dl<0)warnNodes++;}
+ });
+ const hasNodes=okNodes+warnNodes>0;
+ const nodesVal=hasNodes?t('hl_nodes_stat',{ok:okNodes,warn:warnNodes}):t('hl_nodata');
+ const nodesSub=state.nodes?.length?t('nodes_count',{n:state.nodes.length}):t('hl_nodata');
+ const nodesDot=!hasNodes?'':(warnNodes===0?'ok':(okNodes>0?'warn':'warn'));
+
+ const dnsInc=incidentsList.filter(x=>!x.recovered&&(x.reason==='resolution'||x.stage==='dns')).reduce((a,x)=>a+Math.max(1,Number(x.count||1)),0);
+ const dnsErrs=hasNative?Number(nat.upstreamErrors||0):0;
+ const dnsVal=hasNative?(dnsErrs+dnsInc>0?t('hl_dns_err',{n:dnsErrs+dnsInc}):t('hl_dns_ok',{hits:Number(nat.hits||0)})):(dnsInc>0?t('hl_dns_err',{n:dnsInc}):t('hl_nodata'));
+ const dnsEmpty=!hasNative&&dnsInc===0;
+ const dnsSub=hasNative?(state.dnsMode==='fake-ip'?'Fake-IP · '+Number(nat.activeLeases||0):t('dns_hits')+' '+Number(nat.hits||0)):t('hl_nodata');
+ const dnsDot=dnsEmpty?'':(dnsErrs+dnsInc>0?'warn':'ok');
+
+ const totalEvents=incidentsList.reduce((a,x)=>a+Math.max(1,Number(x.count||1)),0);
+ const hasInc=incidentsList.length>0;
+ const trendVal=hasInc?(incidentsList.length+' / '+t('inc_times',{n:totalEvents})):t('hl_no_inc');
+ const trendDot=!hasInc?'ok':(incidentsList.some(x=>!x.recovered)?'warn':'ok');
+
+ // 12-slot sparkline over observed incident timestamps (pure in-memory, zero extra polling)
+ const slots=Array.from({length:12},()=>({n:0,unrec:0}));
+ if(hasInc){
+  const times=incidentsList.map(x=>Number(x.ts||0)).filter(Boolean);
+  const maxT=Math.max(...times,Math.floor(Date.now()/1000));
+  const minT=Math.min(...times,maxT-110);
+  const span=Math.max(12,maxT-minT);
+  for(const x of incidentsList){
+   const c=Math.max(1,Number(x.count||1));
+   const bi=Math.max(0,Math.min(11,Math.floor(((Number(x.ts||maxT)-minT)/span)*11.99)));
+   slots[bi].n+=c;
+   if(!x.recovered)slots[bi].unrec+=c;
+  }
+ }
+ const maxSlot=Math.max(1,...slots.map(s=>s.n));
+ const sparkHtml='<div class="hl-spark" aria-hidden="true">'+slots.map(s=>{
+  const h=s.n?Math.max(20,Math.round(s.n/maxSlot*100)):8;
+  const cls=s.n?(s.unrec?'has-warn':'has-ok'):'';
+  return '<i class="'+cls+'" style="height:'+h+'%"></i>';
+ }).join('')+'</div>';
+
+ const tiles=[
+  {k:'conn',label:t('hl_conn'),val:connVal,sub:connSub,dot:connDot,empty:!running},
+  {k:'rec',label:t('hl_recovered'),val:recVal,sub:t('hl_recovered_sub'),dot:recDot,empty:recEmpty},
+  {k:'sup',label:t('hl_suppressed'),val:supVal,sub:t('hl_suppressed_sub'),dot:supDot,empty:!hasSup},
+  {k:'nodes',label:t('hl_nodes'),val:nodesVal,sub:nodesSub,dot:nodesDot,empty:!hasNodes},
+  {k:'dns',label:t('hl_dns'),val:dnsVal,sub:dnsSub,dot:dnsDot,empty:dnsEmpty},
+  {k:'trend',label:t('hl_trend'),val:trendVal,sub:t('hl_trend_cap',{cap:incidentsCapacity}),dot:trendDot,empty:!hasInc,extra:sparkHtml},
+ ];
+ const sig=getLang()+'|'+tiles.map(x=>x.k+':'+x.val+':'+x.sub+':'+x.dot).join('|')+'|'+slots.map(s=>s.n+','+s.unrec).join(';');
+ if(!force&&sig===lastHealthSig)return;
+ lastHealthSig=sig;
+ const changed=new Set();
+ for(const item of tiles){
+  if(prevHealthVals[item.k]!==undefined&&prevHealthVals[item.k]!==item.val)changed.add(item.k);
+  prevHealthVals[item.k]=item.val;
+ }
+ grid.innerHTML=tiles.map(x=>'<div class="health-tile'+(x.empty?' is-empty':'')+(changed.has(x.k)?' hl-bump':'')+'" data-hl="'+x.k+'">'
+  +'<div class="health-tile-head"><i class="hl-dot '+x.dot+'"></i><span>'+esc(x.label)+'</span></div>'
+  +'<strong title="'+esc(x.val)+'">'+esc(x.val)+'</strong>'
+  +(x.extra||'')
+  +'<small title="'+esc(x.sub)+'">'+esc(x.sub)+'</small>'
+  +'</div>').join('');
+}
+function syncIncidentFilterOptions(items){
+ const sevSel=$('incFilterSev'),recSel=$('incFilterRec'),exitSel=$('incFilterExit');
+ if(sevSel){
+  const sevHtml='<option value="">'+esc(t('inc_sev_all'))+'</option>'+INC_SEVERITIES.map(s=>'<option value="'+s+'">'+esc(t('inc_sev_'+s))+'</option>').join('');
+  if(sevSel.innerHTML!==sevHtml)sevSel.innerHTML=sevHtml;
+  sevSel.value=incFilterSev;
+ }
+ if(recSel){
+  const recHtml='<option value="">'+esc(t('inc_rec_all'))+'</option><option value="open">'+esc(t('inc_rec_open'))+'</option><option value="done">'+esc(t('inc_rec_done'))+'</option>';
+  if(recSel.innerHTML!==recHtml)recSel.innerHTML=recHtml;
+  recSel.value=incFilterRec;
+ }
+ if(exitSel){
+  const exits=[...new Set(items.map(x=>x.exit).filter(Boolean))];
+  if(incFilterExit&&!exits.includes(incFilterExit))exits.unshift(incFilterExit);
+  const exitHtml='<option value="">'+esc(t('inc_exit_all'))+'</option>'+exits.map(ex=>'<option value="'+esc(ex)+'">'+esc(ex)+'</option>').join('');
+  if(exitSel.innerHTML!==exitHtml)exitSel.innerHTML=exitHtml;
+  exitSel.value=incFilterExit;
+ }
+ const clr=$('incFilterClear');
+ if(clr)clr.hidden=!(incFilterSev||incFilterRec||incFilterExit||incFilterHost);
+ const seg=$('incModeSeg');
+ if(seg){
+  for(const b of seg.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.arg===incidentViewMode));
+ }
+}
+function renderIncidentInner(x,isOpen){
+ const sevLabel=t('inc_sev_'+x.severity)||t('clinic_radar_fail');
+ const targetUrl=(x.port===80?'http://':'https://')+x.host+(x.port!==443&&x.port!==80?':'+x.port:'');
+ const via=x.recovered&&x.recoveredBy?(' '+t('clinic_radar_via',{node:x.recoveredBy})):'';
+ const firstStr=incFmtTime(x.firstTs),lastStr=incFmtTime(x.ts);
+ const timeBrief=(incidentViewMode==='grouped'&&x.count>1&&firstStr&&lastStr&&firstStr!==lastStr)?(t('inc_first')+' '+firstStr+' → '+t('inc_last')+' '+lastStr):lastStr;
+ const countPill=(incidentViewMode==='grouped'&&x.count>1)?'<span class="inc-count-pill">×'+x.count+'</span>':'';
+ const exitPill='<span class="inc-exit-pill" title="'+esc(x.exit+via)+'">'+esc(x.exit+via)+'</span>';
+ const expText=t('inc_exp_'+x.reason)||x.explain||x.reasonText;
+ const sugText=t('inc_sug_'+x.reason)||x.suggestion||'';
+ const detailHtml=isOpen?('<div class="inc-detail">'
+  +'<div class="inc-detail-copy">'
+   +'<p><b>'+esc(t('inc_detail_explain'))+'</b>'+esc(expText)+'</p>'
+   +(sugText?'<p><b>'+esc(t('inc_detail_suggest'))+'</b>'+esc(sugText)+'</p>':'')
+  +'</div>'
+  +'<div class="inc-meta-grid">'
+   +'<span>'+esc(t('inc_detail_code'))+': <code>'+esc(x.errorCode)+'</code> (<code>'+esc(x.reason)+'</code>)</span>'
+   +(x.stage?'<span>'+esc(t('inc_detail_stage'))+': <code>'+esc(x.stage)+'</code></span>':'')
+   +(x.rule?'<span>'+esc(t('inc_detail_rule'))+': <code>'+esc(x.rule)+'</code></span>':'')
+   +'<span>'+esc(t('inc_detail_window'))+': '+esc((firstStr&&lastStr&&firstStr!==lastStr)?(firstStr+' – '+lastStr):lastStr)+(incidentViewMode==='grouped'?' · '+esc(t('inc_times',{n:x.count})):'')+(x.elapsedMs?' · '+x.elapsedMs+' ms':'')+'</span>'
+   +(x.affectedExits.length?'<span>'+esc(t('inc_detail_exits'))+': <code>'+esc(x.affectedExits.join(', '))+'</code></span>':'')
+  +'</div>'
+  +'<div class="inc-detail-acts">'
+   +'<button type="button" class="primary" data-do="clinicQuick" data-arg="'+esc(targetUrl)+'">'+esc(t('clinic_radar_probe'))+'</button>'
+   +(incidentViewMode==='grouped'?'<button type="button" data-do="incViewRawHost" data-arg="'+esc(x.host)+'">'+esc(t('inc_view_raw'))+'</button>':'')
+  +'</div>'
+ +'</div>'):'';
+ return '<div class="inc-row" data-inc-toggle="'+esc(x.id)+'">'
+  +'<span class="inc-sev sev-'+esc(x.severityLevel)+'">'+esc(sevLabel)+'</span>'
+  +'<div class="inc-main">'
+   +'<div class="inc-title-line"><strong>'+esc(x.host+':'+x.port)+'</strong>'+countPill+exitPill+'</div>'
+   +'<small>'+esc(x.reasonText)+(x.elapsedMs?' · '+x.elapsedMs+' ms':'')+'</small>'
+  +'</div>'
+  +'<div class="inc-row-right">'
+   +'<span class="inc-time" title="'+esc(timeBrief)+'">'+esc(timeBrief)+'</span>'
+   +'<button type="button" class="q-btn" data-do="clinicQuick" data-arg="'+esc(targetUrl)+'">'+esc(t('clinic_radar_probe'))+'</button>'
+   +'<button type="button" class="bare inc-exp-btn" data-do="toggleIncident" data-arg="'+esc(x.id)+'" aria-expanded="'+isOpen+'">▾</button>'
+  +'</div>'
+ +'</div>'+detailHtml;
+}
+function drawIncidents(force=false){
  const el=$('incidentList'),badge=$('incidentBadge');
+ const items=incidentsList.map(normIncident);
+ const hostQ=incFilterHost.toLowerCase();
+ const shown=items.filter(x=>{
+  if(incFilterSev&&x.severity!==incFilterSev)return false;
+  if(incFilterRec==='open'&&x.recovered)return false;
+  if(incFilterRec==='done'&&!x.recovered)return false;
+  if(incFilterExit&&x.exit!==incFilterExit)return false;
+  if(hostQ&&!x.host.toLowerCase().includes(hostQ))return false;
+  return true;
+ });
+ const liveIds=new Set(items.map(x=>x.id));
+ for(const eid of [...expandedIncidents]){if(!liveIds.has(eid)&&items.length)expandedIncidents.delete(eid);}
+ const sig=getLang()+'|'+incidentViewMode+'|'+incFilterSev+'|'+incFilterRec+'|'+incFilterExit+'|'+hostQ+'|'+incidentsCapacity+'|'
+  +items.length+'|'+shown.map(x=>x.id+'#'+x.count+'#'+x.ts+'#'+x.elapsedMs+'#'+x.severity+'#'+(expandedIncidents.has(x.id)?1:0)).join(';');
+ if(!force&&sig===lastIncidentSig)return;
+ lastIncidentSig=sig;
+ syncIncidentFilterOptions(items);
+ const totalOccurrences=items.reduce((a,x)=>a+x.count,0);
+ const healedOccurrences=items.filter(x=>x.recovered).reduce((a,x)=>a+x.count,0);
+ const hasUnrecovered=items.some(x=>!x.recovered);
  if(badge){
-  const healed=incidentsList.filter(x=>x.recovered).length;
-  badge.textContent=incidentsList.length?t('clinic_radar_count',{n:incidentsList.length})+(healed?' · '+t('clinic_radar_healed')+' '+healed:''):t('clinic_radar_count',{n:0});
-  badge.className='tag '+(incidentsList.some(x=>!x.recovered)?'amber':healed?'green':'');
+  if(!items.length){
+   badge.textContent=t('hl_no_inc');
+   badge.className='tag';
+  }else if(incidentViewMode==='grouped'){
+   badge.textContent=t('inc_summary',{groups:items.length,total:totalOccurrences,cap:incidentsCapacity})+(healedOccurrences?' · '+t('clinic_radar_healed')+' '+healedOccurrences:'');
+   badge.className='tag '+(hasUnrecovered?'amber':'green');
+  }else{
+   badge.textContent=t('inc_summary_raw',{n:items.length});
+   badge.className='tag '+(hasUnrecovered?'amber':'green');
+  }
  }
  if(!el)return;
- if(!incidentsList.length){
+
+ const scroller=$('scroll'),savedScroll=scroller?scroller.scrollTop:0;
+ if(!items.length){
   el.innerHTML='<p class="gp-hint">'+esc(t('clinic_radar_empty'))+'</p>';
+  prevIncRowSnap={};
   return;
  }
- el.innerHTML='<div class="inc-list">'+incidentsList.map(x=>{
-  const tm=x.ts?new Date(x.ts*1000).toLocaleTimeString():'';
-  const tag=x.recovered?'<span class="tag green">'+esc(t('clinic_radar_healed'))+'</span>':'<span class="tag bad-tag">'+esc(t('clinic_radar_fail'))+'</span>';
-  const via=x.recovered&&x.recoveredBy?(' '+t('clinic_radar_via',{node:x.recoveredBy})):'';
-  const targetUrl=(x.port===80?'http://':'https://')+x.host+(x.port!==443&&x.port!==80?':'+x.port:'');
-  return '<div class="inc-row">'+tag+'<div class="inc-main"><strong>'+esc(x.host+':'+x.port)+'</strong><small>'+esc(x.reasonText)+' · '+esc(x.exit)+' ('+esc(x.rule)+')'+esc(via)+(x.elapsedMs?' · '+x.elapsedMs+' ms':'')+'</small></div><span class="inc-time">'+esc(tm)+'</span><button type="button" class="q-btn" data-do="clinicQuick" data-arg="'+esc(targetUrl)+'">'+esc(t('clinic_radar_probe'))+'</button></div>';
- }).join('')+'</div>';
+ if(!shown.length){
+  el.innerHTML='<p class="gp-hint">'+esc(t('inc_filter_empty'))+'</p>';
+  return;
+ }
+ let listEl=el.querySelector(':scope > .inc-list');
+ if(!listEl){
+  el.innerHTML='<div class="inc-list"></div>';
+  listEl=el.firstElementChild;
+ }
+ const existing=new Map();
+ for(const node of listEl.children){
+  if(node.dataset&&node.dataset.incId)existing.set(node.dataset.incId,node);
+ }
+ const nextSnap={};
+ const orderedNodes=[];
+ for(const x of shown){
+  const isOpen=expandedIncidents.has(x.id);
+  const rowSnap=getLang()+'|'+incidentViewMode+'|'+x.count+'|'+x.ts+'|'+x.elapsedMs+'|'+x.severity+'|'+(isOpen?1:0);
+  nextSnap[x.id]=rowSnap;
+  let card=existing.get(x.id);
+  if(card){
+   existing.delete(x.id);
+   if(prevIncRowSnap[x.id]!==rowSnap){
+    const bumped=prevIncRowSnap[x.id]&&prevIncRowSnap[x.id].split('|')[2]!==String(x.count);
+    card.className='inc-item'+(isOpen?' is-open':'')+(bumped?' inc-bump':'');
+    card.innerHTML=renderIncidentInner(x,isOpen);
+   }
+  }else{
+   card=document.createElement('div');
+   card.className='inc-item'+(isOpen?' is-open':'');
+   card.dataset.incId=x.id;
+   card.innerHTML=renderIncidentInner(x,isOpen);
+  }
+  orderedNodes.push(card);
+ }
+ for(const stale of existing.values())stale.remove();
+ orderedNodes.forEach((node,i)=>{
+  if(listEl.children[i]!==node)listEl.insertBefore(node,listEl.children[i]||null);
+ });
+ prevIncRowSnap=nextSnap;
+ if(scroller&&Math.abs(scroller.scrollTop-savedScroll)>1)scroller.scrollTop=savedScroll;
 }
 function drawBypass(){
  const list=$('bypassList'),cnt=$('bypassCount');if(!list)return;
@@ -1670,6 +2112,11 @@ function click(op,i){
    if(!state.running){serviceResult=null;showServiceCheck();break}
    serviceChecking=true;showServiceCheck();send('serviceCheck',{service:$('checkService').value});break;
  case 'reviewGroup':$('modal').close();click('pickGroup',i);go('nodes');break;
+ case 'usageChartMode':
+   usageChartType=i==='bar'?'bar':'area';
+   prefSet('hw_usage_chart_type',usageChartType);
+   if(usageData)usagePlot(usageData);
+   break;
  case 'pastRoute':showRoute(usageData?.details?.[Number(i)],true);break;
  case 'liveRoute':showRoute(visibleConnections[Number(i)],false);break;
  case 'liveConnections':trafficTab='live';go('connections');break;
@@ -1868,7 +2315,41 @@ function click(op,i){
    clinicLoading=true;drawClinic();
    send('clinic',{target:raw});break;
  }
- case 'refreshIncidents':send('incidents');break;
+ case 'refreshIncidents':requestIncidents();break;
+ case 'incMode':{
+   const next=i==='raw'?'raw':'grouped';
+   if(incidentViewMode!==next){
+    incidentViewMode=next;
+    lastIncidentSig='';
+    drawIncidents(true);
+    requestIncidents();
+   }
+   break;
+ }
+ case 'toggleIncident':{
+   const id=String(i||'');
+   if(!id)break;
+   if(expandedIncidents.has(id))expandedIncidents.delete(id);
+   else expandedIncidents.add(id);
+   drawIncidents(true);
+   break;
+ }
+ case 'incViewRawHost':{
+   const host=String(i||'').trim();
+   incFilterHost=host;
+   if($('incFilterHost'))$('incFilterHost').value=host;
+   incidentViewMode='raw';
+   lastIncidentSig='';
+   drawIncidents(true);
+   requestIncidents();
+   break;
+ }
+ case 'incClearFilters':{
+   incFilterSev='';incFilterRec='';incFilterExit='';incFilterHost='';
+   if($('incFilterHost'))$('incFilterHost').value='';
+   drawIncidents(true);
+   break;
+ }
  case 'aiSmart':send('channel',{action:'aiSmart',id:'ai'});break;
  case 'clinicAct':{
    const act=((clinicReport&&clinicReport.verdict&&clinicReport.verdict.actions)||[])[Number(i)];
@@ -2051,6 +2532,16 @@ document.addEventListener('click',e=>{
   }
   return;
  }
+ const incRow=e.target.closest('.inc-row[data-inc-toggle]');
+ if(incRow){
+  click('toggleIncident',incRow.dataset.incToggle);
+  return;
+ }
+ const subCard=e.target.closest('.sub-card[data-do=selectSource]');
+ if(subCard&&!state.busy){
+  if(!subCard.classList.contains('active'))click('selectSource',subCard.dataset.arg);
+  return;
+ }
  const card=e.target.closest('.node[data-select-node]');
  if(card&&!state.busy){
   const idx=Number(card.dataset.selectNode);
@@ -2142,10 +2633,20 @@ function checkView(){
  state.channels=prevChs;chMonCollapsed=prevChCol;selectedMonCh=prevChSel;connFilterCh=prevChFilt;
  go('clinic');
  clinicReport={target:{url:'https://example.org',host:'example.org',port:443},steps:[{id:'local_net',ok:true,status:'ok',ms:18,title:'本地 Wi-Fi',detail:'ok'},{id:'direct',ok:false,status:'reset',ms:40,title:'直连',detail:'reset'}],verdict:{level:'warn',code:'direct_reset_use_proxy',title:'走直连被重置',summary:'建议改走代理',actions:[{kind:'rule_proxy',host:'example.org',label:'强制走代理'}]}};
- incidentsList=[{ts:Math.floor(Date.now()/1000),host:'example.org',port:443,rule:'MATCH',exit:'DIRECT',stage:'tls_handshake',reason:'direct_reset',reasonText:'直连握手被重置',recovered:true,recoveredBy:'JP-01',elapsedMs:88}];
- drawClinic();drawIncidents();
- if($('clinicResult').querySelectorAll('.clinic-step').length!==2||!$('incidentList').querySelector('.inc-row')||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('clinic layout');
- clinicReport=null;incidentsList=[];drawClinic();drawIncidents();
+ const cNow=Math.floor(Date.now()/1000);
+ incidentsList=[
+  {id:'g|example.org:443|MATCH|DIRECT|tls_handshake|direct_reset|1|N1|'+(cNow-18),ts:cNow,firstTs:cNow-18,count:5,grouped:true,host:'example.org',port:443,rule:'MATCH',exit:'DIRECT',stage:'tls_handshake',reason:'direct_reset',errorCode:'ERR_CONNECTION_RESET',reasonText:'直连握手被重置',recovered:true,recoveredBy:'JP-01',elapsedMs:88,severity:'recovered',severityLevel:'ok'},
+  {id:'g|api.example.org:443|MATCH|N0|tls_handshake|reset|0||'+(cNow-25),ts:cNow-2,firstTs:cNow-25,count:7,grouped:true,host:'api.example.org',port:443,rule:'MATCH',exit:'HK-01',stage:'tls_handshake',reason:'reset',errorCode:'ERR_CONNECTION_RESET',reasonText:'连接被重置（ERR_CONNECTION_RESET）',recovered:false,recoveredBy:'',elapsedMs:164,severity:'persistent',severityLevel:'warn'},
+ ];
+ drawClinic();drawClinicHealth(true);drawIncidents(true);
+ if($('clinicHealthGrid').children.length!==6||$('clinicResult').querySelectorAll('.clinic-step').length!==2||$('incidentList').querySelectorAll('.inc-row').length!==2||$('scroll').scrollWidth>$('scroll').clientWidth+2)throw Error('clinic layout');
+ // Verify expand state persists across live count updates without collapsing
+ click('toggleIncident',incidentsList[1].id);
+ if(!$('incidentList').querySelector('.inc-item.is-open .inc-detail'))throw Error('incident expand');
+ incidentsList=[incidentsList[0],{...incidentsList[1],count:8,ts:cNow}];
+ drawIncidents();
+ if(!$('incidentList').querySelector('.inc-item.is-open .inc-detail')||!$('incidentList').textContent.includes('×8'))throw Error('incident preserve expand');
+ expandedIncidents.clear();clinicReport=null;incidentsList=[];drawClinic();drawClinicHealth(true);drawIncidents(true);
  trafficTab='history';
  const savedAi={state,activeGroup,channelsCollapsed};
  channelsCollapsed=false;
@@ -2216,9 +2717,17 @@ function checkView(){
    click('confirmTakeover');
    if(!$('modalBody').querySelector('[data-do=ok]')||!$('tkRemember')||overflow($('modalBody')))throw Error('takeover confirmation');
    $('modal').close();
-   state.sources=[{id:'s1',name:'DemoSub.net',domain:'sub.example.org',hasUrl:true,updated:Math.floor(Date.now()/1000)-600,count:24,preview:'HK-01 · SG-02 · JP-03',auto:true,active:true,usage:{upload:100*1073741824,download:512*1073741824,total:1650*1073741824,expire:0}}];
+   state.sources=[
+    {id:'s1',name:'DemoSub.net',domain:'sub.example.org',hasUrl:true,updated:Math.floor(Date.now()/1000)-600,count:24,preview:'HK-01 · SG-02 · JP-03',auto:true,active:true,usage:{upload:100*1073741824,download:512*1073741824,total:1650*1073741824,expire:0}},
+    {id:'s2',name:'BackupSub.net',domain:'b.example.org',hasUrl:true,updated:Math.floor(Date.now()/1000)-600,count:12,preview:'US-01 · JP-02',auto:true,active:false}
+   ];
    go('subs');render();
    if(!$('sourceList').querySelector('.sub-card.active')||overflow($('scroll'))||overflow($('sourceList')))throw Error('sub cards '+lang+theme);
+   const inactiveSub=$('sourceList').querySelector('.sub-card:not(.active)');
+   if(!inactiveSub)throw Error('inactive sub card');
+   let switchedId='';const origSend=send;send=(op,extra)=>{if(op==='selectSource')switchedId=extra?.id||''};
+   try{inactiveSub.querySelector('.sub-card-title').click();}finally{send=origSend;}
+   if(switchedId!=='s2')throw Error('sub card click did not switch');
    state.sources=[];go('nodes');
    for(const ch of state.channels){
     activeGroup=ch.id;drawChannels();
@@ -2293,7 +2802,13 @@ host?.addEventListener('message',({data:m})=>{
  case 'preview':$('matched').textContent=m.text;break;
  case 'diagnose':showDiagnose(m);break;
  case 'clinic':clinicLoading=false;clinicReport=m.failed?null:m;drawClinic();break;
- case 'incidents':incidentsList=m.rows||[];if(page==='clinic')drawIncidents();break;
+ case 'incidents':{
+  if(typeof m.grouped==='boolean'&&m.grouped!==(incidentViewMode==='grouped'))break;
+  incidentsList=m.rows||[];
+  if(m.capacity)incidentsCapacity=m.capacity;
+  if(page==='clinic'){drawIncidents();drawClinicHealth();}
+  break;
+ }
  case 'appScan':scannedApps=m.items||[];$('appScanBox').hidden=false;drawAppScan();break;
  case 'clientScan':drawClientScan(m.items||[]);break;
  case 'updateInfo':renderUpdateInfo(m);break;

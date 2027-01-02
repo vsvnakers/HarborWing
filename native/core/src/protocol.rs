@@ -12,15 +12,29 @@ pub enum Mode {
 }
 
 // Keep any bytes after the header in the same buffered stream (e.g. a TLS ClientHello).
-pub async fn header<S: AsyncBufRead + Unpin>(s: &mut S) -> io::Result<Vec<u8>> {
+pub async fn header<S: AsyncBufRead + Unpin, T>(
+    s: &mut S,
+    parse: impl FnOnce(&[u8]) -> T,
+) -> io::Result<T> {
+    const LIMIT: usize = 32768;
+    let first = s.fill_buf().await?;
+    if let Some(pos) = first[..first.len().min(LIMIT)].windows(4).position(|w| w == b"\r\n\r\n") {
+        let end = pos + 4;
+        let parsed = parse(&first[..end]);
+        s.consume(end);
+        return Ok(parsed);
+    }
+    if first.is_empty() {
+        return Err(bad());
+    }
     let mut out = Vec::new();
-    while out.len() < 32768 {
+    while out.len() < LIMIT {
         let data = s.fill_buf().await?;
         if data.is_empty() {
             break;
         }
         let mut n = 0;
-        for b in data.iter().take(32768 - out.len()) {
+        for b in data.iter().take(LIMIT - out.len()) {
             out.push(*b);
             n += 1;
             if out.ends_with(b"\r\n\r\n") {
@@ -29,7 +43,7 @@ pub async fn header<S: AsyncBufRead + Unpin>(s: &mut S) -> io::Result<Vec<u8>> {
         }
         s.consume(n);
         if out.ends_with(b"\r\n\r\n") {
-            return Ok(out);
+            return Ok(parse(&out));
         }
     }
     Err(bad())
@@ -226,6 +240,30 @@ pub async fn forward_chunked<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn header_keeps_the_limit_and_payload_across_buffer_boundaries() {
+        let head = b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let bytes = [head.as_slice(), b"body"].concat();
+        for capacity in [1, head.len() - 3, head.len() - 2, head.len() - 1, bytes.len()] {
+            let mut reader = tokio::io::BufReader::with_capacity(capacity, bytes.as_slice());
+            let (d, mode) = header(&mut reader, http_request).await.unwrap().unwrap();
+            assert_eq!(d.host, "a.test");
+            assert!(matches!(mode, Mode::Connect));
+            let mut body = Vec::new();
+            reader.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"body");
+        }
+        for len in [32768, 32769] {
+            let mut block = vec![b'x'; len - 4];
+            block.extend_from_slice(b"\r\n\r\n");
+            for capacity in [511, 65536] {
+                let mut reader = tokio::io::BufReader::with_capacity(capacity, block.as_slice());
+                let parsed = header(&mut reader, <[u8]>::len).await;
+                assert_eq!(parsed.ok(), (len == 32768).then_some(len));
+            }
+        }
+    }
 
     #[test]
     fn headers() {

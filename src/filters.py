@@ -249,9 +249,10 @@ _GITHUB_DOMAINS = (
     "github.dev", "ghcr.io", "git.io",
 )
 _MICROSOFT_DOMAINS = (
-    "microsoft.com", "msn.com", "live.com", "outlook.com", "office.com", "office365.com",
-    "onedrive.com", "sharepoint.com", "bing.com", "azure.com", "windows.com",
-    "xbox.com", "xboxlive.com", "msedge.net",
+    "microsoft.com", "microsoftonline.com", "cloud.microsoft", "msftauth.net", "msauth.net",
+    "msn.com", "live.com", "outlook.com", "office.com", "office365.com", "officecdn.microsoft.com",
+    "onedrive.com", "sharepoint.com", "bing.com", "azure.com", "windows.com", "windowsupdate.com",
+    "msftconnecttest.com", "xbox.com", "xboxlive.com", "msedge.net", "skype.com", "teams.live.com",
 )
 _APPLE_DOMAINS = (
     "apple.com", "icloud.com", "icloud.com.cn", "apple-cloudkit.com", "apple-cloudkit.cn",
@@ -653,6 +654,9 @@ _BUILTIN_CN_DOMAINS = (
     "kuaishou.com", "kwimgs.com", "yximgs.com", "gifshow.com", "ksapisrv.com", "kwaicdn.com", "kwaizt.com",
     "ximalaya.com", "xmcdn.com", "kugou.com", "kuwo.cn",
     "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "delivery.mp.microsoft.com",
+    "microsoftonline.com", "msftauth.net", "msauth.net", "cloud.microsoft", "msedge.net",
+    "officecdn.microsoft.com", "steamstatic.com", "dl.steam.clngaa.com", "st.dl.eccdnx.com",
+    "st.dl.bscstorage.net",
     "icloud.com.cn", "cdn-apple.com", "mzstatic.com", "aaplimg.com",
     "kunluncan.com", "alikunlun.com", "qiniucdn.com", "clouddn.com", "upyun.com",
     "ksyun.com", "cdngslb.com", "chinanetcenter.com", "wscdns.com", "wswebpic.com", "ourdvs.com",
