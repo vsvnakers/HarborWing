@@ -2,10 +2,22 @@
 from pathlib import Path
 import unittest
 
-from scripts.release_channel import validate_release_text
+from scripts.release_channel import eligible, validate_release_text
 
 
 class ReleaseCopy(unittest.TestCase):
+    def test_eligible_prunes_superseded_betas_and_keeps_stables(self):
+        releases = [
+            {"tag_name": "v0.6.5", "draft": False, "prerelease": False},
+            {"tag_name": "v0.6.6-beta.8", "draft": False, "prerelease": True},
+            {"tag_name": "v0.6.7-beta.1", "draft": False, "prerelease": True},
+            {"tag_name": "v0.6.6-beta.7", "draft": True, "prerelease": True},
+        ]
+        pruned_on_stable = [r["tag_name"] for r in eligible(releases, "v0.6.6")]
+        self.assertEqual(pruned_on_stable, ["v0.6.6-beta.8"])
+        pruned_on_beta = [r["tag_name"] for r in eligible(releases, "v0.6.7-beta.2")]
+        self.assertEqual(pruned_on_beta, ["v0.6.6-beta.8", "v0.6.7-beta.1"])
+
     def test_guard_rejects_restricted_terms(self):
         for term in ("\u516c\u53f8", "\u56fd\u5185"):
             with self.assertRaises(ValueError):

@@ -19,18 +19,24 @@ def api(route, *args):
 
 def version(tag):
     match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?", tag)
-    return tuple(int(x or 0) for x in match.groups()) if match else None
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    beta = match.group(4)
+    return (major, minor, patch, 0 if beta is not None else 1, int(beta or 0))
 
 
 def eligible(releases, tag):
-    # Only prune older prerelease (-beta.*) releases; keep all official stable releases forever.
-    beta = "-beta." in tag
-    if not beta:
+    # Prune older prerelease (-beta.*) releases superseded by this beta or stable release;
+    # keep all official stable releases forever.
+    target = version(tag)
+    if not target:
         return
     for item in releases:
         old = item["tag_name"]
-        if (not item["draft"] and item["prerelease"] and version(old)
-                and ("-beta." in old) and version(old) < version(tag)):
+        old_ver = version(old)
+        if (not item["draft"] and item["prerelease"] and old_ver
+                and ("-beta." in old) and old_ver < target):
             yield item
 
 
